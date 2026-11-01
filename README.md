@@ -1,6 +1,6 @@
 # mu
 
-`mu` is an early-stage ML framework for training neural networks on CPU. It
+`mu` is an early-stage ML framework for training neural networks. It
 gives you a PyTorch-like API, a lazy graph, and a compiled C backend, with zero
 runtime dependencies.
 
