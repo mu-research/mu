@@ -1,0 +1,26 @@
+# Python bytecode and packages
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# Tooling caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Virtual environments
+.venv/
+
+# OS files
+.DS_Store
+
+# Local-only comparison harness (off-repo dependency lives on this machine).
+# Never commit: keep this file local-only.
+bench/tg_local.py
+
+# Personal notes (not published)
+docs/notes/

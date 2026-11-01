@@ -1,0 +1,793 @@
+from mu.dim import Expr, Var, is_one, prod, strides_for_shape
+from mu.dtype import dtypes, infer_dtype, least_upper_dtype
+from mu.executor.executor import CompileSession, Executor, materialize_view
+from mu.scheduler.scheduler import Scheduler
+from mu.stitch.stitch import Node, Op, ShapeInference, Stitch
+from mu.storage import Buffer, Handle, View
+
+import random as _random
+from contextvars import ContextVar
+
+_GRAD_ENABLED: ContextVar[bool] = ContextVar("mu_grad_enabled", default=True)
+
+
+class no_grad:
+    """Disable gradient tracking for nodes created inside this context."""
+
+    def __enter__(self):
+        self._token = _GRAD_ENABLED.set(False)
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        _GRAD_ENABLED.reset(self._token)
+
+
+class enable_grad:
+    """Re-enable gradient tracking (default state) inside this context."""
+
+    def __enter__(self):
+        self._token = _GRAD_ENABLED.set(True)
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        _GRAD_ENABLED.reset(self._token)
+
+
+# Inference is just "do not track gradients"; alias for readability.
+inference_mode = no_grad
+
+
+def _make_node(op, inputs, shape, dtype, arg=None):
+    """Create a computed node, honouring `no_grad` as well as propagation."""
+    node = Node(op=op, inputs=inputs, shape=shape, dtype=dtype, arg=arg)
+    if not _GRAD_ENABLED.get():
+        node.requires_grad = False
+    return node
+
+
+def _rewrap_input(tensor, realized):
+    """Fresh INPUT tensor over a realized buffer (never a view recipe)."""
+    buf = realized.buffer
+    if isinstance(buf, View):
+        buf = materialize_view(buf)
+    node = Node(
+        op=Op.INPUT, inputs=[], shape=tensor.shape, dtype=tensor.dtype, value=buf
+    )
+    return Tensor(node=node, shape=tensor.shape, dtype=tensor.dtype, buffer=buf)
+
+
+def _nest(flat, shape):
+    """Fold a flat value list into nested lists matching `shape`."""
+    if not shape:
+        (value,) = flat
+        return value
+    size = 1
+    for d in shape[1:]:
+        size *= d
+    return [_nest(flat[i * size : (i + 1) * size], shape[1:]) for i in range(shape[0])]
+
+
+class Tensor(Handle):
+    """Lazy tensor handle: a semantic graph node plus its realized buffer."""
+
+    def __init__(
+        self,
+        data=None,
+        dtype=None,
+        shape=None,
+        strides=None,
+        node=None,
+        buffer=None,
+        requires_grad: bool = False,
+    ):
+        if node is None:
+            flat = self._flatten(data)
+            shape = self._calculate_shape(data) if shape is None else shape
+            if len(flat) != prod(shape):
+                raise ValueError(
+                    f"ragged or inconsistent data: {len(flat)} elements "
+                    f"do not fill shape {shape}"
+                )
+            dtype = infer_dtype(data) if dtype is None else dtype
+            strides = strides_for_shape(shape) if strides is None else strides
+            buffer = Buffer(flat, dtype) if buffer is None else buffer
+            node = Node(
+                op=Op.INPUT,
+                inputs=[],
+                shape=shape,
+                dtype=dtype,
+                value=buffer,
+                requires_grad=requires_grad,
+            )
+            super().__init__(node, shape, dtype, buffer, strides)
+        else:
+            super().__init__(
+                node,
+                shape if shape is not None else node.shape,
+                dtype if dtype is not None else node.dtype,
+                buffer,
+                strides,
+            )
+
+    @classmethod
+    def from_bytes(cls, data, shape, dtype, requires_grad: bool = False):
+        """Dense construction from flat little-endian bytes.
+
+        Bypasses nested Python lists: no per-element objects and no
+        intermediate flat list. `shape` must be concrete ints and `dtype`
+        is required, since bytes carry neither rank nor type.
+        """
+        if dtype is None:
+            raise TypeError(
+                "from_bytes requires an explicit dtype (bytes carry no type info)"
+            )
+        if not isinstance(data, (bytes, bytearray, memoryview)):
+            raise TypeError(
+                f"from_bytes needs a bytes-like object, got {type(data).__name__}; "
+                "use Tensor(...) for nested Python lists"
+            )
+        shape = tuple(shape)
+        for d in shape:
+            if isinstance(d, bool) or not isinstance(d, int):
+                raise TypeError(f"from_bytes needs concrete int dims, got {d!r}")
+        raw = bytearray(data)
+        if len(raw) != prod(shape) * dtype.itemsize:
+            raise ValueError(
+                f"{len(raw)} bytes do not fill shape {shape} of {dtype} "
+                f"({prod(shape) * dtype.itemsize} bytes expected)"
+            )
+        buf = Buffer(raw, dtype)
+        node = Node(
+            op=Op.INPUT,
+            inputs=[],
+            shape=shape,
+            dtype=dtype,
+            value=buf,
+            requires_grad=requires_grad,
+        )
+        return cls(node=node, shape=shape, dtype=dtype, buffer=buf)
+
+    @classmethod
+    def zeros(cls, *shape, dtype=None, requires_grad: bool = False) -> "Tensor":
+        """All-zero Tensor. Defaults to float32 like the standard frameworks."""
+        shape = Tensor._shape_arg(shape, "zeros")
+        return cls._full(shape, 0, dtype, requires_grad)
+
+    @classmethod
+    def ones(cls, *shape, dtype=None, requires_grad: bool = False) -> "Tensor":
+        """All-one Tensor. Defaults to float32 like the standard frameworks."""
+        shape = Tensor._shape_arg(shape, "ones")
+        return cls._full(shape, 1, dtype, requires_grad)
+
+    @classmethod
+    def randn(cls, *shape, requires_grad: bool = False) -> "Tensor":
+        """Standard-normal Tensor (stdlib `random.gauss`), float32."""
+        shape = Tensor._shape_arg(shape, "randn")
+        n = 1
+        for d in shape:
+            if isinstance(d, bool) or not isinstance(d, int):
+                raise TypeError(f"randn needs concrete int dims, got {d!r}")
+            n *= d
+        return cls._from_flat(
+            [_random.gauss(0.0, 1.0) for _ in range(n)],
+            shape,
+            dtypes.float32,
+            requires_grad,
+        )
+
+    @staticmethod
+    def _full(shape, value, dtype, requires_grad=False) -> "Tensor":
+        n = 1
+        for d in shape:
+            if isinstance(d, bool) or not isinstance(d, int):
+                raise TypeError(f"zeros/ones needs concrete int dims, got {d!r}")
+            n *= d
+        return Tensor._from_flat(
+            [value] * n, shape, dtype or dtypes.float32, requires_grad
+        )
+
+    @staticmethod
+    def _from_flat(flat, shape, dtype, requires_grad=False) -> "Tensor":
+        buf = Buffer(list(flat), dtype)
+        node = Node(
+            op=Op.INPUT,
+            inputs=[],
+            shape=tuple(shape),
+            dtype=dtype,
+            value=buf,
+            requires_grad=requires_grad,
+        )
+        return Tensor(node=node, shape=tuple(shape), dtype=dtype, buffer=buf)
+
+    def __add__(self, other):
+        other = self._normalize_operand(other)
+
+        out_shape = ShapeInference([self.shape, other.shape], Op.ADD).infer_out_shape()
+
+        out_dtype = least_upper_dtype(self.dtype, other.dtype)
+
+        node = _make_node(
+            op=Op.ADD, inputs=[self.node, other], shape=out_shape, dtype=out_dtype
+        )
+
+        return Tensor(shape=out_shape, dtype=out_dtype, node=node)
+
+    def __radd__(self, other):
+        return self.__add__(other)
+
+    def __sub__(self, other):
+        other = self._normalize_operand(other)
+
+        out_shape = ShapeInference([self.shape, other.shape], Op.SUB).infer_out_shape()
+
+        out_dtype = least_upper_dtype(self.dtype, other.dtype)
+        node = _make_node(
+            op=Op.SUB, inputs=[self.node, other], shape=out_shape, dtype=out_dtype
+        )
+
+        return Tensor(shape=out_shape, dtype=out_dtype, node=node)
+
+    def __rsub__(self, other):
+        other = self._normalize_operand(other)
+
+        out_shape = ShapeInference([other.shape, self.shape], Op.SUB).infer_out_shape()
+
+        out_dtype = least_upper_dtype(other.dtype, self.dtype)
+        node = _make_node(
+            op=Op.SUB, inputs=[other, self.node], shape=out_shape, dtype=out_dtype
+        )
+
+        return Tensor(shape=out_shape, dtype=out_dtype, node=node)
+
+    def __mul__(self, other):
+        other = self._normalize_operand(other)
+
+        out_shape = ShapeInference([self.shape, other.shape], Op.MUL).infer_out_shape()
+
+        out_dtype = least_upper_dtype(self.dtype, other.dtype)
+        node = _make_node(
+            op=Op.MUL, inputs=[self.node, other], shape=out_shape, dtype=out_dtype
+        )
+
+        return Tensor(shape=out_shape, dtype=out_dtype, node=node)
+
+    def __rmul__(self, other):
+        return self.__mul__(other)
+
+    def __truediv__(self, other):
+        other = self._normalize_operand(other)
+
+        out_shape = ShapeInference([self.shape, other.shape], Op.DIV).infer_out_shape()
+
+        out_dtype = least_upper_dtype(self.dtype, other.dtype)
+        node = _make_node(
+            op=Op.DIV, inputs=[self.node, other], shape=out_shape, dtype=out_dtype
+        )
+
+        return Tensor(shape=out_shape, dtype=out_dtype, node=node)
+
+    def __rtruediv__(self, other):
+        other = self._normalize_operand(other)
+
+        out_shape = ShapeInference([other.shape, self.shape], Op.DIV).infer_out_shape()
+
+        out_dtype = least_upper_dtype(other.dtype, self.dtype)
+        node = _make_node(
+            op=Op.DIV, inputs=[other, self.node], shape=out_shape, dtype=out_dtype
+        )
+
+        return Tensor(shape=out_shape, dtype=out_dtype, node=node)
+
+    def __neg__(self):
+        return self * -1
+
+    def exp(self):
+        """Elementwise exp; float-only (matches torch, not NumPy promotion)."""
+        if self.dtype.kind != "float":
+            raise TypeError(f"exp needs float dtype, got {self.dtype}")
+        out_shape = ShapeInference([self.shape], Op.EXP).infer_out_shape()
+        node = _make_node(
+            op=Op.EXP, inputs=[self.node], shape=out_shape, dtype=self.dtype
+        )
+        return Tensor(shape=out_shape, dtype=self.dtype, node=node)
+
+    def log(self):
+        """Elementwise natural log; float-only, inputs must be positive."""
+        if self.dtype.kind != "float":
+            raise TypeError(f"log needs float dtype, got {self.dtype}")
+        out_shape = ShapeInference([self.shape], Op.LOG).infer_out_shape()
+        node = _make_node(
+            op=Op.LOG, inputs=[self.node], shape=out_shape, dtype=self.dtype
+        )
+        return Tensor(shape=out_shape, dtype=self.dtype, node=node)
+
+    def sqrt(self):
+        """Elementwise square root; float-only, negative inputs give nan."""
+        if self.dtype.kind != "float":
+            raise TypeError(f"sqrt needs float dtype, got {self.dtype}")
+        out_shape = ShapeInference([self.shape], Op.SQRT).infer_out_shape()
+        node = _make_node(
+            op=Op.SQRT, inputs=[self.node], shape=out_shape, dtype=self.dtype
+        )
+        return Tensor(shape=out_shape, dtype=self.dtype, node=node)
+
+    def tanh(self):
+        """Elementwise tanh; float-only."""
+        if self.dtype.kind != "float":
+            raise TypeError(f"tanh needs float dtype, got {self.dtype}")
+        out_shape = ShapeInference([self.shape], Op.TANH).infer_out_shape()
+        node = _make_node(
+            op=Op.TANH, inputs=[self.node], shape=out_shape, dtype=self.dtype
+        )
+        return Tensor(shape=out_shape, dtype=self.dtype, node=node)
+
+    def __matmul__(self, other):
+        return self.matmul(other)
+
+    def matmul(self, other):
+        """Matrix multiply over the last two dims; batch dims must match.
+
+        This is the N-D op with identical leading batch dims (v1 of
+        `docs/notes/BATCHED_MATMUL.md`). Batch broadcasting and rank-1 operands
+        are deferred, not silent: they raise.
+        """
+        if not isinstance(other, Tensor):
+            raise TypeError(f"matmul requires a Tensor, got {type(other).__name__}")
+        if len(self.shape) < 2 or len(other.shape) < 2:
+            raise ValueError(
+                f"matmul needs rank >= 2, got {self.shape} @ {other.shape}"
+            )
+        if self.shape[-1] != other.shape[-2]:
+            raise ValueError(f"matmul inner dims differ: {self.shape} @ {other.shape}")
+        if tuple(self.shape[:-2]) != tuple(other.shape[:-2]):
+            raise ValueError(
+                "matmul batch dims must match (no broadcasting yet), "
+                f"got {self.shape} @ {other.shape}"
+            )
+        out_shape = tuple(self.shape[:-2]) + (self.shape[-2], other.shape[-1])
+        out_dtype = least_upper_dtype(self.dtype, other.dtype)
+        node = _make_node(
+            op=Op.MATMUL,
+            inputs=[self.node, other.node],
+            shape=out_shape,
+            dtype=out_dtype,
+        )
+        return Tensor(shape=out_shape, dtype=out_dtype, node=node)
+
+    def sum(self, dim=None):
+        """Sum over dims (negative allowed, like torch); reduced dims are dropped."""
+        if dim is None:
+            axes = tuple(range(len(self.shape)))
+        elif isinstance(dim, int):
+            axes = (dim,)
+        else:
+            axes = tuple(dim)
+        norm = set()
+        for a in axes:
+            if isinstance(a, bool) or not isinstance(a, int):
+                raise TypeError(f"sum dim must be an int, got {a!r}")
+            a = a + len(self.shape) if a < 0 else a
+            if not 0 <= a < len(self.shape):
+                raise ValueError(f"sum dim {a} out of range for shape {self.shape}")
+            norm.add(a)
+        axes = tuple(sorted(norm))
+        new_shape = tuple(d for i, d in enumerate(self.shape) if i not in norm)
+        node = _make_node(
+            op=Op.SUM, inputs=[self.node], shape=new_shape, dtype=self.dtype, arg=axes
+        )
+        return Tensor(shape=new_shape, dtype=self.dtype, node=node)
+
+    def max(self, dim=None):
+        """Max over dims (negative allowed); reduced dims are dropped.
+
+        Ties split the gradient equally; max over an empty axis raises
+        at execution (NumPy/torch agree it is undefined).
+        """
+        if dim is None:
+            axes = tuple(range(len(self.shape)))
+        elif isinstance(dim, int):
+            axes = (dim,)
+        else:
+            axes = tuple(dim)
+        norm = set()
+        for a in axes:
+            if isinstance(a, bool) or not isinstance(a, int):
+                raise TypeError(f"max dim must be an int, got {a!r}")
+            a = a + len(self.shape) if a < 0 else a
+            if not 0 <= a < len(self.shape):
+                raise ValueError(f"max dim {a} out of range for shape {self.shape}")
+            norm.add(a)
+        axes = tuple(sorted(norm))
+        new_shape = tuple(d for i, d in enumerate(self.shape) if i not in norm)
+        node = _make_node(
+            op=Op.MAX, inputs=[self.node], shape=new_shape, dtype=self.dtype, arg=axes
+        )
+        return Tensor(shape=new_shape, dtype=self.dtype, node=node)
+
+    def eq(self, other):
+        """Elementwise ==; always bool dtype (used for one-hot masks)."""
+        other = self._normalize_operand(other)
+        out_shape = ShapeInference([self.shape, other.shape], Op.EQ).infer_out_shape()
+        node = _make_node(
+            op=Op.EQ, inputs=[self.node, other], shape=out_shape, dtype=dtypes.bool
+        )
+        return Tensor(shape=out_shape, dtype=dtypes.bool, node=node)
+
+    def reshape(self, *dims):
+        """Reshaped view (copies only if non-contiguous); one -1 infers the dim."""
+        new_shape = self._shape_arg(dims, "reshape")
+        if list(new_shape).count(-1) > 1:
+            raise ValueError(
+                f"reshape {self.shape} -> {new_shape}: only one -1 allowed"
+            )
+        if -1 in new_shape:
+            concrete = [d for d in (*self.shape, *new_shape) if d != -1]
+            if any(isinstance(d, bool) or not isinstance(d, int) for d in concrete):
+                raise ValueError(
+                    f"reshape with -1 needs concrete shapes, got {self.shape} -> {new_shape}"
+                )
+            known = 1
+            for d in new_shape:
+                if d != -1:
+                    known *= d
+            total = prod(self.shape)
+            if total % known != 0:
+                raise ValueError(
+                    f"reshape {self.shape} -> {new_shape}: element count differs"
+                )
+            new_shape = tuple(total // known if d == -1 else d for d in new_shape)
+        if prod(self.shape) != prod(new_shape):
+            raise ValueError(
+                f"reshape {self.shape} -> {new_shape}: element count differs"
+            )
+        node = _make_node(
+            op=Op.RESHAPE, inputs=[self.node], shape=new_shape, dtype=self.dtype
+        )
+        return Tensor(shape=new_shape, dtype=self.dtype, node=node)
+
+    def permute(self, *axes):
+        """Permuted view over the same bytes."""
+        if len(axes) == 1 and isinstance(axes[0], (tuple, list)):
+            axes = tuple(axes[0])
+        else:
+            axes = tuple(axes)
+        for a in axes:
+            if isinstance(a, bool) or not isinstance(a, int):
+                raise TypeError(f"permute axes must be ints, got {a!r}")
+        if sorted(axes) != list(range(len(self.shape))):
+            raise ValueError(
+                f"permute axes {axes} are not a permutation of rank {len(self.shape)}"
+            )
+        new_shape = tuple(self.shape[a] for a in axes)
+        node = _make_node(
+            op=Op.PERMUTE,
+            inputs=[self.node],
+            shape=new_shape,
+            dtype=self.dtype,
+            arg=axes,
+        )
+        return Tensor(shape=new_shape, dtype=self.dtype, node=node)
+
+    def expand(self, *dims):
+        """Broadcasted view; each new dim must be 1 or match."""
+        new_shape = self._shape_arg(dims, "expand")
+        if len(new_shape) < len(self.shape):
+            raise ValueError(f"cannot expand {self.shape} to smaller rank {new_shape}")
+        offset = len(new_shape) - len(self.shape)
+        for i, old in enumerate(self.shape):
+            new = new_shape[offset + i]
+            if not (old == new or is_one(old)):
+                raise ValueError(f"cannot expand dim {old!r} to {new!r}")
+        node = _make_node(
+            op=Op.EXPAND, inputs=[self.node], shape=new_shape, dtype=self.dtype
+        )
+        return Tensor(shape=new_shape, dtype=self.dtype, node=node)
+
+    def narrow(self, dim, start, length):
+        """Slice along one dim; forward-only (no grad rule yet)."""
+        for name, value in (("dim", dim), ("start", start), ("length", length)):
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise TypeError(f"narrow {name} must be an int, got {value!r}")
+        if not 0 <= dim < len(self.shape):
+            raise ValueError(f"narrow dim {dim} out of range for shape {self.shape}")
+        if not (0 <= start and 0 <= length):
+            raise ValueError(
+                f"narrow start={start} length={length} must be non-negative"
+            )
+        size = self.shape[dim]
+        if isinstance(size, bool) or not isinstance(size, int):
+            raise ValueError(f"cannot narrow symbolic dim of size {size!r}")
+        if start + length > size:
+            raise ValueError(
+                f"narrow [{start}:{start + length}] exceeds dim size {size}"
+            )
+        new_shape = tuple(length if i == dim else s for i, s in enumerate(self.shape))
+        node = _make_node(
+            op=Op.NARROW,
+            inputs=[self.node],
+            shape=new_shape,
+            dtype=self.dtype,
+            arg=(dim, start, length),
+        )
+        return Tensor(shape=new_shape, dtype=self.dtype, node=node)
+
+    def numel(self) -> int:
+        """Total element count."""
+        n = 1
+        for d in self.shape:
+            n *= d
+        return n
+
+    @property
+    def ndim(self) -> int:
+        """Rank of the tensor."""
+        return len(self.shape)
+
+    @property
+    def requires_grad(self) -> bool:
+        """Whether this leaf participates in gradient computation."""
+        return self.node.requires_grad
+
+    @requires_grad.setter
+    def requires_grad(self, value: bool) -> None:
+        if self.node.op is not Op.INPUT:
+            raise RuntimeError("requires_grad can only be set on a leaf tensor")
+        self.node.requires_grad = bool(value)
+
+    def requires_grad_(self, value: bool = True) -> "Tensor":
+        """Set `requires_grad` in place and return self (PyTorch-style)."""
+        self.requires_grad = value
+        return self
+
+    def __len__(self) -> int:
+        if not self.shape:
+            raise TypeError("len() of a 0-d tensor")
+        return self.shape[0]
+
+    def realize(self, *others, backend="c"):
+        """Run the graph needed to give these tensors values; returns self.
+
+        Idempotent: already-realized tensors are skipped, and several
+        tensors realize together as one multi-root graph (the same shape
+        as tinygrad's `realize(*tensors)`).
+        """
+        tensors = (self, *others)
+        pending = []
+        seen = set()
+        for t in tensors:
+            if t.buffer is None and t.node not in seen:
+                seen.add(t.node)
+                pending.append(t)
+        if not pending:
+            return self
+        roots = [t.node for t in pending]
+        stitch = Stitch(roots)
+        if backend == "interp":
+            values = Executor(stitch).run()
+        else:
+            candidates = Scheduler(stitch).schedule()
+            values = Executor(stitch).run_candidates(candidates, backend=backend)
+        if len(roots) == 1:
+            values = {roots[0]: values}
+        for t in pending:
+            handle = values[t.node]
+            if not isinstance(handle, Handle):
+                raise RuntimeError(f"realize did not produce a buffer for {t!r}")
+            buf = handle.buffer
+            if isinstance(buf, View):
+                buf = materialize_view(buf)
+            t.buffer = buf
+            t.strides = strides_for_shape(t.shape)
+        return self
+
+    def tolist(self):
+        """Nested Python lists matching `shape`, realizing if necessary."""
+        if self.buffer is None:
+            self.realize()
+        return _nest(self.data, self.shape)
+
+    def item(self):
+        """The single element of a 1-element tensor as a Python scalar."""
+        if self.numel() != 1:
+            raise ValueError(f"item() needs exactly 1 element, got shape {self.shape}")
+        if self.buffer is None:
+            self.realize()
+        (value,) = self.data
+        return value
+
+    def mean(self, dim=None) -> "Tensor":
+        """Mean over all elements, or over dims (no keepdim yet)."""
+        out = self.sum() if dim is None else self.sum(dim)
+        return out / float(self.numel() // out.numel())
+
+    def softmax(self, dim: int = -1) -> "Tensor":
+        """Stable softmax over one dim (max-subtracted, then exp and divide).
+
+        A composition of existing ops, not a fused kernel: `max`, `sum`,
+        `exp`, `sub`, `div` each keep their own grad rule. Attention's
+        per-row normalization is the second caller, so it lives here.
+        """
+        rank = len(self.shape)
+        if isinstance(dim, bool) or not isinstance(dim, int):
+            raise TypeError(f"softmax dim must be an int, got {dim!r}")
+        if not -rank <= dim < rank:
+            raise ValueError(f"softmax dim {dim} out of range for shape {self.shape}")
+        if self.dtype.kind != "float":
+            raise TypeError(f"softmax needs float dtype, got {self.dtype}")
+        dim = dim % rank
+        shifted = self - Tensor._expand_reduced(self.max(dim), self.shape, (dim,))
+        e = shifted.exp()
+        return e / Tensor._expand_reduced(e.sum(dim), self.shape, (dim,))
+
+    @staticmethod
+    def _expand_reduced(t: "Tensor", shape, dims) -> "Tensor":
+        """Broadcast a reduced tensor back to `shape` by re-inserting 1s."""
+        reduced = set(dims)
+        full = []
+        it = iter(t.shape)
+        for i in range(len(shape)):
+            full.append(1 if i in reduced else next(it))
+        return t.reshape(*full).expand(*shape)
+
+    @property
+    def T(self) -> "Tensor":
+        """Reversed-dimensions view, like the standard transpose shortcut."""
+        return self.permute(*reversed(range(len(self.shape))))
+
+    def transpose(self, dim0: int, dim1: int) -> "Tensor":
+        """Swap two dims (negative dims allowed, like the standard frameworks)."""
+        rank = len(self.shape)
+        for name, d in (("dim0", dim0), ("dim1", dim1)):
+            if isinstance(d, bool) or not isinstance(d, int):
+                raise TypeError(f"transpose {name} must be an int, got {d!r}")
+        dim0 = dim0 + rank if dim0 < 0 else dim0
+        dim1 = dim1 + rank if dim1 < 0 else dim1
+        for d in (dim0, dim1):
+            if not 0 <= d < rank:
+                raise ValueError(f"transpose dim {d} out of range for rank {rank}")
+        axes = list(range(rank))
+        axes[dim0], axes[dim1] = axes[dim1], axes[dim0]
+        return self.permute(*axes)
+
+    @property
+    def grad(self):
+        """Accumulated gradient (None until backward runs)."""
+        return self.node.grad
+
+    @grad.setter
+    def grad(self, value):
+        """Replace the gradient (e.g. after clipping) or clear it with None."""
+        if value is not None:
+            if not isinstance(value, Tensor):
+                raise TypeError(
+                    f"grad must be a Tensor or None, got {type(value).__name__}"
+                )
+            if value.shape != self.shape:
+                raise ValueError(
+                    f"grad shape {value.shape} does not match {self.shape}"
+                )
+        self.node.grad = value
+
+    def zero_grad(self):
+        """Clear the accumulated gradient."""
+        self.grad = None
+
+    def copy_(self, other: "Tensor") -> "Tensor":
+        """Overwrite this tensor's own buffer with `other`'s values in place.
+
+        Keeps node and buffer identity, so optimizer updates do not rebind
+        parameters. Views are immutable metadata and are rejected.
+        """
+        if not isinstance(other, Tensor):
+            raise TypeError(f"copy_ needs a Tensor, got {type(other).__name__}")
+        if self.shape != other.shape or self.dtype is not other.dtype:
+            raise ValueError(
+                f"copy_ shape/dtype mismatch: {self.shape}/{self.dtype} "
+                f"vs {other.shape}/{other.dtype}"
+            )
+        if self.buffer is None:
+            self.realize()
+        if isinstance(self.buffer, View):
+            raise RuntimeError("copy_ needs a tensor with its own buffer, not a view")
+        src = other.buffer
+        if src is None:
+            other.realize()
+            src = other.buffer
+        if isinstance(src, View):
+            src = materialize_view(src)
+        self.buffer.copy_from(src)
+        return self
+
+    def detach(self):
+        """Realize into a fresh INPUT tensor, cut from the graph."""
+        stitch = Stitch(self.node)
+        realized = Executor(stitch).run_candidates(
+            Scheduler(stitch).schedule(), backend="c"
+        )
+        return _rewrap_input(self, realized)
+
+    @staticmethod
+    def compile_session():
+        """A reusable `CompileSession` (for callers that bunch realizations)."""
+        return CompileSession()
+
+    @staticmethod
+    def detach_all(tensors, session=None):
+        """Realize update expressions into fresh INPUTs, bunching compiles.
+
+        Without a session each tensor detaches alone (one bundle per
+        graph). With a caller-owned `CompileSession` — reused across
+        steps — all updates plan first and compile into one shared
+        library, then execute. Results are identical either way.
+        """
+        tensors = list(tensors)
+        if session is None:
+            return [t.detach() for t in tensors]
+        if not tensors:
+            return []
+        # One multi-root graph: updates share no inputs, but planning and
+        # launching them in one pass removes N schedule/plan/run cycles.
+        stitch = Stitch([t.node for t in tensors])
+        candidates = Scheduler(stitch).schedule()
+        Executor(stitch).plan_into(candidates, frozenset(), None, session)
+        session.compile()
+        realized = Executor(stitch).run_candidates(
+            candidates, backend="c", session=session
+        )
+        if len(tensors) == 1:
+            realized = {tensors[0].node: realized}
+        return [_rewrap_input(t, realized[t.node]) for t in tensors]
+
+    def backward(self, gradient=None, backend="c", replay=None, targets=None):
+        """Reverse-mode grads for differentiable leaves.
+
+        Needs a scalar output or an explicit `gradient`. With `targets=None`
+        every `requires_grad` leaf is differentiated; pass a list of leaves
+        to restrict (and prune) the backward graph.
+        """
+        from mu.tensor.autograd import backward as _backward
+
+        _backward(self, gradient, backend, replay, targets)
+
+    @staticmethod
+    def _shape_arg(dims, op_name):
+        if len(dims) == 1 and isinstance(dims[0], (tuple, list)):
+            dims = tuple(dims[0])
+        else:
+            dims = tuple(dims)
+        for d in dims:
+            if isinstance(d, bool) or not isinstance(d, (int, Var, Expr)):
+                raise TypeError(
+                    f"{op_name} dims must be int or symbolic Dim, got {d!r}"
+                )
+        return dims
+
+    def _calculate_shape(self, data):
+        # covers only python list now
+        if not isinstance(data, list):
+            return ()
+        if len(data) == 0:
+            return (0,)
+
+        inner_shape = self._calculate_shape(data[0])
+        return (len(data),) + inner_shape
+
+    def _flatten(self, data):
+        if not isinstance(data, list):
+            return [data]
+
+        result = []
+        for item in data:
+            result.extend(self._flatten(item))
+        return result
+
+    def _normalize_operand(self, value):
+        if isinstance(value, Node):
+            return value
+        elif isinstance(value, Tensor):
+            return value.node
+        else:
+            value = Node(
+                op=Op.CONST, inputs=[], shape=(), dtype=infer_dtype(value), value=value
+            )
+        return value

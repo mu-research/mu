@@ -1,0 +1,65 @@
+"""Multi-head self-attention over `(batch, seq, d_model)` inputs.
+
+Built on the batched matmul (`docs/notes/BATCHED_MATMUL.md`): scores and outputs
+are one kernel launch each per matmul instead of broadcast products that
+materialize `(B, H, S, S, Dh)`. `q @ k^T` and the `* scale` epilogue share
+a kernel via matmul-epilogue absorption.
+"""
+
+import math
+
+from mu.nn.linear import Linear
+from mu.nn.module import Module
+from mu.tensor import Tensor
+
+
+class MultiHeadAttention(Module):
+    """Self-attention over `(batch, seq, d_model)` with `heads` heads."""
+
+    def __init__(self, d_model: int, heads: int) -> None:
+        super().__init__()
+        if d_model <= 0 or heads <= 0:
+            raise ValueError(
+                f"MultiHeadAttention needs positive sizes, got {(d_model, heads)}"
+            )
+        if d_model % heads:
+            raise ValueError(f"d_model {d_model} is not divisible by heads {heads}")
+        self.d_model = d_model
+        self.heads = heads
+        self.d_head = d_model // heads
+        self.q_proj = Linear(d_model, d_model)
+        self.k_proj = Linear(d_model, d_model)
+        self.v_proj = Linear(d_model, d_model)
+        self.out_proj = Linear(d_model, d_model)
+
+    def forward(self, x: Tensor) -> Tensor:
+        """Pre-norm multi-head attention with residual (batch, seq, d_model)."""
+        if len(x.shape) != 3:
+            raise ValueError(
+                f"MultiHeadAttention needs (batch, seq, d_model), got {x.shape}"
+            )
+        b, s, d = x.shape
+        if d != self.d_model:
+            raise ValueError(
+                f"MultiHeadAttention expected d_model {self.d_model}, got {d}"
+            )
+        h, dh = self.heads, self.d_head
+        q = _heads(self.q_proj(x), b, s, h, dh)
+        k = _heads(self.k_proj(x), b, s, h, dh)
+        v = _heads(self.v_proj(x), b, s, h, dh)
+
+        scale = 1.0 / math.sqrt(dh)
+        # Pre-scale q, not the scores: a single-MUL epilogue on the matmul
+        # would put the matmul node itself into the backward checkpoint set,
+        # forcing the group onto the interpreter (`docs/notes/BATCHED_MATMUL.md`,
+        # known limitation). Algebraically identical up to float rounding.
+        scores = (q * scale).matmul(k.permute(0, 1, 3, 2))
+        p = scores.softmax(dim=3)
+        out = p.matmul(v)
+        joined = out.permute(0, 2, 1, 3).reshape(b, s, d)
+        return self.out_proj(joined)
+
+
+def _heads(t: Tensor, b, s, h, dh) -> Tensor:
+    """(B, S, D) -> (B, H, S, Dh)."""
+    return t.reshape(b, s, h, dh).permute(0, 2, 1, 3)

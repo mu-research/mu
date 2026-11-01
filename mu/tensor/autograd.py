@@ -1,0 +1,301 @@
+"""Reverse-mode autograd: VJP rules and `backward` orchestration.
+
+Lives beside `tensor.py` (which owns the public API). `tensor.py` imports
+this lazily inside `Tensor.backward`, so this module may import `Tensor`
+normally without creating a cycle.
+
+The whole forward + loss + every parameter gradient is handed to the
+scheduler as one DAG, so fusion can see across the fwd/bwd boundary and the
+loss value comes out as a by-product (`docs/notes/DESIGN_REALIZATION.md`).
+"""
+
+from mu.dim import strides_for_shape
+from mu.executor.executor import CompileSession, Executor, materialize_view
+from mu.scheduler.scheduler import Scheduler
+from mu.stitch.stitch import Node, Op, Stitch
+from mu.storage import Handle, View
+from mu.tensor.tensor import Tensor
+
+
+def _normalize_targets(targets, topo, topo_set):
+    """Validated leaf targets; `None` means every tracking leaf."""
+    if targets is None:
+        return [n for n in topo if n.op is Op.INPUT and n.requires_grad]
+    out = []
+    for t in targets:
+        node = t.node if isinstance(t, Tensor) else t
+        if node not in topo_set:
+            raise ValueError("backward target is not in this graph")
+        if node.op is not Op.INPUT:
+            raise ValueError("backward targets must be leaf tensors")
+        if not node.requires_grad:
+            raise ValueError("backward target does not require grad")
+        out.append(node)
+    # stable de-duplication, preserving caller order
+    return list(dict.fromkeys(out))
+
+
+def _needed_nodes(targets, topo):
+    """Nodes on a path from a target up to the output (target descendants)."""
+    consumers: dict = {}
+    for node in topo:
+        for inp in node.inputs:
+            consumers.setdefault(inp, []).append(node)
+    needed: set = set()
+    stack = list(targets)
+    while stack:
+        node = stack.pop()
+        if node in needed:
+            continue
+        needed.add(node)
+        stack.extend(consumers.get(node, ()))
+    return needed
+
+
+def _normalize_gradient(tensor, gradient):
+    if gradient is None:
+        if tensor.shape != ():
+            raise ValueError(
+                f"backward needs a scalar output or an explicit grad, got shape {tensor.shape}"
+            )
+        return Tensor(1.0)
+    if not isinstance(gradient, Tensor):
+        raise TypeError(
+            f"backward grad must be a Tensor, got {type(gradient).__name__}"
+        )
+    if gradient.shape != tensor.shape:
+        raise ValueError(
+            f"backward grad shape {gradient.shape} does not match output shape {tensor.shape}"
+        )
+    return gradient
+
+
+def grad_expressions(tensor, gradient=None, targets=None, accumulate=False):
+    """Lazy gradients for validated leaf `targets`, without realizing.
+
+    Used by `backward` (accumulating) and by `CompiledStep` (fresh graph per
+    captured step). Only branches on a path from the output to a target are
+    differentiated.
+    """
+    gradient = _normalize_gradient(tensor, gradient)
+    topo = Stitch(tensor.node).topo_sort()
+    targets = _normalize_targets(targets, topo, set(topo))
+    if not targets:
+        return {}
+    needed = _needed_nodes(targets, topo)
+    grads = {tensor.node: gradient}
+    for node in reversed(topo):
+        if node not in needed:
+            continue
+        g = grads.get(node)
+        if g is None:
+            continue
+        for inp, g_in in _vjp(tensor, node, g):
+            if inp not in needed:
+                continue
+            grads[inp] = g_in if inp not in grads else grads[inp] + g_in
+    out = {node: grads[node] for node in targets if node in grads}
+    missing = [node for node in targets if node not in grads]
+    if missing:
+        raise ValueError(f"backward targets were not reached: {missing}")
+    if not accumulate:
+        return out
+    # Gradients accumulate across backward() calls until `zero_grad()`. Fold
+    # `existing + new` into the same graph so it rides the one realize.
+    for node, g in out.items():
+        existing = node.grad
+        if existing is None:
+            continue
+        if existing.shape != g.shape:
+            raise ValueError(
+                f"cannot accumulate grad: existing shape {existing.shape} "
+                f"vs new {g.shape}"
+            )
+        if existing.dtype is not g.dtype:
+            raise TypeError(
+                f"cannot accumulate grad: existing dtype {existing.dtype} "
+                f"vs new {g.dtype}"
+            )
+        out[node] = existing + g
+    return out
+
+
+def backward(tensor, gradient=None, backend="c", replay=None, targets=None):
+    """Reverse-mode grads for INPUT leaves; needs a scalar or explicit grad."""
+    if backend not in ("c", "interp"):
+        raise ValueError(f"backend must be 'c' or 'interp', got {backend!r}")
+    grads_out = grad_expressions(tensor, gradient, targets, accumulate=True)
+    if not grads_out:
+        return
+    # The loss itself is a root too: forward + loss + every gradient is
+    # one graph, so the forward runs once per step and the loss value is
+    # a by-product rather than a second realization.
+    roots = [tensor.node] + [grads_out[node].node for node in grads_out]
+    stitch = Stitch(roots)
+    if backend == "interp":
+        values = Executor(stitch).run()
+    else:
+        session = CompileSession()
+        candidates = Scheduler(stitch).schedule()
+        Executor(stitch).plan_into(candidates, frozenset(), replay, session)
+        session.compile()
+        values = Executor(stitch).run_candidates(
+            candidates, backend="c", replay=replay, session=session
+        )
+    if len(roots) == 1:
+        values = {roots[0]: values}
+    loss_handle = values[tensor.node]
+    if isinstance(loss_handle, Handle):
+        loss_buf = loss_handle.buffer
+        if isinstance(loss_buf, View):
+            loss_buf = materialize_view(loss_buf)
+        tensor.buffer = loss_buf
+        tensor.strides = strides_for_shape(tensor.shape)
+    for node, g in grads_out.items():
+        h = values[g.node]
+        if not isinstance(h, Handle):
+            raise RuntimeError(f"gradient for {node!r} did not realize a buffer")
+        # A grad is a value, not a recipe: rewrap the realized buffer in a
+        # fresh INPUT node so update expressions like `w - lr * w.grad`
+        # do not embed the grad graph.
+        buf = h.buffer
+        if isinstance(buf, View):
+            buf = materialize_view(buf)
+        grad_node = Node(
+            op=Op.INPUT, inputs=[], shape=h.shape, dtype=h.dtype, value=buf
+        )
+        node.grad = Tensor(node=grad_node, shape=h.shape, dtype=h.dtype, buffer=buf)
+
+
+def _as_handle(n):
+    return Tensor(node=n)
+
+
+def _unbroadcast(grad, shape):
+    shape = tuple(shape)
+    current = grad.shape
+    pad = len(current) - len(shape)
+    axes = [
+        i
+        for i in range(len(current))
+        if i < pad or (shape[i - pad] == 1 and current[i] != 1)
+    ]
+    for ax in sorted(axes, reverse=True):
+        grad = grad.sum(ax)
+    if grad.shape != shape:
+        grad = grad.reshape(*shape)
+    return grad
+
+
+def _vjp(tensor, node, grad):
+    if node.op is Op.ADD:
+        pairs = [(node.inputs[0], grad), (node.inputs[1], grad)]
+    elif node.op is Op.SUB:
+        pairs = [(node.inputs[0], grad), (node.inputs[1], -grad)]
+    elif node.op is Op.MUL:
+        a = _as_handle(node.inputs[0])
+        b = _as_handle(node.inputs[1])
+        pairs = [(node.inputs[0], grad * b), (node.inputs[1], grad * a)]
+    elif node.op is Op.DIV:
+        a = _as_handle(node.inputs[0])
+        b = _as_handle(node.inputs[1])
+        pairs = [
+            (node.inputs[0], grad / b),
+            (node.inputs[1], -(grad * a / (b * b))),
+        ]
+    elif node.op is Op.EXP:
+        (x,) = node.inputs
+        pairs = [(x, grad * _as_handle(x).exp())]
+    elif node.op is Op.LOG:
+        (x,) = node.inputs
+        pairs = [(x, grad / _as_handle(x))]
+    elif node.op is Op.SQRT:
+        (x,) = node.inputs
+        pairs = [(x, grad * 0.5 / _as_handle(x).sqrt())]
+    elif node.op is Op.TANH:
+        (x,) = node.inputs
+        y = _as_handle(x).tanh()
+        pairs = [(x, grad * (1.0 - y * y))]
+    elif node.op is Op.MATMUL:
+        a = _as_handle(node.inputs[0])
+        b = _as_handle(node.inputs[1])
+        axes = list(range(len(node.shape)))
+        axes[-2], axes[-1] = axes[-1], axes[-2]
+        pairs = [
+            (node.inputs[0], grad.matmul(b.permute(*axes))),
+            (node.inputs[1], a.permute(*axes).matmul(grad)),
+        ]
+    elif node.op is Op.SUM:
+        (x,) = node.inputs
+        reduced = set(node.arg)
+        if not reduced:
+            pairs = [(x, grad)]
+        else:
+            full = []
+            it = iter(grad.shape)
+            for i in range(len(x.shape)):
+                full.append(1 if i in reduced else next(it))
+            pairs = [(x, grad.reshape(*full).expand(*x.shape))]
+    elif node.op is Op.MAX:
+        (x,) = node.inputs
+        reduced = set(node.arg)
+        full = []
+        it = iter(grad.shape)
+        for i in range(len(x.shape)):
+            full.append(1 if i in reduced else next(it))
+        grad_full = grad.reshape(*full).expand(*x.shape)
+        max_full = _as_handle(node).reshape(*full).expand(*x.shape)
+        mask = _as_handle(x).eq(max_full) * 1.0
+        if reduced:
+            count = mask.sum(dim=node.arg).reshape(*full).expand(*x.shape)
+        else:
+            count = mask
+        pairs = [(x, grad_full * mask / count)]
+    elif node.op is Op.EQ:
+        raise NotImplementedError(
+            "eq has no grad rule: boolean masks are not differentiable"
+        )
+    elif node.op is Op.RESHAPE:
+        (x,) = node.inputs
+        pairs = [(x, grad.reshape(*x.shape))]
+    elif node.op is Op.PERMUTE:
+        (x,) = node.inputs
+        inv = [0] * len(node.arg)
+        for i, ax in enumerate(node.arg):
+            inv[ax] = i
+        pairs = [(x, grad.permute(*inv))]
+    elif node.op is Op.EXPAND:
+        (x,) = node.inputs
+        pairs = [(x, _unbroadcast(grad, x.shape))]
+    elif node.op is Op.NARROW:
+        (x,) = node.inputs
+        dim, start, _length = node.arg
+        pairs = [(x, _pad_grad(grad, dim, start, x.shape))]
+    elif node.op is Op.PAD:
+        (x,) = node.inputs
+        dim, start = node.arg
+        pairs = [(x, grad.narrow(dim, start, x.shape[dim]))]
+    elif node.op in (Op.INPUT, Op.CONST):
+        pairs = []
+    else:
+        raise NotImplementedError(f"no grad rule for {node.op}")
+    out = []
+    for inp, g in pairs:
+        if inp.op is Op.CONST:
+            continue
+        if g.shape != inp.shape:
+            g = _unbroadcast(g, inp.shape)
+        out.append((inp, g))
+    return out
+
+
+def _pad_grad(grad, dim, start, out_shape):
+    """Adjoint of `narrow`: a zero buffer with `grad` written at `start`."""
+    node = Node(
+        op=Op.PAD,
+        inputs=[grad.node],
+        shape=tuple(out_shape),
+        dtype=grad.dtype,
+        arg=(dim, start),
+    )
+    return Tensor(shape=tuple(out_shape), dtype=grad.dtype, node=node)

@@ -1,0 +1,620 @@
+"""Kernel IR: device-agnostic execution plan for one fused group.
+
+A `Kernel` says what to compute (linearized elementwise ops over input
+buffers) and how to iterate (output shape). No registers, no SIMD, no
+threadgroups. Lowering to C/Metal/CUDA consumes this IR.
+"""
+
+from __future__ import annotations
+
+from mu.dim import resolve, resolve_shape, strides_for_shape
+from mu.stitch.stitch import FAMILY, Node, Op
+
+
+class UnsupportedKernel(Exception):
+    """A group cannot be compiled to a kernel (yet)."""
+
+
+class KernelBuffer:
+    """An external tensor input: base buffer plus concrete address math."""
+
+    __slots__ = ("buffer", "shape", "strides", "offset")
+
+    def __init__(self, buffer, shape, strides, offset):
+        self.buffer = buffer
+        self.shape = shape
+        self.strides = strides
+        self.offset = offset
+
+    @property
+    def dtype(self):
+        return self.buffer.dtype
+
+
+class Kernel:
+    __slots__ = (
+        "out_shape",
+        "out_strides",
+        "out_dtype",
+        "inputs",
+        "ops",
+        "node_dtypes",
+        "out_ref",
+    )
+
+    def __init__(
+        self, out_shape, out_strides, out_dtype, inputs, ops, node_dtypes, out_ref
+    ):
+        self.out_shape = out_shape
+        self.out_strides = out_strides
+        self.out_dtype = out_dtype
+        self.inputs = inputs
+        self.ops = ops
+        self.node_dtypes = node_dtypes
+        self.out_ref = out_ref
+
+
+def _concrete_shape(shape):
+    """Resolve a shape to ints, mapping unbound symbols to UnsupportedKernel.
+
+    Not a duplicate of `storage.concrete`: that returns raw `resolve_shape`
+    and lets `KeyError` escape, while a kernel that cannot bind a symbol
+    must surface as `UnsupportedKernel` so the executor falls back to the
+    interpreter. `kernel_ir` also may not import `storage` (layer rule).
+    """
+    try:
+        return resolve_shape(tuple(shape), {})
+    except KeyError as e:
+        raise UnsupportedKernel(f"symbolic shape {shape}: {e}") from e
+
+
+def _concrete_dim(dim):
+    """Resolve one dim, mapping unbound symbols to UnsupportedKernel."""
+    try:
+        return resolve(dim, {})
+    except KeyError as e:
+        raise UnsupportedKernel(f"symbolic dim {dim!r}: {e}") from e
+
+
+def contiguous_strides(shape):
+    """Row-major strides for a concrete shape; single source is `dim`.
+
+    Exposed here (not re-implemented in `backends`) because backends may
+    import `kernel_ir` but not `dim` (layer rule), and duplicated stride
+    math has already caused real bugs.
+    """
+    return strides_for_shape(tuple(shape))
+
+
+def build_kernel(nodes, terminal, resolve_input, aliases=None, prebound=()):
+    """Build a Kernel for one fused group evaluated at `terminal`.
+
+    `nodes` are the group's compute nodes in order. `resolve_input(node)`
+    returns ("lit", value, kind, bits) for scalars or ("buf", base, shape,
+    strides, offset) for tensor inputs. `aliases` maps nodes to precomputed
+    refs (e.g. a matmul's accumulator as ("acc",)); aliased nodes are never
+    lowered themselves. `prebound` lists nodes whose buffers are bound first
+    (in order), so later refs share their indices instead of allocating new
+    input slots. Refs: ("buf", i), ("tmp", j), ("acc",),
+    ("lit", value, kind, bits).
+    """
+    nodes = list(nodes)
+    aliases = aliases or {}
+    if terminal not in nodes:
+        raise ValueError("terminal is not in the group")
+    for node in nodes:
+        if FAMILY.get(node.op) != "elementwise":
+            raise UnsupportedKernel(f"cannot compile {node.op}")
+        if node.op is Op.DIV and {i.dtype.kind for i in node.inputs} & {"int", "bool"}:
+            raise UnsupportedKernel("integer/bool division has no defined lowering yet")
+
+    tmp_index = {node: i for i, node in enumerate(nodes)}
+    inputs: list[KernelBuffer] = []
+    buf_index: dict[Node, int] = {}
+    for pn in prebound:
+        if pn in buf_index:
+            continue
+        r = resolve_input(pn)
+        if r[0] != "buf":
+            raise UnsupportedKernel("prebound input must be a buffer")
+        _, base, shape, strides, offset = r
+        buf_index[pn] = len(inputs)
+        inputs.append(
+            KernelBuffer(
+                base,
+                _concrete_shape(shape),
+                _concrete_shape(strides),
+                _concrete_dim(offset),
+            )
+        )
+
+    def ref(node):
+        if node in aliases:
+            return aliases[node]
+        if node in tmp_index:
+            return ("tmp", tmp_index[node])
+        resolved = resolve_input(node)
+        if resolved[0] == "lit":
+            _, value, kind, bits = resolved
+            return ("lit", value, kind, bits)
+        _, base, shape, strides, offset = resolved
+        if node not in buf_index:
+            buf_index[node] = len(inputs)
+            inputs.append(
+                KernelBuffer(
+                    base,
+                    _concrete_shape(shape),
+                    _concrete_shape(strides),
+                    _concrete_dim(offset),
+                )
+            )
+        return ("buf", buf_index[node])
+
+    ops = []
+    for node in nodes:
+        if len(node.inputs) == 1:
+            ops.append((node.op, ref(node.inputs[0]), None))
+            continue
+        left = ref(node.inputs[0])
+        right = ref(node.inputs[1])
+        ops.append((node.op, left, right))
+
+    out_shape = _concrete_shape(terminal.shape)
+    return Kernel(
+        out_shape=out_shape,
+        out_strides=tuple(strides_for_shape(out_shape)),
+        out_dtype=terminal.dtype,
+        inputs=inputs,
+        ops=ops,
+        node_dtypes=[(n.dtype.kind, n.dtype.bits) for n in nodes],
+        out_ref=("tmp", tmp_index[terminal]),
+    )
+
+
+class MatmulKernel:
+    """Device-agnostic batched matmul: C[..., M, N] = A[..., M, K] @ B[..., K, N].
+
+    A and B are KernelBuffers (views fold in via strides/offset).
+    `batch_shape` holds the leading dims (identical for A, B, and the
+    output); rank 2 is the degenerate case with an empty batch. `prologue`
+    is an optional fused elementwise chain evaluated per input element
+    instead of reading one operand (`prologue_side` says which); `epilogue`
+    is an optional fused elementwise chain applied per output element after
+    accumulation; its inputs bind alongside A and B, and one of them must
+    be the ("acc",) accumulator placeholder. Prologue and epilogue share
+    one prebound input prefix in bind order, so a buffer has one slot.
+    """
+
+    __slots__ = (
+        "m",
+        "n",
+        "k",
+        "a",
+        "b",
+        "out_dtype",
+        "epilogue",
+        "batch_shape",
+        "prologue",
+        "prologue_side",
+        "a_param",
+        "b_param",
+    )
+
+    def __init__(
+        self,
+        m,
+        n,
+        k,
+        a,
+        b,
+        out_dtype,
+        epilogue=None,
+        batch_shape=(),
+        prologue=None,
+        prologue_side=None,
+        a_param=None,
+        b_param=None,
+    ):
+        self.m = m
+        self.n = n
+        self.k = k
+        self.a = a
+        self.b = b
+        self.out_dtype = out_dtype
+        self.epilogue = epilogue
+        self.batch_shape = tuple(batch_shape)
+        self.prologue = prologue
+        self.prologue_side = prologue_side
+        self.a_param = a_param
+        self.b_param = b_param
+
+    @property
+    def out_shape(self):
+        return tuple(self.batch_shape) + (self.m, self.n)
+
+    @property
+    def out_numel(self):
+        numel = self.m * self.n
+        for d in self.batch_shape:
+            numel *= d
+        return numel
+
+
+def _external_order(nodes):
+    """External inputs in bind order (mirrors `backends.c.bound_input_nodes`).
+
+    Lives here so Kernel IR can prebind the same order the backends bind,
+    without importing the backend layer.
+    """
+    in_group = set(nodes)
+    seen = set()
+    ordered = []
+    for n in nodes:
+        for inp in n.inputs:
+            if inp in in_group or inp in seen:
+                continue
+            seen.add(inp)
+            if inp.op is Op.CONST:
+                continue
+            ordered.append(inp)
+    return ordered
+
+
+def split_matmul_group(nodes, node):
+    """Split a matmul group's non-MATMUL nodes into prologue/epilogue sides.
+
+    Consumers of the matmul are epilogue nodes; nodes feeding exactly one
+    operand are that side's prologue. A node feeding both operands, or
+    feeding neither side, is rejected by the builder (stays split, as
+    today). Shared with the executor so both sides agree.
+    """
+    in_group = set(nodes)
+    (a_node, b_node) = node.inputs
+    pro_a, pro_b, epi = [], [], []
+    for n in nodes:
+        if n is node:
+            continue
+        if _reaches_in_group(in_group, n, node):
+            epi.append(n)
+        else:
+            # Prologue membership is ancestorhood: n feeds the operand, so
+            # the operand reaches n walking inputs upstream.
+            reaches_a = a_node in in_group and _reaches_in_group(in_group, a_node, n)
+            reaches_b = b_node in in_group and _reaches_in_group(in_group, b_node, n)
+            if reaches_a and reaches_b:
+                raise UnsupportedKernel(
+                    "matmul prologue feeds both operands; stays split"
+                )
+            if reaches_a:
+                pro_a.append(n)
+            elif reaches_b:
+                pro_b.append(n)
+            else:
+                raise UnsupportedKernel("matmul group has an unattached node")
+    return pro_a, pro_b, epi
+
+
+def build_matmul(nodes, terminal, resolve_input):
+    """Build a MatmulKernel for a single-MATMUL group, plus optional prologue.
+
+    `resolve_input(node)` returns ("buf", base, shape, strides, offset);
+    scalars are rejected (scaled matmul is alpha*A@B, deferred). Elementwise
+    chains feeding at most one operand form a prologue evaluated per input
+    element instead of reading that operand; extra elementwise nodes form an
+    epilogue evaluated per output element after accumulation; the matmul
+    output is referenced as ("acc",) inside it. Prologue and epilogue share
+    one prebound input prefix in bind order, so a buffer has one slot.
+    """
+    nodes = list(nodes)
+    heavies = [n for n in nodes if FAMILY.get(n.op) == "heavy"]
+    if len(heavies) != 1:
+        raise UnsupportedKernel("matmul groups hold exactly one MATMUL node")
+    node = heavies[0]
+    if node.dtype.kind == "bool":
+        raise UnsupportedKernel("bool matmul has no defined lowering yet")
+    in_group = set(nodes)
+    (a_node, b_node) = node.inputs
+    pro_a, pro_b, epi = split_matmul_group(nodes, node)
+    if pro_a and pro_b:
+        raise UnsupportedKernel("matmul prologue feeds both operands; stays split")
+    parts = {}
+    for inp in node.inputs:
+        resolved = resolve_input(inp)
+        if resolved[0] != "buf":
+            raise UnsupportedKernel("matmul over scalars is deferred (no alpha yet)")
+        _, base, shape, strides, offset = resolved
+        parts[inp] = KernelBuffer(
+            base,
+            _concrete_shape(shape),
+            _concrete_shape(strides),
+            _concrete_dim(offset),
+        )
+    a_shape, b_shape = parts[node.inputs[0]].shape, parts[node.inputs[1]].shape
+    if len(a_shape) < 2 or len(b_shape) < 2:
+        raise UnsupportedKernel(f"matmul needs rank >= 2, got {a_shape} @ {b_shape}")
+    batch = tuple(a_shape[:-2])
+    if batch != tuple(b_shape[:-2]):
+        raise UnsupportedKernel(
+            f"matmul batch dims must match (no broadcast yet), got {a_shape} @ {b_shape}"
+        )
+    (m, k1), (k2, n) = a_shape[-2:], b_shape[-2:]
+    if k1 != k2:
+        raise ValueError(f"matmul inner dims differ: {k1} vs {k2}")
+    if tuple(batch) + (m, n) != tuple(_concrete_shape(node.shape)):
+        raise ValueError(f"matmul out shape {node.shape} != {tuple(batch) + (m, n)}")
+    # One prebound prefix in bind order shared by prologue and epilogue, so
+    # every buffer has exactly the slot `_bind_buffers` provides.
+    prebound = [i for i in _external_order(nodes) if resolve_input(i)[0] == "buf"]
+    prologue = None
+    prologue_side = None
+    if pro_a or pro_b:
+        if any(FAMILY.get(n.op) != "elementwise" for n in pro_a + pro_b):
+            raise UnsupportedKernel("matmul prologue must be elementwise")
+        prologue_side = "a" if pro_a else "b"
+        chain = pro_a if pro_a else pro_b
+        operand = a_node if pro_a else b_node
+        prologue = build_kernel(chain, operand, resolve_input, prebound=prebound)
+    epilogue = None
+    if epi:
+        if any(FAMILY.get(n.op) != "elementwise" for n in epi):
+            raise UnsupportedKernel("matmul epilogue must be elementwise")
+        expected_out = tuple(batch) + (m, n)
+        if terminal is node or tuple(_concrete_shape(terminal.shape)) != expected_out:
+            raise UnsupportedKernel(
+                f"matmul epilogue must end at a {expected_out} elementwise node"
+            )
+        if (terminal.dtype.kind, terminal.dtype.bits) != (
+            node.dtype.kind,
+            node.dtype.bits,
+        ):
+            raise UnsupportedKernel("matmul epilogue must preserve dtype")
+        epis = [n for n in epi if _reaches_in_group(in_group, terminal, n)]
+        epilogue = build_kernel(
+            epis, terminal, resolve_input, aliases={node: ("acc",)}, prebound=prebound
+        )
+    elif terminal is not node:
+        raise UnsupportedKernel("matmul groups hold exactly one MATMUL node")
+    pre_index = {n: i for i, n in enumerate(prebound)}
+    return MatmulKernel(
+        m,
+        n,
+        k1,
+        parts[node.inputs[0]],
+        parts[node.inputs[1]],
+        node.dtype,
+        epilogue,
+        batch_shape=batch,
+        prologue=prologue,
+        prologue_side=prologue_side,
+        a_param=pre_index.get(a_node),
+        b_param=pre_index.get(b_node),
+    )
+
+
+class SumKernel:
+    """Device-agnostic reduction over a strided input.
+
+    `a` is the reduction input. `prologue` is an optional fused elementwise
+    chain evaluated per input element before accumulation (same `Kernel`
+    built by `build_kernel`; its out shape is the input shape and its final
+    temp feeds the accumulator). `epilogue` is an optional fused elementwise
+    chain applied per output element after accumulation (the reduction output
+    is referenced as `("acc",)` inside it, mirroring `MatmulKernel.epilogue`).
+    None means a plain reduction.
+    """
+
+    __slots__ = (
+        "a",
+        "axes",
+        "out_shape",
+        "out_strides",
+        "out_dtype",
+        "prologue",
+        "epilogue",
+    )
+
+    def __init__(
+        self, a, axes, out_shape, out_strides, out_dtype, prologue=None, epilogue=None
+    ):
+        self.a = a
+        self.axes = axes
+        self.out_shape = out_shape
+        self.out_strides = out_strides
+        self.out_dtype = out_dtype
+        self.prologue = prologue
+        self.epilogue = epilogue
+
+
+class MaxKernel:
+    """Device-agnostic max reduction over strided input axes.
+
+    Same shape as `SumKernel` (`a`, `axes`, output shape/strides/dtype,
+    optional elementwise `prologue` and `epilogue`); only the accumulation
+    differs (conditional update from a type minimum instead of `+=` from
+    zero).
+    """
+
+    __slots__ = (
+        "a",
+        "axes",
+        "out_shape",
+        "out_strides",
+        "out_dtype",
+        "prologue",
+        "epilogue",
+    )
+
+    def __init__(
+        self, a, axes, out_shape, out_strides, out_dtype, prologue=None, epilogue=None
+    ):
+        self.a = a
+        self.axes = axes
+        self.out_shape = out_shape
+        self.out_strides = out_strides
+        self.out_dtype = out_dtype
+        self.prologue = prologue
+        self.epilogue = epilogue
+
+
+def build_sum(nodes, terminal, resolve_input):
+    return _build_reduction(nodes, terminal, resolve_input, Op.SUM, SumKernel)
+
+
+def build_max(nodes, terminal, resolve_input):
+    kernel = _build_reduction(nodes, terminal, resolve_input, Op.MAX, MaxKernel)
+    if any(kernel.a.shape[ax] == 0 for ax in kernel.axes):
+        raise UnsupportedKernel("max over an empty axis is undefined")
+    return kernel
+
+
+def _reaches_in_group(nodes_set, start, target):
+    """True when `target` is reachable from `start` following inputs in-group."""
+    seen = set()
+    stack = [start]
+    while stack:
+        n = stack.pop()
+        if n is target:
+            return True
+        if n in seen or n not in nodes_set:
+            continue
+        seen.add(n)
+        stack.extend(n.inputs)
+    return False
+
+
+def split_reduction_group(nodes, red):
+    """Split a reduction group's non-reduction nodes into prologue/epilogue.
+
+    Epilogue nodes consume the reduction output (transitively); prologue
+    nodes feed the reduction input. The red-consumes check comes first: a
+    consumer that also reaches the input (skip connection) is still an
+    epilogue node. Anything else keeps the legacy meaning (prologue), so
+    unmodeled shapes behave exactly as before. Shared with the executor so
+    both sides agree on which nodes belong where.
+    """
+    in_group = set(nodes)
+    (src,) = red.inputs
+    prologue_nodes = []
+    epilogue_nodes = []
+    for n in nodes:
+        if n is red:
+            continue
+        if _reaches_in_group(in_group, n, red):
+            epilogue_nodes.append(n)
+        else:
+            prologue_nodes.append(n)
+    return prologue_nodes, epilogue_nodes
+
+
+def _build_reduction(nodes, terminal, resolve_input, kind, kernel_cls):
+    nodes = list(nodes)
+    reds = [n for n in nodes if FAMILY.get(n.op) == "reduction"]
+    if len(reds) != 1 or (
+        reds[0] is not terminal and FAMILY.get(terminal.op) != "elementwise"
+    ):
+        raise UnsupportedKernel(
+            f"{kind.name.lower()} groups hold exactly one {kind.name} terminal"
+        )
+    node = reds[0]
+    if node.op is not kind:
+        raise UnsupportedKernel(f"mixed reduction group: {node.op} is not {kind}")
+    if node.dtype.kind == "bool":
+        raise UnsupportedKernel(f"bool {kind.name.lower()} has no defined lowering yet")
+    prologue_nodes, epilogue_nodes = split_reduction_group(nodes, node)
+    in_group = set(nodes)
+    # Structural epilogue checks first (no buffer resolution): a shape- or
+    # dtype-changing epilogue must fail here as UnsupportedKernel so both
+    # the session planner and the legacy per-group path fall back to the
+    # interpreter instead of crashing on a missing in-group value.
+    epis: list = []
+    if terminal is not node:
+        if terminal not in epilogue_nodes:
+            raise UnsupportedKernel(
+                f"{kind.name.lower()} terminal is neither the reduction nor its consumer"
+            )
+        epis = [n for n in epilogue_nodes if _reaches_in_group(in_group, terminal, n)]
+        if any(FAMILY.get(n.op) != "elementwise" for n in epis):
+            raise UnsupportedKernel(f"{kind.name.lower()} epilogue must be elementwise")
+        red_out = _concrete_shape(node.shape)
+        if tuple(_concrete_shape(terminal.shape)) != red_out:
+            raise UnsupportedKernel(
+                f"{kind.name.lower()} epilogue must end at a {red_out} elementwise node"
+            )
+        if (terminal.dtype.kind, terminal.dtype.bits) != (
+            node.dtype.kind,
+            node.dtype.bits,
+        ):
+            raise UnsupportedKernel(f"{kind.name.lower()} epilogue must preserve dtype")
+        epi_set = set(epis)
+        for n in epis:
+            for i in n.inputs:
+                if i is node or i in epi_set:
+                    continue
+                if i in in_group:
+                    raise UnsupportedKernel(
+                        f"{kind.name.lower()} epilogue reads an internal node"
+                    )
+    resolved = resolve_input(node.inputs[0])
+    if resolved[0] != "buf":
+        raise UnsupportedKernel(f"{kind.name.lower()} over a scalar is deferred")
+    _, base, shape, strides, offset = resolved
+    a = KernelBuffer(
+        base,
+        _concrete_shape(shape),
+        _concrete_shape(strides),
+        _concrete_dim(offset),
+    )
+    axes = tuple(node.arg)
+    out_shape = _concrete_shape(node.shape)
+    if len(axes) + len(out_shape) != len(a.shape):
+        raise ValueError(
+            f"{kind.name.lower()} axes {axes} do not match input {a.shape} -> output {out_shape}"
+        )
+    prologue = None
+    if prologue_nodes:
+        if any(FAMILY.get(n.op) != "elementwise" for n in prologue_nodes):
+            raise UnsupportedKernel(f"{kind.name.lower()} prologue must be elementwise")
+        (src,) = node.inputs
+        prologue = build_kernel(prologue_nodes, src, resolve_input)
+    epilogue = None
+    if terminal is not node:
+        # Epilogue inputs besides the accumulator must be external buffers.
+        # Nodes shared with the prologue side need no guard: they are
+        # prebound below, so both sides share one buffer slot
+        # (matmul-epilogue style).
+        (src,) = node.inputs
+        prebound = []
+        seen_pre = set()
+        for n in prologue_nodes:
+            for i in n.inputs:
+                if i in in_group or i in seen_pre:
+                    continue
+                seen_pre.add(i)
+                if resolve_input(i)[0] == "buf":
+                    prebound.append(i)
+        if src not in in_group and src not in seen_pre:
+            if resolve_input(src)[0] == "buf":
+                prebound.append(src)
+        epi_set = set(epis)
+        for n in epis:
+            for i in n.inputs:
+                if i is node or i in epi_set:
+                    continue
+                if resolve_input(i)[0] != "buf":
+                    continue
+                if i in in_group:
+                    raise UnsupportedKernel(
+                        f"{kind.name.lower()} epilogue reads an internal node"
+                    )
+        epilogue = build_kernel(
+            epis, terminal, resolve_input, aliases={node: ("acc",)}, prebound=prebound
+        )
+    return kernel_cls(
+        a,
+        axes,
+        out_shape,
+        tuple(strides_for_shape(out_shape)),
+        node.dtype,
+        prologue,
+        epilogue,
+    )
