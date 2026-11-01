@@ -25,6 +25,9 @@ _MATMUL_TUNE_LOG: dict = {}
 # (124 vs 154 ms/step); the P-core-only split left the E cores idle.
 _THREAD_DEFAULT = min(max(1, os.cpu_count() or 1), 16)
 _THREAD_MIN_WORK_DEFAULT = 8_000_000
+# Keep the platform check out of `if sys.platform ...`: mypy narrows
+# `sys.platform` to the target OS and would call the rest unreachable on Linux.
+_IS_DARWIN: bool = sys.platform == "darwin"
 
 
 def _matmul_thread_count(kernel) -> int:
@@ -34,7 +37,7 @@ def _matmul_thread_count(kernel) -> int:
     GCD path never emits there. Thresholded on total MACs so t1-sized
     shapes stay serial; large t2 shapes go parallel.
     """
-    if sys.platform != "darwin":
+    if not _IS_DARWIN:
         return 1
     try:
         want = int(os.environ.get("MU_THREADS", str(_THREAD_DEFAULT)))
