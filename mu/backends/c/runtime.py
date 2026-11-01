@@ -6,7 +6,7 @@ from typing import Any
 from mu.device import CpuAllocator, CpuDevice
 from mu.kernel_ir import UnsupportedKernel, build_kernel, build_max, build_sum
 from mu.storage import Buffer, View
-from mu.stitch.stitch import Op
+from mu.stitch import Op
 
 from .lower import _reduction_inputs, lower, lower_copy, lower_max, lower_sum
 from .render import _CTYPES

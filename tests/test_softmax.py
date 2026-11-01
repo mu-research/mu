@@ -1,16 +1,16 @@
 """Stable softmax: max-subtract, exp, normalize (`Tensor.softmax`).
 
-The composition lives in `tensor/tensor.py`; attention is its second
+The composition lives in `tensor/core.py`; attention is its second
 caller, which promoted it out of this test. These tests are the oracle
 for it.
 """
 
 import numpy as np
 
-from mu.executor.executor import Executor
-from mu.scheduler.scheduler import Scheduler
-from mu.stitch.stitch import Stitch
-from mu.tensor.tensor import Tensor
+from mu.executor.interpreter import Executor
+from mu.scheduler import Scheduler
+from mu.stitch import Stitch
+from mu.tensor.core import Tensor
 from tests.gradcheck import gradcheck
 
 

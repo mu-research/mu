@@ -1,10 +1,10 @@
 import pytest
 
 from mu.dim import Var
-from mu.executor.executor import Executor
-from mu.stitch.stitch import Stitch
+from mu.executor.interpreter import Executor
+from mu.stitch import Stitch
 from mu.storage import View
-from mu.tensor.tensor import Tensor
+from mu.tensor.core import Tensor
 
 
 def realize(t):

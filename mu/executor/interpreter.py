@@ -14,7 +14,7 @@ from typing import Any
 from mu.backends import default_backend
 from mu.dim import is_contiguous, strides_for_shape
 from mu.kernel_ir import UnsupportedKernel, split_matmul_group, split_reduction_group
-from mu.stitch.stitch import FAMILY, Op
+from mu.stitch import FAMILY, Op
 from mu.storage import (
     Buffer,
     Handle,

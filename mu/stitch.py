@@ -1,6 +1,10 @@
+"""Semantic graph: `Node`, `Op`, `ShapeInference`, `Stitch`."""
+
 from mu.dim import broadcast_shapes
 from enum import Enum
 from typing import Any
+
+__all__ = ["Node", "Op", "ShapeInference", "Stitch"]
 
 
 class Op(Enum):

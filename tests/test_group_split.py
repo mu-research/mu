@@ -14,9 +14,9 @@ from mu.kernel_ir import (
     split_matmul_group,
     split_reduction_group,
 )
-from mu.scheduler.scheduler import Scheduler
-from mu.stitch.stitch import FAMILY, Op, Stitch
-from mu.tensor.tensor import Tensor
+from mu.scheduler import Scheduler
+from mu.stitch import FAMILY, Op, Stitch
+from mu.tensor.core import Tensor
 
 
 def _group_of(t):

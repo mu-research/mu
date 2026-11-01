@@ -49,8 +49,8 @@
 
 
 def test_deep_chain_has_no_recursion_limit():
-    from mu.stitch.stitch import Stitch
-    from mu.tensor.tensor import Tensor
+    from mu.stitch import Stitch
+    from mu.tensor.core import Tensor
 
     x = Tensor([1.0])
     for _ in range(5000):
@@ -61,8 +61,8 @@ def test_deep_chain_has_no_recursion_limit():
 
 
 def test_topo_order_inputs_first():
-    from mu.stitch.stitch import Stitch
-    from mu.tensor.tensor import Tensor
+    from mu.stitch import Stitch
+    from mu.tensor.core import Tensor
 
     a = Tensor([1.0, 2.0])
     b = Tensor([3.0, 4.0])

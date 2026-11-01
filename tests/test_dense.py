@@ -7,9 +7,9 @@ import pytest
 
 from mu.dim import Var
 from mu.dtype import dtypes
-from mu.executor.executor import Executor
-from mu.stitch.stitch import Stitch
-from mu.tensor.tensor import Tensor
+from mu.executor.interpreter import Executor
+from mu.stitch import Stitch
+from mu.tensor.core import Tensor
 
 
 def pack(values, dtype):

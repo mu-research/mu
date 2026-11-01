@@ -1,6 +1,6 @@
-from mu.tensor.tensor import Tensor
-from mu.stitch.stitch import Stitch
-from mu.executor.executor import Executor
+from mu.tensor.core import Tensor
+from mu.stitch import Stitch
+from mu.executor.interpreter import Executor
 import pytest
 
 

@@ -13,11 +13,11 @@ import pytest
 
 from mu.backends import c as c_backend
 from mu.device import CpuAllocator, CpuCompiler, CpuDevice
-from mu.executor.executor import Executor
-from mu.scheduler.scheduler import Scheduler
+from mu.executor.interpreter import Executor
+from mu.scheduler import Scheduler
 from mu.storage import Buffer
-from mu.stitch.stitch import Op, Stitch
-from mu.tensor.tensor import Tensor
+from mu.stitch import Op, Stitch
+from mu.tensor.core import Tensor
 
 
 def _values_for(ex, stitch):

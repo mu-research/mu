@@ -27,7 +27,7 @@ def _numpy():
 
 def _mu_tensor(np, arr, requires_grad=False):
     from mu.dtype import dtypes
-    from mu.tensor.tensor import Tensor
+    from mu.tensor.core import Tensor
 
     arr = np.ascontiguousarray(arr)
     return Tensor.from_bytes(
@@ -39,9 +39,9 @@ def _mu_tensor(np, arr, requires_grad=False):
 
 
 def mu_b2_w1():
-    from mu.executor.executor import Executor
-    from mu.scheduler.scheduler import Scheduler
-    from mu.stitch.stitch import Stitch
+    from mu.executor.interpreter import Executor
+    from mu.scheduler import Scheduler
+    from mu.stitch import Stitch
 
     n = 1_000_000
     np = _numpy()
@@ -103,9 +103,9 @@ def _block_data(np, s_in=128, s_hid=64, s_batch=256):
 
 
 def mu_b2_w2():
-    from mu.executor.executor import Executor
-    from mu.scheduler.scheduler import Scheduler
-    from mu.stitch.stitch import Stitch
+    from mu.executor.interpreter import Executor
+    from mu.scheduler import Scheduler
+    from mu.stitch import Stitch
 
     np = _numpy()
     d = _block_data(np)
@@ -172,9 +172,9 @@ def _train_data(np):
 
 
 def mu_b3():
-    from mu.executor.executor import Executor, ReplayCache
-    from mu.scheduler.scheduler import Scheduler
-    from mu.stitch.stitch import Stitch
+    from mu.executor.interpreter import Executor, ReplayCache
+    from mu.scheduler import Scheduler
+    from mu.stitch import Stitch
 
     np = _numpy()
     d = _train_data(np)
@@ -275,10 +275,10 @@ def _ref_forward(x, ws, bs, alpha):
 
 
 def mu_ref_train():
-    from mu.executor.executor import CompileSession, Executor, ReplayCache
-    from mu.scheduler.scheduler import Scheduler
-    from mu.stitch.stitch import Stitch
-    from mu.tensor.tensor import Tensor
+    from mu.executor.interpreter import CompileSession, Executor, ReplayCache
+    from mu.scheduler import Scheduler
+    from mu.stitch import Stitch
+    from mu.tensor.core import Tensor
 
     np = _numpy()
     s = _ref_spec()
@@ -334,9 +334,9 @@ def mu_ref_train():
 
 
 def mu_ref_edge():
-    from mu.executor.executor import Executor
-    from mu.scheduler.scheduler import Scheduler
-    from mu.stitch.stitch import Stitch
+    from mu.executor.interpreter import Executor
+    from mu.scheduler import Scheduler
+    from mu.stitch import Stitch
 
     np = _numpy()
     s = _ref_spec(1)
@@ -375,11 +375,11 @@ def mu_t1_train():
     """Named workload t1: one pre-norm transformer encoder block, MSE."""
     import random
 
-    from mu.executor.executor import Executor
+    from mu.executor.interpreter import Executor
     from mu.nn import MSELoss, SGD, TransformerBlock
-    from mu.scheduler.scheduler import Scheduler
-    from mu.stitch.stitch import Stitch
-    from mu.tensor.tensor import Tensor
+    from mu.scheduler import Scheduler
+    from mu.stitch import Stitch
+    from mu.tensor.core import Tensor
 
     spec = _t1_spec()
     random.seed(0)
@@ -445,11 +445,11 @@ def mu_t2_train():
     """Named workload t2: stacked pre-norm transformer block, MSE."""
     import random
 
-    from mu.executor.executor import Executor
+    from mu.executor.interpreter import Executor
     from mu.nn import MSELoss, SGD, TransformerBlock
-    from mu.scheduler.scheduler import Scheduler
-    from mu.stitch.stitch import Stitch
-    from mu.tensor.tensor import Tensor
+    from mu.scheduler import Scheduler
+    from mu.stitch import Stitch
+    from mu.tensor.core import Tensor
 
     spec = _t2_spec()
     random.seed(0)

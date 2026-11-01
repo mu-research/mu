@@ -4,7 +4,7 @@ import pytest
 
 from mu.dtype import dtypes
 from mu.nn import SGD
-from mu.tensor.tensor import Tensor
+from mu.tensor.core import Tensor
 from tests.gradcheck import gradcheck, realize_scalar
 
 
@@ -91,7 +91,7 @@ def test_narrow_backward_writes_into_zero_buffer():
 
 
 def test_grad_is_a_value_not_a_graph():
-    from mu.stitch.stitch import Op, Stitch
+    from mu.stitch import Op, Stitch
 
     x = leaf([1.0, 2.0])
     w = leaf([3.0, 4.0])

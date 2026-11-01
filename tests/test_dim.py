@@ -11,7 +11,7 @@ from mu.dim import (
     resolve_shape,
     strides_for_shape,
 )
-from mu.stitch.stitch import Op, ShapeInference
+from mu.stitch import Op, ShapeInference
 
 
 def test_var_arithmetic_folds_identities():

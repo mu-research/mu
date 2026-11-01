@@ -6,7 +6,9 @@ Scheduler will simply fuse mutliple ops and execute em together avoiding - reads
 ops execution faster, less - costly, register pressure, traffic.
 """
 
-from mu.stitch.stitch import FAMILY, Op
+from mu.stitch import FAMILY, Op
+
+__all__ = ["KernelCandidate", "Scheduler"]
 
 
 class Scheduler:

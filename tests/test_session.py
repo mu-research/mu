@@ -11,11 +11,11 @@ import pytest
 
 from mu.backends import NeedsTuning
 from mu.backends import c as c_backend
-from mu.executor.executor import Executor, ReplayCache
+from mu.executor.interpreter import Executor, ReplayCache
 from mu.executor.plan import Planner
-from mu.scheduler.scheduler import Scheduler
-from mu.stitch.stitch import FAMILY, Op, Stitch
-from mu.tensor.tensor import Tensor
+from mu.scheduler import Scheduler
+from mu.stitch import FAMILY, Op, Stitch
+from mu.tensor.core import Tensor
 
 
 def _mixed():

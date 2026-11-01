@@ -7,10 +7,10 @@ import numpy as np
 
 from mu.backends import Backend, NeedsTuning
 from mu.backends import c as c_backend
-from mu.executor.executor import Executor
-from mu.scheduler.scheduler import Scheduler
-from mu.stitch.stitch import Stitch
-from mu.tensor.tensor import Tensor
+from mu.executor.interpreter import Executor
+from mu.scheduler import Scheduler
+from mu.stitch import Stitch
+from mu.tensor.core import Tensor
 
 
 def test_c_backend_implements_the_protocol():
@@ -57,7 +57,7 @@ def test_compile_session_uses_the_injected_backend():
             self.bundles += 1
             return super().bundle_and_load(sources)
 
-    from mu.executor.executor import CompileSession
+    from mu.executor.interpreter import CompileSession
 
     session = CompileSession(backend=CountingBackend())
     assert session.backend.bundles == 0

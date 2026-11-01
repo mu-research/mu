@@ -3,10 +3,10 @@
 import numpy as np
 import pytest
 
-from mu.executor.executor import Executor, ReplayCache
-from mu.scheduler.scheduler import Scheduler
-from mu.stitch.stitch import Op, Stitch
-from mu.tensor.tensor import Tensor
+from mu.executor.interpreter import Executor, ReplayCache
+from mu.scheduler import Scheduler
+from mu.stitch import Op, Stitch
+from mu.tensor.core import Tensor
 
 
 def build_chain(n=64):

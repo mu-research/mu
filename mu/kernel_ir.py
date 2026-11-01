@@ -8,7 +8,7 @@ threadgroups. Lowering to C/Metal/CUDA consumes this IR.
 from __future__ import annotations
 
 from mu.dim import resolve, resolve_shape, strides_for_shape
-from mu.stitch.stitch import FAMILY, Node, Op
+from mu.stitch import FAMILY, Node, Op
 
 
 class UnsupportedKernel(Exception):

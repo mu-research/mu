@@ -1,6 +1,6 @@
 """Replay cache: reuse compiled artifacts for structurally identical graphs."""
 
-from mu.scheduler.scheduler import Scheduler
+from mu.scheduler import Scheduler
 
 
 class ReplayCache:
@@ -18,7 +18,7 @@ class ReplayCache:
         self.misses = 0
 
     def run(self, stitch, backend="c"):
-        from .executor import Executor  # lazy: no import cycle at module load
+        from .interpreter import Executor  # lazy: no import cycle at module load
 
         groups = Scheduler(stitch).schedule()
         ex = Executor(stitch)

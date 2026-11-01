@@ -19,9 +19,9 @@ from mu.kernel_ir import (
     build_sum,
     contiguous_strides,
 )
-from mu.scheduler.scheduler import Scheduler
-from mu.stitch.stitch import FAMILY, Op, Stitch
-from mu.tensor.tensor import Tensor
+from mu.scheduler import Scheduler
+from mu.stitch import FAMILY, Op, Stitch
+from mu.tensor.core import Tensor
 
 
 def _group(t):

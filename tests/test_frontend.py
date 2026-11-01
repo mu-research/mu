@@ -6,11 +6,11 @@ conventions (defaults, errors, nesting).
 
 import pytest
 
-from mu.executor.executor import Executor
+from mu.executor.interpreter import Executor
 from mu.nn import Linear
-from mu.scheduler.scheduler import Scheduler
-from mu.stitch.stitch import Stitch
-from mu.tensor.tensor import Tensor
+from mu.scheduler import Scheduler
+from mu.stitch import Stitch
+from mu.tensor.core import Tensor
 
 
 def _eval(t):

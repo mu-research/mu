@@ -1,8 +1,8 @@
 """Deterministic slot planning: inputs, terminals, liveness reuse, views."""
 
 from mu.executor.slots import assign_slots
-from mu.scheduler.scheduler import Scheduler
-from mu.stitch.stitch import Stitch
+from mu.scheduler import Scheduler
+from mu.stitch import Stitch
 from mu.tensor import Tensor
 
 

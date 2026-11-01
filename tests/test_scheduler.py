@@ -1,6 +1,6 @@
-from mu.tensor.tensor import Tensor
-from mu.stitch.stitch import Stitch
-from mu.scheduler.scheduler import Scheduler
+from mu.tensor.core import Tensor
+from mu.stitch import Stitch
+from mu.scheduler import Scheduler
 
 import pytest
 
@@ -26,7 +26,7 @@ def test_multi_op_scheduler():
 
 
 def test_views_never_form_groups():
-    from mu.stitch.stitch import Op
+    from mu.stitch import Op
 
     a = Tensor([[1.0, 2.0], [3.0, 4.0]])
     out = (a.permute(1, 0) + 1.0).sum()
@@ -42,7 +42,7 @@ def test_views_never_form_groups():
 def test_view_of_computed_matches_interp():
     import numpy as np
 
-    from mu.executor.executor import Executor
+    from mu.executor.interpreter import Executor
 
     rng = np.random.default_rng(0)
     xl = rng.standard_normal((4, 4)).tolist()
@@ -55,7 +55,7 @@ def test_view_of_computed_matches_interp():
 
 
 def test_multi_consumer_matmul_does_not_fuse():
-    from mu.stitch.stitch import Op
+    from mu.stitch import Op
 
     a = Tensor([[1.0, 2.0], [3.0, 4.0]])
     w = Tensor([[1.0, 0.0], [0.0, 1.0]])
@@ -69,7 +69,7 @@ def test_multi_consumer_matmul_does_not_fuse():
 
 
 def test_matmul_epilogue_fuses_single_consumer_chain():
-    from mu.stitch.stitch import Op
+    from mu.stitch import Op
 
     a = Tensor([[1.0, 2.0], [3.0, 4.0]])
     w = Tensor([[1.0, 0.0], [0.0, 1.0]])

@@ -6,9 +6,9 @@ import pytest
 from mu.backends.c import compile_copy, compile_group, compile_matmul_auto
 from mu.backends.c import compile_sum
 from mu.dtype import dtypes
-from mu.executor.executor import Executor
-from mu.scheduler.scheduler import Scheduler
-from mu.stitch.stitch import Op, Stitch
+from mu.executor.interpreter import Executor
+from mu.scheduler import Scheduler
+from mu.stitch import Op, Stitch
 from mu.storage import Buffer, View
 from mu.tensor import Tensor
 

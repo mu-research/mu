@@ -3,7 +3,7 @@
 import numpy as np
 import pytest
 
-from mu.tensor.tensor import Tensor
+from mu.tensor.core import Tensor
 
 
 def leaf(data, **kwargs):

@@ -4,11 +4,11 @@ import numpy as np
 import pytest
 
 from mu.backends import c as c_backend
-from mu.executor.executor import Executor
+from mu.executor.interpreter import Executor
 from mu.kernel_ir import UnsupportedKernel, build_matmul
-from mu.scheduler.scheduler import Scheduler
-from mu.stitch.stitch import Op, Stitch
-from mu.tensor.tensor import Tensor
+from mu.scheduler import Scheduler
+from mu.stitch import Op, Stitch
+from mu.tensor.core import Tensor
 
 
 def realize_c(t, backend="c"):

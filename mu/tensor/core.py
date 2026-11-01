@@ -1,8 +1,8 @@
 from mu.dim import Expr, Var, is_one, prod, strides_for_shape
 from mu.dtype import dtypes, infer_dtype, least_upper_dtype
-from mu.executor.executor import CompileSession, Executor, materialize_view
-from mu.scheduler.scheduler import Scheduler
-from mu.stitch.stitch import Node, Op, ShapeInference, Stitch
+from mu.executor.interpreter import CompileSession, Executor, materialize_view
+from mu.scheduler import Scheduler
+from mu.stitch import Node, Op, ShapeInference, Stitch
 from mu.storage import Buffer, Handle, View
 
 import random as _random

@@ -11,10 +11,10 @@ and non-contiguous view inputs.
 import numpy as np
 import pytest
 
-from mu.executor.executor import Executor
-from mu.stitch.stitch import Stitch
+from mu.executor.interpreter import Executor
+from mu.stitch import Stitch
 from mu.dtype import dtypes, least_upper_dtype
-from mu.tensor.tensor import Tensor
+from mu.tensor.core import Tensor
 
 
 def realize(t):

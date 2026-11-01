@@ -22,9 +22,9 @@ from mu.executor import Executor, UnsupportedKernel
 from mu.scheduler import Scheduler
 from mu.storage import Buffer
 from mu.stitch import Node, Op, Stitch
-from mu.stitch.stitch import FAMILY
+from mu.stitch import FAMILY
 from mu.tensor.autograd import grad_expressions
-from mu.tensor.tensor import Tensor
+from mu.tensor.core import Tensor
 
 
 def _wrap(buffer, shape, dtype):

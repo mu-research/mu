@@ -7,7 +7,7 @@ and roots) so planning stays out of the executor core without a base class.
 from mu.backends import NeedsTuning
 from mu.dim import is_contiguous, is_one, strides_for_shape
 from mu.kernel_ir import UnsupportedKernel, split_matmul_group, split_reduction_group
-from mu.stitch.stitch import FAMILY, Op
+from mu.stitch import FAMILY, Op
 from mu.storage import Handle, View
 
 from .fingerprint import _fingerprint_group

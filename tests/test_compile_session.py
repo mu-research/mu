@@ -8,10 +8,10 @@ These tests pin the bundle counts and numeric parity with the legacy paths.
 import pytest
 
 from mu.backends import c as c_backend
-from mu.executor.executor import CompileSession, Executor, ReplayCache
-from mu.scheduler.scheduler import Scheduler
-from mu.stitch.stitch import Stitch
-from mu.tensor.tensor import Tensor
+from mu.executor.interpreter import CompileSession, Executor, ReplayCache
+from mu.scheduler import Scheduler
+from mu.stitch import Stitch
+from mu.tensor.core import Tensor
 
 
 def leaf(data, **kwargs):

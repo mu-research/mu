@@ -8,7 +8,7 @@ import ctypes
 import math
 
 from mu.kernel_ir import UnsupportedKernel
-from mu.stitch.stitch import Op
+from mu.stitch import Op
 
 _C_TYPES = {
     ("bool", 1): "_Bool",

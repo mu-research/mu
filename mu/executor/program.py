@@ -12,7 +12,7 @@ raises `UnsupportedKernel` and callers use the normal path.
 
 from dataclasses import dataclass
 
-from mu.stitch.stitch import Op
+from mu.stitch import Op
 from mu.storage import Buffer
 
 

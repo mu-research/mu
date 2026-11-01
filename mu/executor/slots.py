@@ -11,7 +11,7 @@ need no slot.
 
 from dataclasses import dataclass
 
-from mu.stitch.stitch import FAMILY, Op
+from mu.stitch import FAMILY, Op
 
 
 def group_terminals(compute, consumers, roots, keep):

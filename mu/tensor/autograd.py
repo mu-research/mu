@@ -1,6 +1,6 @@
 """Reverse-mode autograd: VJP rules and `backward` orchestration.
 
-Lives beside `tensor.py` (which owns the public API). `tensor.py` imports
+Lives beside `core.py` (which owns the public API). `core.py` imports
 this lazily inside `Tensor.backward`, so this module may import `Tensor`
 normally without creating a cycle.
 
@@ -10,11 +10,11 @@ loss value comes out as a by-product (`docs/notes/DESIGN_REALIZATION.md`).
 """
 
 from mu.dim import strides_for_shape
-from mu.executor.executor import CompileSession, Executor, materialize_view
-from mu.scheduler.scheduler import Scheduler
-from mu.stitch.stitch import Node, Op, Stitch
+from mu.executor.interpreter import CompileSession, Executor, materialize_view
+from mu.scheduler import Scheduler
+from mu.stitch import Node, Op, Stitch
 from mu.storage import Handle, View
-from mu.tensor.tensor import Tensor
+from mu.tensor.core import Tensor
 
 
 def _normalize_targets(targets, topo, topo_set):

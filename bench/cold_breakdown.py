@@ -34,10 +34,10 @@ os.environ.setdefault("MU_TUNE", "0")
 
 import bench.compare as B  # noqa: E402
 from mu.backends import c as C  # noqa: E402
-from mu.executor.executor import CompileSession, Executor, ReplayCache  # noqa: E402
-from mu.scheduler.scheduler import Scheduler  # noqa: E402
-from mu.stitch.stitch import Stitch  # noqa: E402
-from mu.tensor.tensor import Tensor  # noqa: E402
+from mu.executor.interpreter import CompileSession, Executor, ReplayCache  # noqa: E402
+from mu.scheduler import Scheduler  # noqa: E402
+from mu.stitch import Stitch  # noqa: E402
+from mu.tensor.core import Tensor  # noqa: E402
 
 
 def _shape(terminal):

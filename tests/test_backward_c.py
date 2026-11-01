@@ -2,8 +2,8 @@
 
 import pytest
 
-from mu.executor.executor import ReplayCache
-from mu.tensor.tensor import Tensor
+from mu.executor.interpreter import ReplayCache
+from mu.tensor.core import Tensor
 
 
 def leaf(data, **kwargs):
@@ -71,8 +71,8 @@ def test_training_with_compiled_backward():
         diff = (X.matmul(w) + b) - t
         return (diff * diff).sum() / 4.0
 
-    from mu.executor.executor import Executor
-    from mu.stitch.stitch import Stitch
+    from mu.executor.interpreter import Executor
+    from mu.stitch import Stitch
 
     first_val = Executor(Stitch(loss().node)).run().data[0]
     for _ in range(200):

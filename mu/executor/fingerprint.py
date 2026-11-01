@@ -1,6 +1,6 @@
 """Structural fingerprints used as replay and session cache keys."""
 
-from mu.stitch.stitch import FAMILY, Op
+from mu.stitch import FAMILY, Op
 from mu.storage import concrete
 
 

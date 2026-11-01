@@ -3,11 +3,11 @@
 import numpy as np
 import pytest
 
-from mu.executor.executor import Executor
-from mu.scheduler.scheduler import Scheduler
-from mu.stitch.stitch import Stitch
+from mu.executor.interpreter import Executor
+from mu.scheduler import Scheduler
+from mu.stitch import Stitch
 from mu.tensor.autograd import _pad_grad
-from mu.tensor.tensor import Tensor
+from mu.tensor.core import Tensor
 
 from tests.gradcheck import gradcheck
 
@@ -55,7 +55,7 @@ def test_narrow_gradcheck_dim0():
 
 def test_pad_is_its_own_group_and_interp_only():
     """The adjoint is a write, not a view: isolated group, no C lowering."""
-    from mu.stitch.stitch import Op
+    from mu.stitch import Op
 
     src = leaf([[[1.0, 2.0]]]).narrow(2, 0, 1)
     pad = _pad_grad(src, 2, 0, src.shape)

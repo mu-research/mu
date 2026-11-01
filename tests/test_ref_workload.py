@@ -11,10 +11,10 @@ import numpy as np
 import pytest
 
 from mu.dtype import dtypes
-from mu.executor.executor import Executor, ReplayCache
-from mu.scheduler.scheduler import Scheduler
-from mu.stitch.stitch import Stitch
-from mu.tensor.tensor import Tensor
+from mu.executor.interpreter import Executor, ReplayCache
+from mu.scheduler import Scheduler
+from mu.stitch import Stitch
+from mu.tensor.core import Tensor
 
 ALPHA = 0.1
 LR = 0.05
@@ -105,7 +105,7 @@ def test_reference_workload_matches_interpreter():
 
 
 def test_union_backward_cuts_launches(monkeypatch):
-    from mu.executor.executor import Executor
+    from mu.executor.interpreter import Executor
 
     launches = []
     orig = Executor.run_candidates

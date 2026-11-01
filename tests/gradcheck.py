@@ -2,12 +2,12 @@
 
 import numpy as np
 
-from mu.tensor.tensor import Tensor
+from mu.tensor.core import Tensor
 
 
 def realize_scalar(t):
-    from mu.executor.executor import Executor
-    from mu.stitch.stitch import Stitch
+    from mu.executor.interpreter import Executor
+    from mu.stitch import Stitch
 
     return Executor(Stitch(t.node)).run().data[0]
 
