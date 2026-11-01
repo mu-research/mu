@@ -33,7 +33,7 @@ os.environ["MU_KERNEL_CACHE"] = CACHE
 os.environ.setdefault("MU_TUNE", "0")
 
 import bench.compare as B  # noqa: E402
-from mu.backends import c as C  # noqa: E402
+from mu.backends.c import runtime, tune  # noqa: E402
 from mu.executor.interpreter import CompileSession, Executor, ReplayCache  # noqa: E402
 from mu.scheduler import Scheduler  # noqa: E402
 from mu.stitch import Stitch  # noqa: E402
@@ -78,10 +78,10 @@ def _rec(kind):
 def _so_path(source):
     key = hashlib.sha256(source.encode()).hexdigest()
     ext = ".dylib" if sys.platform == "darwin" else ".so"
-    return os.path.join(C.cache_dir(), key + ext)
+    return os.path.join(runtime.cache_dir(), key + ext)
 
 
-orig_cs = C.compile_source
+orig_cs = runtime.compile_source
 
 
 def timed_cs(source):
@@ -149,14 +149,14 @@ def wrap(module, name, kind):
     return inner
 
 
-C.runtime.compile_source = timed_cs  # type: ignore[misc]
+runtime.compile_source = timed_cs  # type: ignore[misc]
 subprocess.run = timed_run
 ctypes.CDLL = timed_cdll  # type: ignore[misc, assignment]
-C.runtime.compile_group = wrap(C.runtime, "compile_group", "fused")
-C.tune.compile_matmul_auto = wrap(C.tune, "compile_matmul_auto", "matmul")
-C.runtime.compile_sum = wrap(C.runtime, "compile_sum", "sum")
+runtime.compile_group = wrap(runtime, "compile_group", "fused")
+tune.compile_matmul_auto = wrap(tune, "compile_matmul_auto", "matmul")
+runtime.compile_sum = wrap(runtime, "compile_sum", "sum")
 
-orig_bundle = C.runtime.bundle_and_load
+orig_bundle = runtime.bundle_and_load
 bundle_sources_per_call: list = []
 
 
@@ -170,7 +170,7 @@ def timed_bundle(sources):
         T["cs_wall"] += time.perf_counter() - t0
 
 
-C.runtime.bundle_and_load = timed_bundle  # type: ignore[method-assign]
+runtime.bundle_and_load = timed_bundle  # type: ignore[method-assign]
 
 
 def cc_spawn_floor():

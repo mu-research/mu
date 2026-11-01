@@ -7,7 +7,7 @@ These tests pin the bundle counts and numeric parity with the legacy paths.
 
 import pytest
 
-from mu.backends import c as c_backend
+from mu.backends.c import runtime
 from mu.executor.interpreter import CompileSession, Executor, ReplayCache
 from mu.scheduler import Scheduler
 from mu.stitch import Stitch
@@ -21,13 +21,13 @@ def leaf(data, **kwargs):
 
 def _bundle_counter(monkeypatch):
     calls = []
-    orig = c_backend.runtime.bundle_and_load
+    orig = runtime.bundle_and_load
 
     def wrapped(sources):
         calls.append(len(sources))
         return orig(sources)
 
-    monkeypatch.setattr(c_backend.runtime, "bundle_and_load", wrapped)
+    monkeypatch.setattr(runtime, "bundle_and_load", wrapped)
     return calls
 
 
@@ -111,9 +111,9 @@ def test_training_step_bundles_three_files(tmp_path, monkeypatch):
     monkeypatch.setenv("MU_KERNEL_CACHE", str(tmp_path))
     calls = _bundle_counter(monkeypatch)
     legacy = []
-    orig_cs = c_backend.compile_source
+    orig_cs = runtime.compile_source
     monkeypatch.setattr(
-        c_backend,
+        runtime,
         "compile_source",
         lambda source: (legacy.append(source), orig_cs(source))[1],
     )

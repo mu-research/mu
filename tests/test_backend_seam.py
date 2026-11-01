@@ -16,7 +16,6 @@ from mu.tensor.core import Tensor
 def test_c_backend_implements_the_protocol():
     assert isinstance(c_backend.CBackend(), Backend)
     assert issubclass(NeedsTuning, Exception)
-    assert c_backend.NeedsTuning is NeedsTuning
 
 
 def test_executor_uses_the_injected_backend():

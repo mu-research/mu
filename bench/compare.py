@@ -540,7 +540,7 @@ def main():
     if len(sys.argv) == 3 and sys.argv[1] == "run-one":
         if os.environ.get("COLD") == "1":
             import shutil
-            from mu.backends.c import cache_dir
+            from mu.backends.c.runtime import cache_dir
 
             shutil.rmtree(cache_dir(), ignore_errors=True)
         print(json.dumps(MODES[sys.argv[2]]()))

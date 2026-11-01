@@ -5,7 +5,7 @@ import os
 import numpy as np
 import pytest
 
-from mu.backends import c as bc
+from mu.backends.c import tune
 from mu.executor.interpreter import Executor
 from mu.scheduler import Scheduler
 from mu.stitch import Stitch
@@ -14,7 +14,7 @@ from mu.tensor.core import Tensor
 
 def _run(t, threads):
     os.environ["MU_THREADS"] = str(threads)
-    bc._MATMUL_CACHE.clear()
+    tune._MATMUL_CACHE.clear()
     stitch = Stitch(t.node)
     ex = Executor(stitch)
     out = ex.run_candidates(Scheduler(stitch).schedule(), backend="c")
@@ -34,7 +34,7 @@ def _restore_threads():
         os.environ.pop("MU_THREAD_MIN_WORK", None)
     else:
         os.environ["MU_THREAD_MIN_WORK"] = old_w
-    bc._MATMUL_CACHE.clear()
+    tune._MATMUL_CACHE.clear()
 
 
 def test_small_stays_serial():
@@ -43,7 +43,7 @@ def test_small_stays_serial():
     a = np.ones((2, 3, 4)).tolist()
     b = np.ones((2, 4, 5)).tolist()
     os.environ["MU_THREADS"] = "4"
-    bc._MATMUL_CACHE.clear()
+    tune._MATMUL_CACHE.clear()
     t = Tensor(a).matmul(Tensor(b))
     stitch = Stitch(t.node)
     ex = Executor(stitch)
@@ -51,7 +51,7 @@ def test_small_stays_serial():
     if sys.platform == "darwin":
         assert ex.stats["c_launches"] == 1
         # Small work is below the 8M MAC default, so source has no dispatch.
-        key = next(iter(bc._MATMUL_CACHE))
+        key = next(iter(tune._MATMUL_CACHE))
         assert key[-1] == 1
 
 

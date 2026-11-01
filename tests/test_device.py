@@ -11,7 +11,8 @@ import ctypes
 
 import pytest
 
-from mu.backends import c as c_backend
+from mu.backends.c.lower import lower
+from mu.backends.c.runtime import CompiledKernel, compile_source
 from mu.device import CpuAllocator, CpuCompiler, CpuDevice
 from mu.executor.interpreter import Executor
 from mu.scheduler import Scheduler
@@ -109,9 +110,7 @@ def test_injected_allocator_routes_output_allocation():
     kernel = build_kernel(
         list(groups[0].nodes), out.node, lambda n: ex._resolve_for_kernel(n, values)
     )
-    cc = c_backend.CompiledKernel(
-        kernel, c_backend.compile_source(c_backend.lower(kernel)), allocator=alloc
-    )
+    cc = CompiledKernel(kernel, compile_source(lower(kernel)), allocator=alloc)
     assert cc._allocator is alloc
     buf = cc.run(ex._bind_buffers(compute, values))
     assert seen == [buf.nbytes]

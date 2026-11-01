@@ -117,7 +117,7 @@ def test_replay_shared_subexpr_chain():
 
 
 def test_kernel_rejects_wrong_buffer_count():
-    from mu.backends.c import compile_group
+    from mu.backends.c.runtime import compile_group
 
     a = Tensor([1.0, 2.0])
     out = a + a
@@ -167,7 +167,7 @@ def _compute_of(groups):
 
 
 def test_c_run_rejects_stale_fused_buffer():
-    from mu.backends.c import compile_group
+    from mu.backends.c.runtime import compile_group
     from mu.storage import Buffer
 
     a = Tensor([1.0, 2.0])
@@ -186,7 +186,7 @@ def test_c_run_rejects_stale_fused_buffer():
 
 
 def test_c_run_rejects_stale_matmul_buffer():
-    from mu.backends.c import compile_matmul_auto
+    from mu.backends.c.tune import compile_matmul_auto
     from mu.storage import Buffer
 
     a = Tensor([[1.0, 2.0], [3.0, 4.0]])
@@ -207,7 +207,7 @@ def test_c_run_rejects_stale_matmul_buffer():
 
 
 def test_c_run_rejects_stale_sum_buffer():
-    from mu.backends.c import compile_sum
+    from mu.backends.c.runtime import compile_sum
     from mu.storage import Buffer
 
     a = Tensor([1.0, 2.0])

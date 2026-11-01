@@ -3,8 +3,8 @@
 import numpy as np
 import pytest
 
-from mu.backends import c as c_backend
-from mu.backends.c import compile_group
+from mu.backends.c.lower import lower
+from mu.backends.c.runtime import compile_group
 from mu.executor.interpreter import Executor
 from mu.kernel_ir import UnsupportedKernel, build_kernel
 from mu.scheduler import Scheduler
@@ -52,7 +52,7 @@ def test_lowered_c_shape():
     for node in stitch.topo_sort():
         if node.op in (Op.INPUT, Op.CONST):
             values[node] = ex._execute_node(node, values)
-    src = c_backend.lower(
+    src = lower(
         build_kernel(
             groups[0].nodes, out.node, lambda n: ex._resolve_for_kernel(n, values)
         )

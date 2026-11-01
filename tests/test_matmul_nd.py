@@ -120,7 +120,7 @@ def _canonical_kernel(extra=None):
 
 def test_matmul_2d_source_byte_identical():
     """Rank-2 must emit exactly the old C; the disk cache keys on source."""
-    from mu.backends.c import lower_matmul
+    from mu.backends.c.lower import lower_matmul
 
     assert lower_matmul(_canonical_kernel(), (16, 16, 16)) == _PLAIN_2D_SOURCE
     assert lower_matmul(_canonical_kernel(lambda t: t * 2.0), (16, 16, 16)) == (

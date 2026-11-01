@@ -3,7 +3,7 @@
 import numpy as np
 import pytest
 
-from mu.backends import c as c_backend
+from mu.backends.c import tune
 from mu.executor.interpreter import Executor
 from mu.kernel_ir import UnsupportedKernel, build_matmul
 from mu.scheduler import Scheduler
@@ -116,7 +116,7 @@ def test_build_matmul_rejects():
 
 
 def test_tune_cache_reuses_winner():
-    from mu.backends.c import _MATMUL_CACHE
+    from mu.backends.c.tune import _MATMUL_CACHE
 
     a = Tensor([[1.0, 2.0], [3.0, 4.0]])
     b = Tensor([[5.0, 6.0], [7.0, 8.0]])
@@ -149,15 +149,15 @@ def _large_pair(m, n, k, seed):
     rng = np.random.default_rng(seed)
     a = (rng.standard_normal((m, k), dtype=np.float32) * 0.1).astype(np.float32)
     b = (rng.standard_normal((k, n), dtype=np.float32) * 0.1).astype(np.float32)
-    assert m * n * k >= c_backend._MATMUL_TUNE_MIN_WORK
+    assert m * n * k >= tune._MATMUL_TUNE_MIN_WORK
     return a, b
 
 
 def _pop_tune_keys(shape_key):
-    c_backend._TILE_CHOICE_CACHE.pop(shape_key, None)
-    c_backend._MATMUL_TUNE_LOG.pop(shape_key, None)
-    for key in [k for k in c_backend._MATMUL_CACHE if k[:5] == shape_key]:
-        del c_backend._MATMUL_CACHE[key]
+    tune._TILE_CHOICE_CACHE.pop(shape_key, None)
+    tune._MATMUL_TUNE_LOG.pop(shape_key, None)
+    for key in [k for k in tune._MATMUL_CACHE if k[:5] == shape_key]:
+        del tune._MATMUL_CACHE[key]
 
 
 def test_default_tiles_when_tuning_disabled(monkeypatch):
@@ -168,10 +168,8 @@ def test_default_tiles_when_tuning_disabled(monkeypatch):
     try:
         out, _ = realize_c(Tensor(a.tolist()).matmul(Tensor(b.tolist())))
         assert_close(out, a @ b)
-        assert (
-            c_backend._TILE_CHOICE_CACHE[shape_key] == c_backend._MATMUL_DEFAULT_TILES
-        )
-        assert c_backend._MATMUL_TUNE_LOG[shape_key]["skipped"] == "tuning disabled"
+        assert tune._TILE_CHOICE_CACHE[shape_key] == tune._MATMUL_DEFAULT_TILES
+        assert tune._MATMUL_TUNE_LOG[shape_key]["skipped"] == "tuning disabled"
     finally:
         _pop_tune_keys(shape_key)
 
@@ -184,7 +182,7 @@ def test_tuning_runs_when_opted_in(monkeypatch):
     try:
         out, _ = realize_c(Tensor(a.tolist()).matmul(Tensor(b.tolist())))
         assert_close(out, a @ b)
-        entry = c_backend._MATMUL_TUNE_LOG[shape_key]
-        assert "times" in entry and entry["winner"] in c_backend._MATMUL_TILE_CHOICES
+        entry = tune._MATMUL_TUNE_LOG[shape_key]
+        assert "times" in entry and entry["winner"] in tune._MATMUL_TILE_CHOICES
     finally:
         _pop_tune_keys(shape_key)

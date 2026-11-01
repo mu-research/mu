@@ -3,8 +3,8 @@
 import numpy as np
 import pytest
 
-from mu.backends.c import compile_copy, compile_group, compile_matmul_auto
-from mu.backends.c import compile_sum
+from mu.backends.c.runtime import compile_copy, compile_group, compile_sum
+from mu.backends.c.tune import compile_matmul_auto
 from mu.dtype import dtypes
 from mu.executor.interpreter import Executor
 from mu.scheduler import Scheduler
