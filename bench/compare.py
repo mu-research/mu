@@ -464,8 +464,7 @@ def mu_tiny_lm_train():
     )
     # Deterministic repeating pattern: learnable, no corpus needed.
     ids = [
-        [(i + j) % spec["vocab"] for j in range(spec["s"])]
-        for i in range(spec["b"])
+        [(i + j) % spec["vocab"] for j in range(spec["s"])] for i in range(spec["b"])
     ]
     x = Tensor(ids)
     t = Tensor([row[1:] + row[:1] for row in ids])
