@@ -1,0 +1,218 @@
+# Lowering IR roadmap
+
+Status: **decision recorded 2026-11-08. The backend still lowers per group
+kind; the stages below are the migration.** Each stage is gated on a named
+workload and a measured number, in that order.
+
+This page records the target lowering design, why it is the right target for a
+production framework, and the order the current per-kind lowering is replaced.
+
+## Why
+
+The semantic graph is already uniform: one `Op` enum, one `FAMILY` map, one
+`Stitch`, one `Scheduler`. Lowering is not.
+
+| Layer | Current shape |
+|---|---|
+| Kernel descriptions (`mu/kernel_ir.py`) | `Kernel`, `MatmulKernel`, `SumKernel`, `MaxKernel` |
+| C emitters (`mu/backends/c/lower.py`) | `lower`, `lower_matmul`, `lower_sum`, `lower_max`, `lower_copy` |
+| Dispatch (`mu/executor/interpreter.py`, `mu/executor/plan.py`) | the same three group branches mirrored in execute and plan |
+| Backend methods (`mu/backends/protocol.py`) | compile, plan, and build entry points per kind |
+
+Groups also never mix kinds: `mu/scheduler.py` states that matmul and reduction
+groups stay separate, so the intermediate between them is materialized.
+
+The cost is per group *kind*, not per op:
+
+- A new elementwise op is a `FAMILY` entry, an interpreter-table entry, and a
+  `_render_op` case: a few lines plus tests.
+- A new kind is a full vertical slice: kernel description, builder, C lowering,
+  runtime class, planner entry, and two dispatch branches.
+
+Production pressure grows kinds and backends, not elementwise ops. Fused
+attention, gather/scatter, top-k, mixed precision, and dynamic shapes are all
+new kinds. Keeping the cost additive means `kinds + backends`, not
+`kinds x backends`.
+
+### What a uniform IR does and does not buy
+
+It does not, by itself, change latency or memory: the same kernels run the same
+way. The runtime payoff only comes through optimizations the IR makes possible:
+
+- **Cross-kind fusion.** One kernel for matmul, mask, softmax, and matmul avoids
+  materializing the score matrix. That matrix is `batch * heads * seq^2 * 4`
+  bytes; at batch 8, 8 heads, and seq 4096 it is 4 GiB, before backward keeps a
+  copy.
+- **Shared scheduling and autotuning** over one language instead of per-kind
+  heuristics.
+- **Layout and rewrite passes** that apply to every backend.
+
+A low-level uniform IR can also be slower than a specialized emitter. That is
+why the tuned matmul lowering stays as a variant, and why every stage is
+measured rather than assumed.
+
+## Decision
+
+One lowering target: an **iteration-level IR** with loop nests, index
+expressions, loads and stores, reductions, and matmul as a composite of those.
+
+- `Stitch` and `FAMILY` remain the semantic graph and the scheduler input.
+- The interpreter remains the correctness oracle; every lowering is
+  differential-tested against it.
+- New capability composes on the IR or adds a rewrite pass. It does not add a
+  per-kind `build_*` / `lower_*` / `compile_*` triple.
+- A tuned matmul emitter may remain as an autotuning variant of the composite,
+  provided its numerics match.
+
+## Current state
+
+Stage 0 is implemented (2026-11-08). Measured on `tiny-lm-train` (batch 4,
+seq 32, d_model 32, 4 heads, d_ff 64, 2 blocks, vocab 64):
+
+- Backward graph: 252 scheduled groups, 252 compiled, **0 nodes executed by
+  the interpreter**. Forward: 53 groups, 53 compiled.
+- Warm training step: about 0.017 s, down from about 0.33 s.
+- Fixes: a reduction with a fused prologue takes its input metadata from the
+  prologue; `PAD` has a copy lowering and is planned; and planning degrades per
+  group instead of abandoning the graph.
+- Before the fixes the same graph executed 84 nodes in Python: an unmodelable
+  `PAD` abandoned the session, and the legacy path then exposed a binder bug in
+  28 reduction groups.
+- No arithmetic op was missing; both causes were plumbing.
+
+Remaining work is Stages 1-4 below: the per-kind lowering is still in place.
+
+## Stages
+
+### Stage 0: correctness and coverage metric (done)
+
+Status: implemented 2026-11-08; `tiny-lm` backward is fully compiled.
+
+**Goal:** remove the known fallbacks, stop one unmodelable node from disabling
+the whole step, and make coverage observable.
+
+1. **Fix the reducer binder.** A reduction with a fused prologue must take its
+   input descriptor from the prologue's output metadata, not re-resolve the
+   in-group source node as an external buffer.
+2. **Model `PAD` in the session planner and lower it as a copy.** `PAD` is the
+   `narrow` gradient: zero the output and copy the slice in. Same shape as view
+   materialization. A temporary emitter is acceptable here if it is marked for
+   replacement by the iteration IR.
+3. **Degrade planning per group, not per graph.** Today `Planner._plan_values`
+   raises on the first unmodelable node and `plan_into` registers nothing, so a
+   single node costs the whole step its compiled session. Unmodelable groups
+   must fall back alone while the rest stay planned and compiled.
+4. **Add the coverage test.** Record interpreted-node counts for `tiny-lm` and
+   a transformer block (`t1` shapes), forward and backward, so a regression
+   fails CI instead of being found by hand.
+
+**Acceptance:**
+- `tiny-lm` backward: 0 nodes executed by the interpreter (measured; the
+  forward stays 53/53 compiled).
+- `t1`, `t2`, and the reference MLP unchanged.
+- An unmodelable node added in a test disables only its own group.
+- The measured numbers above are re-run and recorded in
+  [Performance](performance.md#compilation-coverage).
+- Full suite, lint, format, and type gates green.
+
+**Gate:** the re-measured coverage table. No arithmetic op is added.
+
+### Stage 1: unify fused, sum, and max
+
+**Goal:** one emitter for the cheap kinds.
+
+- Express `sum` and `max` as the same loop nest with a reduce accumulator over
+  the iteration IR.
+- Delete the separate `SumKernel` / `MaxKernel` descriptions and
+  `lower_sum` / `lower_max`.
+- Keep the generic fused path as the degenerate case with no reduction.
+
+**Acceptance:** IR output is bit-identical to the current C kernels on the
+existing differential tests; the interpreter remains the oracle.
+
+**Gate:** no change in launches, peak live bytes, or wall time on `t1`, `t2`,
+and `tiny-lm-train` beyond measurement noise.
+
+### Stage 2: matmul as a composite
+
+**Goal:** matmul is a loop nest over the same IR.
+
+- Express matmul as loops, multiply, and reduce over the iteration IR.
+- Keep the current tiled and threaded emitter as an autotuning variant selected
+  by the scheduler; both variants must match numerically, including
+  accumulation order.
+- Remove the separate matmul dispatch branch once the composite is the default.
+
+**Acceptance:** composite and tuned variant agree bit-for-bit on the matmul
+differential tests; the tuned variant keeps its measured performance.
+
+**Gate:** matmul time and launches unchanged on the reference workloads.
+
+### Stage 3: mixed-kind groups and fused attention
+
+**Goal:** the first runtime win from a uniform IR.
+
+- Allow the scheduler to form groups that mix matmul and reduction.
+- Implement fused attention (score, mask, softmax, value) as one group at long
+  sequence length, without materializing the score matrix.
+
+**Acceptance:** fused attention matches recompute bit-for-bit on short
+sequences and within tolerance on long ones; causality still holds; gradients
+match the interpreted reference.
+
+**Gate:** peak live bytes for attention at seq 1024 and seq 4096, measured
+against the composed path (scores alone are 256 MiB and 4 GiB at batch 8,
+8 heads, float32). This is the memory number that justifies the stage.
+
+### Stage 4: symbolic and dynamic shapes
+
+**Goal:** incremental decode without recompiling per step.
+
+- Support symbolic dimensions through the iteration IR and kernel cache key.
+- Carry a KV cache with an appending sequence dimension.
+
+**Acceptance:** cached decode matches recompute bit-for-bit; the kernel cache
+does not grow per decode step.
+
+**Gate:** decode launches and compile count per generated token on a named
+generation workload.
+
+## Triggers
+
+Stage order is fixed, but each stage matters when a workload pulls it:
+
+| Trigger | Stage or change |
+|---|---|
+| An op or kind the session planner cannot model | Stage 0: degrade per group, never abandon the step |
+| Vocab `N * V` one-hot memory dominates | gather / scatter-add kind |
+| Attention score memory dominates at long sequence | Stage 3 |
+| bf16 or mixed precision is requested | cast kind, explicit dtype promotion |
+| KV-cache decode becomes a named workload | Stage 4 |
+| A second backend is requested | prove the IR lowers twice before adding scaffolding |
+| Dozens of distinct structural gaps appear | revisit the granularity of the IR |
+
+## Non-goals
+
+- Rewriting `Tensor`, `Stitch`, `Scheduler`, or the interpreter.
+- Adopting another project's exact op taxonomy; the target is the smallest IR
+  that lowers every current kind.
+- Speculative second-backend scaffolding before a second lowering exists.
+- Adding elementwise ops outside the existing new-op gate.
+- Claiming a latency or memory result without a number on a named workload.
+
+## Verification
+
+Every stage keeps the same contract:
+
+- differential tests against NumPy and against the interpreter oracle;
+- interpreter-group counts recorded per workload;
+- `uv run pytest -q`, `uv run ruff check .`, `uv run ruff format --check .`,
+  and `uv run mypy` green;
+- no new runtime dependencies, no unrelated refactors.
+
+## References
+
+- [Architecture](architecture.md): layers, the graph, the device seam.
+- [Performance](performance.md): workloads, compilation coverage, recorded
+  numbers.
+- [Limitations](limitations.md): scope and current gaps.

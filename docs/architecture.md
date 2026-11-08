@@ -56,9 +56,11 @@ Single-file layers stay flat (`dim.py`, `dtype.py`, `storage.py`, `stitch.py`,
   `Stitch`, and the `FAMILY` map (view / elementwise / reduction / heavy).
 - **`mu/scheduler.py`** — fuses groups into `KernelCandidate`s. Views never
   schedule. Reductions absorb single-consumer producers. Matmuls absorb
-  single-consumer epilogues.
+  single-consumer epilogues. Groups never mix matmul and reduction; relaxing
+  that is part of the [Lowering IR](#lowering-ir) migration.
 - **`mu/kernel_ir.py`** — typed kernel descriptions (`build_kernel`,
-  `build_matmul`, `build_sum`, `build_max`).
+  `build_matmul`, `build_sum`, `build_max`). See [Lowering IR](#lowering-ir)
+  for the target design.
 - **`mu/backends/c/`** — C implementation of the backend protocol:
   `render` (C types and expressions), `lower` (IR to C), `plan` (lower without
   compiling, for bundling), `runtime` (compile/load/allocate/launch),
@@ -102,6 +104,20 @@ stays stable. `materialize_grads=True` optionally keeps a stable `.grad`
 snapshot, and `grad_transform` can scale or clip gradients inside the captured
 graph. Unsupported graphs fall back to the normal loop.
 
+## Lowering IR
+
+The semantic graph is uniform (one `Op`, `FAMILY`, `Stitch`, `Scheduler`), but
+lowering is per group kind: `kernel_ir` defines `Kernel`, `MatmulKernel`,
+`SumKernel`, and `MaxKernel`, each with its own builder, C lowering, runtime
+class, and dispatch branch. That costs per kind, not per op, and it grows with
+`kinds x backends`.
+
+The target is one iteration-level IR: loop nests, index expressions, loads and
+stores, reductions, and matmul as a composite. `Stitch` stays the semantic
+graph; new capability composes on the IR instead of adding a per-kind slice.
+See the [Lowering IR roadmap](lowering-ir.md) for the decision, stages, and
+gates.
+
 ## Seams
 
 These boundaries are intentionally stable and should not be changed casually:
@@ -109,6 +125,8 @@ These boundaries are intentionally stable and should not be changed casually:
 - symbolic dimensions (`dim`)
 - storage and views (`storage`)
 - node identity (`stitch`)
+- the lowering IR (`kernel_ir`) — target: one iteration-level IR (see
+  [Lowering IR](#lowering-ir))
 - the device boundary (`device`)
 - realization policy (`executor`, `tensor`)
 - the compiled-artifact cache key (`device/cpu.py`)
