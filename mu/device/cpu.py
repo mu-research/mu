@@ -6,7 +6,7 @@ or one bundled translation unit), cached on disk by content hash and
 in-process by the same key. `CpuDevice` composes the two.
 
 Backends produce labeled C sources; they never compile, load, or allocate.
-They call this device instead (see `backends/c.py`). Launching is the
+They call this device instead (see `backends/c/`). Launching is the
 compiled artifact's own `ctypes` call; this device provides the allocation
 and the callable.
 """

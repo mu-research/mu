@@ -1,6 +1,6 @@
 """Multi-head self-attention over `(batch, seq, d_model)` inputs.
 
-Built on the batched matmul (`docs/notes/BATCHED_MATMUL.md`): scores and outputs
+Built on the batched matmul: scores and outputs
 are one kernel launch each per matmul instead of broadcast products that
 materialize `(B, H, S, S, Dh)`. `q @ k^T` and the `* scale` epilogue share
 a kernel via matmul-epilogue absorption.
@@ -33,7 +33,7 @@ class MultiHeadAttention(Module):
         self.out_proj = Linear(d_model, d_model)
 
     def forward(self, x: Tensor) -> Tensor:
-        """Pre-norm multi-head attention with residual (batch, seq, d_model)."""
+        """Unmasked multi-head self-attention over (batch, seq, d_model)."""
         if len(x.shape) != 3:
             raise ValueError(
                 f"MultiHeadAttention needs (batch, seq, d_model), got {x.shape}"
@@ -51,8 +51,8 @@ class MultiHeadAttention(Module):
         scale = 1.0 / math.sqrt(dh)
         # Pre-scale q, not the scores: a single-MUL epilogue on the matmul
         # would put the matmul node itself into the backward checkpoint set,
-        # forcing the group onto the interpreter (`docs/notes/BATCHED_MATMUL.md`,
-        # known limitation). Algebraically identical up to float rounding.
+        # forcing the group onto the interpreter. Algebraically identical up
+        # to float rounding.
         scores = (q * scale).matmul(k.permute(0, 1, 3, 2))
         p = scores.softmax(dim=3)
         out = p.matmul(v)

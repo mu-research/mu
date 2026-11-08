@@ -6,7 +6,7 @@ normally without creating a cycle.
 
 The whole forward + loss + every parameter gradient is handed to the
 scheduler as one DAG, so fusion can see across the fwd/bwd boundary and the
-loss value comes out as a by-product (`docs/notes/DESIGN_REALIZATION.md`).
+loss value comes out as a by-product.
 """
 
 from mu.dim import strides_for_shape

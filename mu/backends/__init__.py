@@ -2,7 +2,7 @@
 
 The executor talks to this protocol, never to a concrete backend module.
 Adding an accelerator means adding an implementation, not editing the
-executor (`docs/notes/CODE_ORGANIZATION.md`, Debt 1).
+executor (`tests/test_backend_seam.py` pins this seam).
 """
 
 from mu.backends.protocol import Backend, NeedsTuning

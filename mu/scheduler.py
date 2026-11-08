@@ -1,9 +1,9 @@
-"""
-Currently each ops executed separately though it's a graph, so there are multiple reads/writes, intermediate materialization, storage
-If the same happen in a different scale it will be costly, slow, register pressure, lot of traffic, not efficient
+"""Fusion: group graph nodes into kernels that share one launch.
 
-Scheduler will simply fuse mutliple ops and execute em together avoiding - reads/writes, inter mater, storage which makes the same
-ops execution faster, less - costly, register pressure, traffic.
+Elementwise chains fuse. Views carry address math and never schedule a
+kernel. Reductions absorb single-consumer elementwise producers; matmuls
+absorb single-consumer elementwise epilogues. Groups never mix matmuls and
+reductions.
 """
 
 from mu.stitch import FAMILY, Op

@@ -327,9 +327,8 @@ class Tensor(Handle):
     def matmul(self, other):
         """Matrix multiply over the last two dims; batch dims must match.
 
-        This is the N-D op with identical leading batch dims (v1 of
-        `docs/notes/BATCHED_MATMUL.md`). Batch broadcasting and rank-1 operands
-        are deferred, not silent: they raise.
+        This is the N-D op with identical leading batch dims. Batch
+        broadcasting and rank-1 operands are deferred, not silent: they raise.
         """
         if not isinstance(other, Tensor):
             raise TypeError(f"matmul requires a Tensor, got {type(other).__name__}")

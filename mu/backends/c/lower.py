@@ -247,7 +247,7 @@ def lower_matmul(kernel, tiles, nthreads=1):
     out_c = _c_type(kernel.out_dtype.kind, kernel.out_dtype.bits)
     # Float32 matmul accumulates in float32 (was double). Double halved the
     # SIMD width and doubled register pressure on CPU. MU_ACC=double
-    # restores the old accumulation for bisection (docs/notes/KERNEL_QUALITY.md).
+    # restores the old accumulation for bisection.
     acc_c = (
         "double"
         if kernel.out_dtype.kind == "float" and os.environ.get("MU_ACC") == "double"

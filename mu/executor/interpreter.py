@@ -268,18 +268,25 @@ class Executor:
                     )
                 final = finals[0]
                 pos_pro = {n: i for i, n in enumerate(prologue)}
+                keys_enabled = replay is not None or compiled
+                fp_compute = fp_prologue = None
+                compute_fp_done = prologue_fp_done = False
                 group_compiled = []
                 for t in terminals:
                     if t is final:
-                        key = None
-                        if replay is not None or compiled:
-                            fp = _fingerprint_group(compute, values, self)
-                            key = fp
+                        if keys_enabled and not compute_fp_done:
+                            fp_compute = _fingerprint_group(compute, values, self)
+                            compute_fp_done = True
+                        key = fp_compute if keys_enabled else None
                     else:
-                        key = None
-                        if replay is not None or compiled:
-                            fp_pro = _fingerprint_group(prologue, values, self)
-                            key = (fp_pro, pos_pro[t]) if fp_pro is not None else None
+                        if keys_enabled and not prologue_fp_done:
+                            fp_prologue = _fingerprint_group(prologue, values, self)
+                            prologue_fp_done = True
+                        key = (
+                            (fp_prologue, pos_pro[t])
+                            if fp_prologue is not None
+                            else None
+                        )
                     if key is not None and replay is not None and key in replay.plans:
                         replay.hits += 1
                         cc = replay.plans[key]
@@ -310,6 +317,16 @@ class Executor:
             except (UnsupportedKernel, KeyError, TypeError, ValueError):
                 pass
             else:
+                bound_prologue = (
+                    self._bind_buffers(prologue, values)
+                    if any(t in pro_set for t, _ in group_compiled)
+                    else None
+                )
+                bound_compute = (
+                    self._bind_buffers(compute, values)
+                    if any(t not in pro_set for t, _ in group_compiled)
+                    else None
+                )
                 for terminal, cc in group_compiled:
                     if terminal in pro_set:
                         # Keep terminals run a prologue-only kernel: bind
@@ -318,11 +335,7 @@ class Executor:
                             values,
                             terminal,
                             self._eval_compiled(
-                                terminal,
-                                cc,
-                                self._bind_buffers(prologue, values),
-                                prologue,
-                                values,
+                                terminal, cc, bound_prologue, prologue, values
                             ),
                         )
                     else:
@@ -330,11 +343,7 @@ class Executor:
                             values,
                             terminal,
                             self._eval_compiled_matmul(
-                                terminal,
-                                cc,
-                                self._bind_buffers(compute, values),
-                                compute,
-                                values,
+                                terminal, cc, bound_compute, compute, values
                             ),
                         )
                 self._release_group(values, candidate, remaining, keep)
@@ -363,6 +372,9 @@ class Executor:
             pos_pro = {n: i for i, n in enumerate(prologue)}
             terminals = self._group_terminals(candidate, compute, consumers, keep)
             try:
+                keys_enabled = replay is not None or compiled
+                fp_red = fp_prologue = fp_compute = None
+                red_fp_done = prologue_fp_done = compute_fp_done = False
                 group_compiled = []
                 for t in terminals:
                     compile_reduction = (
@@ -371,23 +383,27 @@ class Executor:
                         else self.backend.compile_max
                     )
                     if t is sums[0]:
-                        key = None
-                        if replay is not None or compiled:
-                            fp = _fingerprint_group(red_compute, values, self)
-                            key = fp
+                        if keys_enabled and not red_fp_done:
+                            fp_red = _fingerprint_group(red_compute, values, self)
+                            red_fp_done = True
+                        key = fp_red if keys_enabled else None
                     elif t in pro_set:
-                        key = None
-                        if replay is not None or compiled:
-                            fp_pro = _fingerprint_group(prologue, values, self)
-                            key = (fp_pro, pos_pro[t]) if fp_pro is not None else None
+                        if keys_enabled and not prologue_fp_done:
+                            fp_prologue = _fingerprint_group(prologue, values, self)
+                            prologue_fp_done = True
+                        key = (
+                            (fp_prologue, pos_pro[t])
+                            if fp_prologue is not None
+                            else None
+                        )
                     else:
                         # Epilogue keys cover the whole group: the reduction
                         # output is internal to it, so the key resolves both
                         # at plan time (placeholders) and at execution.
-                        key = None
-                        if replay is not None or compiled:
-                            fp = _fingerprint_group(compute, values, self)
-                            key = (fp, pos[t]) if fp is not None else None
+                        if keys_enabled and not compute_fp_done:
+                            fp_compute = _fingerprint_group(compute, values, self)
+                            compute_fp_done = True
+                        key = (fp_compute, pos[t]) if fp_compute is not None else None
                     if key is not None and replay is not None and key in replay.plans:
                         replay.hits += 1
                         cc = replay.plans[key]
@@ -427,6 +443,18 @@ class Executor:
             except (UnsupportedKernel, KeyError, TypeError, ValueError):
                 pass
             else:
+                has_prologue = any(t in pro_set for t, _ in group_compiled)
+                has_red = any(t is sums[0] for t, _ in group_compiled)
+                has_epilogue = any(
+                    t not in pro_set and t is not sums[0] for t, _ in group_compiled
+                )
+                bound_prologue = (
+                    self._bind_buffers(prologue, values) if has_prologue else None
+                )
+                bound_red = self._bind_buffers(red_compute, values) if has_red else None
+                bound_compute = (
+                    self._bind_buffers(compute, values) if has_epilogue else None
+                )
                 for terminal, cc in group_compiled:
                     if terminal in pro_set:
                         # Keep terminals run a prologue-only kernel: bind
@@ -435,24 +463,23 @@ class Executor:
                             values,
                             terminal,
                             self._eval_compiled(
-                                terminal,
-                                cc,
-                                self._bind_buffers(prologue, values),
-                                prologue,
-                                values,
+                                terminal, cc, bound_prologue, prologue, values
                             ),
                         )
-                    else:
-                        bound = red_compute if terminal is sums[0] else compute
+                    elif terminal is sums[0]:
                         self._track_store(
                             values,
                             terminal,
                             self._eval_compiled_sum(
-                                terminal,
-                                cc,
-                                self._bind_buffers(bound, values),
-                                bound,
-                                values,
+                                terminal, cc, bound_red, red_compute, values
+                            ),
+                        )
+                    else:
+                        self._track_store(
+                            values,
+                            terminal,
+                            self._eval_compiled_sum(
+                                terminal, cc, bound_compute, compute, values
                             ),
                         )
                 self._release_group(values, candidate, remaining, keep)
@@ -462,12 +489,15 @@ class Executor:
             terminals = self._group_terminals(candidate, compute, consumers, keep)
             if backend == "c":
                 try:
+                    keys_enabled = replay is not None or compiled
+                    fp_compute = None
+                    compute_fp_done = False
                     group_compiled = []
                     for t in terminals:
-                        key = None
-                        if replay is not None or compiled:
-                            fp = _fingerprint_group(compute, values, self)
-                            key = (fp, pos[t]) if fp is not None else None
+                        if keys_enabled and not compute_fp_done:
+                            fp_compute = _fingerprint_group(compute, values, self)
+                            compute_fp_done = True
+                        key = (fp_compute, pos[t]) if fp_compute is not None else None
                         if (
                             key is not None
                             and replay is not None
@@ -495,16 +525,15 @@ class Executor:
                 except (UnsupportedKernel, KeyError, TypeError, ValueError):
                     pass
                 else:
+                    bound_compute = (
+                        self._bind_buffers(compute, values) if group_compiled else None
+                    )
                     for terminal, cc in group_compiled:
                         self._track_store(
                             values,
                             terminal,
                             self._eval_compiled(
-                                terminal,
-                                cc,
-                                self._bind_buffers(compute, values),
-                                compute,
-                                values,
+                                terminal, cc, bound_compute, compute, values
                             ),
                         )
                     self._release_group(values, candidate, remaining, keep)

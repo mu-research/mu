@@ -1,7 +1,7 @@
 """Backend protocol: the surface the executor and compile session need.
 
 A backend lowers Kernel IR groups, plans them, and constructs compiled
-runners. `backends/c.py` is the only implementation today; a second
+runners. `backends/c/` is the only implementation today; a second
 accelerator implements this protocol without touching the executor.
 """
 
