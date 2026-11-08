@@ -5,6 +5,7 @@ from mu.nn.attention import MultiHeadAttention
 from mu.nn.embedding import Embedding
 from mu.nn.block import TransformerBlock
 from mu.nn.linear import Linear
+from mu.nn.lm import TransformerLM
 from mu.nn.loss import CrossEntropyLoss, MSELoss
 from mu.nn.module import Module
 from mu.nn.norm import LayerNorm
@@ -18,6 +19,7 @@ __all__ = [
     "LayerNorm",
     "GELU",
     "Embedding",
+    "TransformerLM",
     "MultiHeadAttention",
     "TransformerBlock",
     "MSELoss",
