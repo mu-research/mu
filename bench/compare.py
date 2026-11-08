@@ -224,7 +224,7 @@ def _time(fn):
 
 
 def _ref_spec(batch=None):
-    # Locked in docs/notes/PLAN.md §3.1: deep MLP with scaled square + residual adds.
+    # Locked in the reference workload spec: deep MLP with scaled square + residual adds.
     # Batch is parametric via REF_BATCH (default 32); edge modes pass 1.
     # Phase 9 grows batch until activations dominate params.
     if batch is None:

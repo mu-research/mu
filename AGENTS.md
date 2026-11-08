@@ -5,62 +5,33 @@ Python 3.12, `uv`, zero runtime dependencies. Read this before touching code.
 
 ## Read first
 
-1. `docs/notes/PLAN.md` — current phase, seams, order of work. **Source of truth for what to build now.**
-2. `docs/notes/ARCHITECTURE.md` — hypotheses, not proven claims. Do not cite its comparisons as fact.
+1. `README.md` — status, layout, how to run.
+2. `docs/architecture.md` — layers, seams, and dependency direction.
+3. `docs/performance.md` — how measurements are taken, and on what.
+4. `docs/limitations.md` — scope: what the framework does not do.
 
-Check `PLAN.md` §3 before work that depends on the compile strategy or device
-backends; those decisions are still open. §3.1 (reference workload) is decided:
-training-first with a batch-1 edge sanity check.
+Working notes in `docs/notes/` are private (gitignored). Do not link them,
+quote them, or record their paths in tracked files.
 
-If they conflict: `PLAN.md` wins for *what to do*; `ARCHITECTURE.md` explains *why*.
+The reference workload is decided: training-first, with a batch-1 edge sanity
+check (method in `docs/performance.md`). The strategic gate is decided:
+long road — a trainable transformer / SLM, components first on CPU, then a
+GPU backend. Do not start GPU work unless the user explicitly asks. Before work that depends on the compile
+strategy or device backends, check the current constraints (CPU-only
+`device/cpu.py`, system `cc`) and ask — those decisions are still open. See
+`docs/architecture.md` for the device seam.
 
-## Current phase
+If docs conflict: `README.md` states what exists; `docs/architecture.md`
+explains why.
 
-**Phase 4 core done: autograd + matmul/reduce** (`Tensor.backward` with VJP
-rules, finite-diff gradchecked; linear regression trains; 127 green).
-**B2/B3 measured into `docs/notes/BENCHMARKS.md`** (mu-C vs tinygrad-CPU:CLANG;
-remat unmeasured).
-**Phase 5 done: byte-backed buffers** (struct-packed `bytearray`, C backend
-zero-copy; W1 C steady 200 ms -> 0.88 ms; 137 green).
-**Phase 6 done: matmul hot path** (tiled C matmul + timed 3-config search;
-W2 0.14 s -> 7.3 ms, within 3x of tinygrad; 150 green).
-**Phase 8a done: sum/reduce C + compiled backward** (W2 fully compiled at
-0.4 ms; 202 green, incl. a stale-binding guard on every compiled eval). **Phase 8b done: dense inputs** (`Tensor.from_bytes`;
-bench feeds raw bytes; warm training 0.020 s with replay, cold 4-12 s).
-**Direction: training-first (§3.1 decided). Phase 8c done: reference
-workload harness** (deep MLP 32x128->6x512->64, scaled square+residual;
-harness `b8c-*` in `bench/compare.py`; warm 0.41 s vs tinygrad 0.79 s
-like-for-like, cold ~8 s (tuning opt-in via `MU_TUNE=1`; batch via
-`REF_BATCH`);
-batch-1 edge steady 0.75-1.1 ms; 204 green). **Phase 9a done: liveness**
-(last-use freeing in `Executor`, `peak_live_bytes`; 192 KB at batch 32,
-linear; 210 green). **Phase 9b done: checkpoint-sharing** (grad-as-value +
-forward checkpoints shared across grad graphs; wall 1.42 -> 0.42 s at
-batch 32, parity with tinygrad at 1024; 212 green). **Gate verdict
-pending — see PLAN §3.1 note; do not record commit/pivot unasked.**
-**Phase 10a done: cold-start breakdown** — cold is a compile/load pipeline
-problem, not IR: 35 unique kernels; per-kernel macOS `dlopen` scan
-dominates (35 files 17.8-21.9 s) vs 0.14 s for one bundled library. **Phase 10b done: cross-graph sessions** — backward bundles ckpt+grads
-(placeholder checkpoints), `detach_all` bunches updates; 2 files, 0 legacy;
-cold median 0.95 s (was 6.7-31 s), warm 0.45 s; 223 green. **Phase 10c done
-as a measured no-go**: 35 kernels are mostly distinct (9 matmuls = 8
-`(m,n,k)`); shape-generic kernels would cut 35 -> 21 but save zero launches
-and risk warm regressions. **10d done: gate-vs-refine** — pipeline lever
-exhausted, profiler gating does not pay, remaining fork is strategic
-(niche vs long road) and stays unrecorded until you decide. **Fusion policy resolved by measurement: legality-only** — PLAN §3.6's
-candidate experiment landed as op segregation (`docs/notes/OP_SEGREGATION.md`):
-one `FAMILY` map (view / elementwise / reduction / heavy) drives grouping,
-views never schedule, reductions absorb single-consumer producers, matmuls
-absorb single-consumer epilogues. Reference workload 347 -> 287 launches,
-2 bundles, warm/losses/peak unchanged. No cost model was needed; the
-trigger for one (ambiguous fusion) has not fired.
-**Phase 11 done: device seam** — `device/cpu.py` holds CpuAllocator/
-CpuCompiler/CpuDevice; backends lower C and call the device to compile,
-load, and allocate; 7 seam tests, suite green, numbers unchanged. **nn
-surface done (usable-now slice)**: `Module`/`Linear`/`MSELoss`/`SGD` over
-lazy Tensors, stdlib-only init, 8 contract tests; `examples/train_mlp.py` trains a tiny
-MLP demo. Do not start GPU, profiler-gated tiling, or distributed unless
-the user explicitly asks.
+## Current state
+
+Lazy `Tensor` graph (matmul, add/sub/mul/div, sum, views), autograd with
+checkpoint sharing, compiled C bundles, whole-step capture (`CompiledStep`),
+and an `nn` surface over lazy Tensors with stdlib-only init.
+`examples/train_mlp.py` trains a tiny MLP demo. Details in `README.md`;
+measured numbers and method in `docs/performance.md`. Working history lives
+in the private plan, not here — this file states rules, not status.
 
 ## Commands
 
@@ -84,7 +55,7 @@ convention only.
 ## Layout and dependency direction
 
 All importable code lives under the single package root `mu/`; `tests/`,
-`bench/`, `examples/` and `docs/notes/` stay at the repository root and are not
+`bench/`, `examples/` and `docs/` stay at the repository root and are not
 shipped. Module names below are `mu.<name>`.
 
 ```text
@@ -92,7 +63,7 @@ dim              (leaf)
 dtype            (leaf)
 storage          -> dim, dtype
 stitch           -> dim, dtype            (never imports Tensor)
-tensor           -> dim, storage, stitch, dtype, executor, scheduler, executor
+tensor           -> dim, storage, stitch, dtype, executor, scheduler
 scheduler        -> stitch, dim
 kernel_ir        -> stitch, dim
 backends         -> kernel_ir, storage, stitch, device
@@ -101,11 +72,11 @@ device           -> storage
 ```
 
 - `mu/tensor/` — public `Tensor` API and construction helpers (`autograd.py`).
-- `mu/stitch/` — semantic graph: `Node`, `Op`, `ShapeInference`, `Stitch`.
-- `mu/scheduler/` — fusion into `KernelCandidate` groups.
+- `mu/stitch.py` — semantic graph: `Node`, `Op`, `ShapeInference`, `Stitch`.
+- `mu/scheduler.py` — fusion into `KernelCandidate` groups.
 - `mu/executor/` — trusted reference interpreter (the correctness oracle).
 - `mu/backends/` — C lowering and runtime; `mu/device/` — compile/load/allocate.
-- `docs/notes/` — plan, architecture, benchmarks.
+- `docs/` — public documentation (index, getting started, architecture, API, performance).
 
 Lower layers never import higher layers. No import cycles. `stitch` and
 `executor` must never import `tensor`.
@@ -123,11 +94,10 @@ delete that entry in the same change.
 - **Tests are the contract.** Every behavior change or new op gets a test.
   Prefer differential tests against NumPy (shapes, dtypes, broadcasting, edges).
 - **No perf claim without a number.** Traffic (bytes), launches, peak memory, or
-  wall time, measured on a named workload. Record it in `docs/notes/BENCHMARKS.md`
-  once that file exists.
-- **Do not change the seams** in `PLAN.md` §4 (symbolic dims, storage/views,
-  node identity, device boundary, realization policy, cache key) without
-  updating `PLAN.md` and asking first.
+  wall time, measured on a named workload. Record it in `docs/performance.md`.
+- **Do not change the seams** (`docs/architecture.md`: symbolic dims,
+  storage/views, node identity, device boundary, realization policy, cache
+  key) without updating the docs and asking first.
 - **Do not rewrite architecture claims.** Claims are promoted or demoted only by
   measured results, not by editing prose.
 - **Do not delete, skip, or weaken tests** to make a change pass.
@@ -137,7 +107,7 @@ delete that entry in the same change.
 ## Single source of truth
 
 - Shape, broadcasting, stride, and dtype logic lives in exactly one place
-  (`dim`, `dtype`, `storage` once they exist). Callers reuse it.
+  (`dim`, `dtype`, `storage`). Callers reuse it.
 - Do not add a second broadcasting or stride implementation in `Tensor`, the
   scheduler, or the executor.
 - Reuse `ShapeInference`; do not add a parallel shape rule.
@@ -152,16 +122,39 @@ delete that entry in the same change.
 - Type hints on new public APIs and on `Dim`/`Buffer`/`View`.
 - No narrative comments that restate code; docstrings only for public APIs.
 
+## Code conventions
+
+- **Naming:** `CamelCase` classes, `snake_case` functions and methods,
+  `UPPER_SNAKE` constants. Modules are named for the noun they implement
+  (e.g. `mu/nn/linear.py`); tests as `tests/test_<name>.py`; runnable scripts
+  as `examples/<name>.py`.
+- **Placement:** new components live in the layer they belong to and are
+  exported from that package's `__init__.py` (e.g. new `nn` layers go in
+  `mu/nn/` and are added to `mu/nn/__init__.py`). Examples and tests use the
+  public surface (`from mu.nn import ...`); engine internals keep full import
+  paths so renames stay mechanical.
+- **What counts as optimized:** measured or it isn't an optimization. No
+  hand-tuned kernels, caches, SIMD, or special cases without a before/after
+  number (wall time, launches, peak live bytes, or traffic) on a named
+  workload, recorded in `docs/performance.md`. Correctness first; reuse the
+  existing scheduler and lowering.
+- **Reuse before expansion:** reuse `ShapeInference`, the `dtype` helpers,
+  `FAMILY`, and `Tensor` ops. Do not add a second broadcasting, stride, or
+  dtype implementation — a new op follows the "Adding an op" slice below in
+  full.
+
 ## Adding an op
 
-1. Family entry in `stitch/stitch.py` `FAMILY` (view / elementwise / reduction / heavy) plus the `Op` entry.
+1. Family entry in `mu/stitch.py` `FAMILY` (view / elementwise / reduction / heavy) plus the `Op` entry.
 2. Shape rule in `ShapeInference`.
 3. Dtype rule through the `dtype` helpers.
 4. Reference implementation in the executor (correct, may be slow).
 5. Grad rule in `Tensor._vjp` (or explicit deferral with reason).
 6. Differential test vs NumPy: shapes, broadcasting, dtype edges.
 7. Gradcheck test vs finite differences.
-8. If it needs a kernel: `*Kernel` + `build_*` + `lower_*` (see `docs/notes/IMPLEMENTING_COMPONENTS.md` for the full slice).
+8. If it needs a kernel: `*Kernel` + `build_*` + `lower_*` (the 8 steps above
+   are the full slice; `docs/architecture.md` shows where lowering and the
+   device fit).
 
 ## Definition of done
 
@@ -172,9 +165,11 @@ A task is done when:
 - tests cover the behavior and its edges (differential vs NumPy where possible),
 - `uv run pytest -q` is green (includes `tests/test_architecture.py`),
 - no new dependencies and no unrelated refactors,
-- any scope or seam change is reflected in `docs/notes/PLAN.md`.
+- any scope or seam change is reflected in `docs/architecture.md` (and the
+  relevant docs page).
 
 ## Stop and ask
 
 Ask before: adding a dependency, changing a seam, changing public `Tensor`
-semantics, removing tests, or editing claims in `docs/notes/ARCHITECTURE.md`.
+semantics, removing tests, or editing claims in `docs/architecture.md` or
+`docs/performance.md`.

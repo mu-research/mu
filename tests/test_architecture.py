@@ -1,4 +1,4 @@
-"""Enforce the dependency direction defined in docs/notes/PLAN.md section 4.
+"""Enforce the dependency direction (see `docs/architecture.md`, Layers).
 
 Layers are the top-level subpackages/submodules of the single import root
 `mu/`. Imports are absolute (`mu.x.y`), so a dependency edge is just the
@@ -66,7 +66,7 @@ def test_layers_only_depend_downward():
         if dep not in LAYERS[package] and (package, dep) not in KNOWN_DEBT
     ]
     assert not violations, (
-        "Dependency direction violated (docs/notes/PLAN.md section 4): "
+        "Dependency direction violated (see docs/architecture.md): "
         + ", ".join(violations)
     )
 
