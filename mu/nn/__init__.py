@@ -10,6 +10,7 @@ from mu.nn.module import Module
 from mu.nn.norm import LayerNorm
 from mu.nn.optim import SGD
 from mu.nn.parameter import Parameter
+from mu.nn.positional import PositionalEncoding
 
 __all__ = [
     "Module",
@@ -22,4 +23,5 @@ __all__ = [
     "MSELoss",
     "SGD",
     "Parameter",
+    "PositionalEncoding",
 ]
