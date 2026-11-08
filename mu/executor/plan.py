@@ -51,15 +51,16 @@ class Planner:
                 values[node] = node.value
             elif FAMILY.get(node.op) == "view":
                 values[node] = self._plan_view(node, values)
-            elif FAMILY.get(node.op) in ("elementwise", "reduction", "heavy"):
+            else:
+                # Any other compute node is modeled by metadata alone. This is
+                # what lets planning degrade per group: an unmodelable kind
+                # loses its own plan instead of abandoning the whole graph.
                 values[node] = Handle(
                     node=node,
                     shape=node.shape,
                     dtype=node.dtype,
                     buffer=_PlannedBase(node.dtype),
                 )
-            else:
-                raise UnsupportedKernel(f"session planner cannot model {node.op}")
         return values
 
     def _plan_view(self, node, values):
@@ -245,6 +246,24 @@ class Planner:
                                 "fused",
                                 {"kernel": kernel, "source": source},
                             )
+                elif len(compute) == 1 and compute[0].op is Op.PAD:
+                    terminals = self.ex._group_terminals(
+                        candidate, compute, consumers, keep
+                    )
+                    fp = _fingerprint_group(compute, planned, self.ex)
+                    if fp is None:
+                        continue
+                    for t in terminals:
+                        key = fp
+                        if replay is not None and key in replay.plans:
+                            continue
+                        if key in session.compiled or key in session.plans:
+                            continue
+                        kernel, source = self.ex.backend.plan_pad(compute, t, resolve)
+                        session.plans[key] = (
+                            "pad",
+                            {"kernel": kernel, "source": source},
+                        )
                 elif all(FAMILY.get(n.op) == "elementwise" for n in compute):
                     terminals = self.ex._group_terminals(
                         candidate, compute, consumers, keep

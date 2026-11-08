@@ -568,6 +568,45 @@ def lower_copy(out_shape, in_strides, in_offset, in_dtype, out_dtype):
     return "\n".join(lines) + "\n"
 
 
+def lower_pad(kernel):
+    """Zero the full output, then write the strided input at `dim`/`start`.
+
+    The output is a fresh contiguous buffer. The zero pass does not rely on
+    the allocator: an arena or a reused slot must still leave untouched
+    elements at zero.
+    """
+    out_c = _c_type(kernel.out_dtype.kind, kernel.out_dtype.bits)
+    in_c = _c_type(kernel.a.buffer.dtype.kind, kernel.a.buffer.dtype.bits)
+    rank = len(kernel.a.shape)
+    out_numel = 1
+    for d in kernel.out_shape:
+        out_numel *= d
+    lines = ["#include <stdint.h>", ""]
+    lines.append(f"void kernel({out_c} *out, {in_c} *in0) {{")
+    lines.append(f"  for (int64_t o = 0; o < {out_numel}; ++o) out[o] = 0;")
+    indent = "  "
+    for j, dim in enumerate(kernel.a.shape):
+        lines.append(
+            f"{indent * (j + 1)}for (int64_t i{j} = 0; i{j} < {dim}; ++i{j}) {{"
+        )
+    body = indent * (rank + 1)
+    dst_terms = []
+    for j, stride in enumerate(kernel.out_strides):
+        pos = f"(i{j} + {kernel.start})" if j == kernel.dim else f"i{j}"
+        dst_terms.append(f"({pos}*{stride})")
+    src_terms = [f"(i{j}*{s})" for j, s in enumerate(kernel.a.strides)]
+    if kernel.a.offset:
+        src_terms.append(str(kernel.a.offset))
+    lines.append(
+        f"{body}out[{' + '.join(dst_terms) if dst_terms else '0'}] = "
+        f"in0[{' + '.join(src_terms) if src_terms else '0'}];"
+    )
+    for j in reversed(range(rank)):
+        lines.append(f"{indent * (j + 1)}}}")
+    lines.append("}")
+    return "\n".join(lines) + "\n"
+
+
 def _kernel_inputs(kernel):
     """Bound inputs a compiled matmul expects, in bind order.
 

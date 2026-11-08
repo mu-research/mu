@@ -484,6 +484,49 @@ class Executor:
                         )
                 self._release_group(values, candidate, remaining, keep)
                 return
+        pad_group = backend == "c" and len(compute) == 1 and compute[0].op is Op.PAD
+        if pad_group:
+            terminals = self._group_terminals(candidate, compute, consumers, keep)
+            try:
+                keys_enabled = replay is not None or compiled
+                fp = _fingerprint_group(compute, values, self) if keys_enabled else None
+                group_compiled = []
+                for t in terminals:
+                    key = fp
+                    if key is not None and replay is not None and key in replay.plans:
+                        replay.hits += 1
+                        cc = replay.plans[key]
+                    elif key is not None and compiled is not None and key in compiled:
+                        cc = compiled[key]
+                        if replay is not None:
+                            replay.plans[key] = cc
+                            replay.misses += 1
+                    else:
+                        cc = self.backend.compile_pad(
+                            compute,
+                            t,
+                            lambda n: self._resolve_for_kernel(n, values),
+                        )
+                        if replay is not None and key is not None:
+                            replay.plans[key] = cc
+                            replay.misses += 1
+                    group_compiled.append((t, cc))
+            except (UnsupportedKernel, KeyError, TypeError, ValueError):
+                pass
+            else:
+                bound_pad = (
+                    self._bind_buffers(compute, values) if group_compiled else None
+                )
+                for terminal, cc in group_compiled:
+                    self._track_store(
+                        values,
+                        terminal,
+                        self._eval_compiled_pad(
+                            terminal, cc, bound_pad, compute, values
+                        ),
+                    )
+                self._release_group(values, candidate, remaining, keep)
+                return
         if all(FAMILY.get(n.op) == "elementwise" for n in compute):
             in_group = set(compute)
             terminals = self._group_terminals(candidate, compute, consumers, keep)
@@ -606,6 +649,20 @@ class Executor:
             self.stats["bytes_read"] += buffers[0].nbytes
         else:
             self.stats["bytes_read"] += sum(b.numel * b.dtype.itemsize for b in buffers)
+        return Handle(
+            node=terminal, shape=terminal.shape, dtype=terminal.dtype, buffer=out
+        )
+
+    def _eval_compiled_pad(self, terminal, compiled, buffers, compute, values):
+        self._assert_fresh_binding(compute, values, buffers)
+        out = compiled.run(buffers)
+        self._record_call(terminal, compiled, compute, buffers)
+        self.stats["launches"] += 1
+        self.stats["c_launches"] += 1
+        self.stats["allocs"] += 1
+        self.stats["bytes_written"] += out.nbytes
+        # Reads touch only the input slice, not the full output.
+        self.stats["bytes_read"] += sum(b.nbytes for b in buffers)
         return Handle(
             node=terminal, shape=terminal.shape, dtype=terminal.dtype, buffer=out
         )
