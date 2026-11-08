@@ -1,0 +1,100 @@
+# Limitations
+
+`mu` is early-stage research code. This page lists the gaps that matter when
+deciding whether to use it.
+
+## Stage and stability
+
+- Pre-1.0. The public API can change without a deprecation cycle.
+- No versioning policy, changelog, or release artifacts yet.
+- The repository is CPU-only and training-first.
+
+## Hardware and platform
+
+- CPU only. No GPU, Metal, or CUDA backend yet; the device seam exists so one
+  can be added, but none is implemented.
+- macOS and Linux only. Windows is not supported.
+- A system C compiler (`cc`, `gcc`, or `clang`) is required at run time.
+- Matmul threading (`MU_THREADS`) uses GCD row splitting on macOS only;
+  other platforms run the portable serial kernel.
+
+## Models and operations
+
+- No convolution, embeddings, dropout, or attention masks.
+- `MultiHeadAttention` is unmasked self-attention with no positional encoding.
+- No cross-entropy, L1, or other losses; only `MSELoss`.
+- Only SGD: no Adam, momentum, weight decay, or schedulers.
+- No data loading, batching, or dataset utilities.
+- No model persistence: no `save`/`load`, no checkpoints on disk.
+- No distributed or multi-device execution.
+
+## Numeric behavior
+
+- `matmul` requires rank >= 2 and identical leading batch dims. Batch
+  broadcasting and rank-1 operands are rejected, not silently handled.
+- Reductions (`sum`, `max`, `mean`) drop the reduced dimension; there is no
+  `keepdim`.
+- CPU matmul accumulates in float32. The reference interpreter uses Python
+  float64, so compiled and interpreted results can differ slightly; tests use a
+  relative tolerance for gradients.
+- `max` splits the gradient equally between tied maxima.
+
+## Autograd
+
+- Reverse-mode only; no higher-order gradient API is documented.
+- Unsupported fused groups fall back to the reference interpreter.
+- In-place `copy_` is an optimizer primitive, not a differentiable operation.
+
+## Packaging and distribution
+
+- Not published on PyPI. `pip install mu` does not install this project.
+- Install from source or directly from the default branch.
+
+## Cold start
+
+The first run of a new graph compiles C kernels. Compiled artifacts are cached
+on disk (`MU_KERNEL_CACHE`, defaulting to a temporary directory), but a fresh
+cache still pays compilation and library-load cost. Cold start on macOS is
+bimodal because of `dlopen` scanning.
+
+## Documentation
+
+- This documentation targets the default branch.
+- Reference pages cover the public surface, not every internal helper.
+- Benchmarks are measured on the development host and are not a guarantee for
+  your machine.
+
+## FAQ
+
+### Is it a drop-in replacement for PyTorch?
+
+No. The API is PyTorch-inspired (eager `Tensor`, `Module`, `backward`, `SGD`),
+but it is a separate framework with a smaller op set and different internals.
+
+### Why generate C and call it through `ctypes`?
+
+Emitting C and using the system compiler gives register allocation,
+vectorization, and instruction selection without adding a runtime dependency.
+The generated source comes from typed internal IR (ops, shapes, dtypes), not
+from user strings; there is no `eval` or `exec` in the runtime. Artifacts are
+cached by content hash, and compile sessions bundle kernels into one library.
+When a GPU backend lands, the same pipeline will emit Metal or CUDA instead.
+
+### Why zero runtime dependencies?
+
+Portability and simplicity. Python’s standard library plus a C compiler is
+enough to run generated kernels. NumPy is used only by tests and benchmarks as
+a differential oracle.
+
+### How do I add an operation?
+
+Add a family entry and `Op` member in `mu/stitch.py`, a shape rule in
+`ShapeInference`, a dtype rule through `mu/dtype.py`, a reference implementation
+in `mu/executor/interpreter.py`, and a gradient rule in `Tensor._vjp` (or an
+explicit deferral). Add differential and gradcheck tests. If it needs a compiled
+kernel, add a kernel builder, C lowering, and runtime support.
+
+### How do I reproduce the benchmarks?
+
+See [Performance](performance.md). Use the same workload, batch, cache state,
+and host.

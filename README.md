@@ -21,13 +21,22 @@ replacement for a full framework.
   direction enforced by tests.
 - **Whole-step capture.** `CompiledStep` captures forward, backward, and the
   optimizer update into one replayable program.
-- **Practical speed.** The reference MLP at batch 32 runs 5 steps in 0.43 s
-  warm and 0.94 s cold on a laptop CPU.
+- **Practical speed.** The reference MLP at batch 32 runs 5 steps in about
+  0.05 s warm and 0.7 s cold on the development host.
 - **Built to grow.** A device seam already separates compilation, allocation,
   and execution, so GPU backends can be added without rewriting the stack.
 
 > **Backend status:** CPU only today (macOS and Linux). GPU backends are
 > planned but not implemented yet.
+
+## Documentation
+
+- [Getting started](docs/getting-started.md)
+- [Build and train an MLP](docs/tutorial-mlp.md)
+- [Architecture](docs/architecture.md)
+- [API reference](docs/api/)
+- [Performance](docs/performance.md)
+- [Limitations](docs/limitations.md)
 
 ## How to build a neural net with mu
 
@@ -104,6 +113,7 @@ downward:
 - `mu/executor/` — reference interpreter and replay
 - `mu/device/` — compile, load, and allocate
 - `mu/nn/` — layers, losses, and optimizers
+- `docs/` — public documentation and API reference
 
 ## Development
 
@@ -113,6 +123,15 @@ uv run ruff check .          # lint
 uv run ruff format --check . # formatting
 uv run mypy                  # type checking
 ```
+
+## Roadmap
+
+CPU-only today. Next areas, in no fixed order: packaging and releases; more
+examples and docs; wider op and model coverage (convolution, attention masking,
+more optimizers); data loading and persistence; and the first GPU backend behind
+the existing device seam. Performance work stays measure-first: one lever at a
+time on a named workload. Distributed execution and a full PyTorch-compatible
+API are not goals for now.
 
 ## Contributing
 
