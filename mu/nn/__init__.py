@@ -2,6 +2,7 @@
 
 from mu.nn.activation import GELU
 from mu.nn.attention import MultiHeadAttention
+from mu.nn.embedding import Embedding
 from mu.nn.block import TransformerBlock
 from mu.nn.linear import Linear
 from mu.nn.loss import MSELoss
@@ -15,6 +16,7 @@ __all__ = [
     "Linear",
     "LayerNorm",
     "GELU",
+    "Embedding",
     "MultiHeadAttention",
     "TransformerBlock",
     "MSELoss",
