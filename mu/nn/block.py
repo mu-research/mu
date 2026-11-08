@@ -22,9 +22,13 @@ class TransformerBlock(Module):
         self.act = GELU()
         self.ff2 = Linear(d_ff, d_model)
 
-    def forward(self, x: Tensor) -> Tensor:
-        """Pre-norm transformer encoder block with residual (batch, seq, d)."""
+    def forward(self, x: Tensor, mask: Tensor | None = None) -> Tensor:
+        """Pre-norm transformer block with residual (batch, seq, d).
+
+        `mask`, when given, is passed to attention (see
+        `MultiHeadAttention.forward`); `None` keeps the unmasked path.
+        """
         if len(x.shape) != 3:
             raise ValueError(f"TransformerBlock needs (batch, seq, d), got {x.shape}")
-        h = x + self.attn(self.norm1(x))
+        h = x + self.attn(self.norm1(x), mask)
         return h + self.ff2(self.act(self.ff1(self.norm2(h))))
