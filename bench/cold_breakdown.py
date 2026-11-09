@@ -154,7 +154,7 @@ subprocess.run = timed_run
 ctypes.CDLL = timed_cdll  # type: ignore[misc, assignment]
 runtime.compile_group = wrap(runtime, "compile_group", "fused")
 tune.compile_matmul_auto = wrap(tune, "compile_matmul_auto", "matmul")
-runtime.compile_sum = wrap(runtime, "compile_sum", "sum")
+runtime.compile_reduction = wrap(runtime, "compile_reduction", "reduction")
 
 orig_bundle = runtime.bundle_and_load
 bundle_sources_per_call: list = []

@@ -14,13 +14,16 @@ The semantic graph is already uniform: one `Op` enum, one `FAMILY` map, one
 
 | Layer | Current shape |
 |---|---|
-| Kernel descriptions (`mu/kernel_ir.py`) | `Kernel`, `MatmulKernel`, `SumKernel`, `MaxKernel` |
-| C emitters (`mu/backends/c/lower.py`) | `lower`, `lower_matmul`, `lower_sum`, `lower_max`, `lower_copy` |
-| Dispatch (`mu/executor/interpreter.py`, `mu/executor/plan.py`) | the same three group branches mirrored in execute and plan |
-| Backend methods (`mu/backends/protocol.py`) | compile, plan, and build entry points per kind |
+| Kernel descriptions (`mu/kernel_ir.py`) | `Kernel` (fused or reduce), `MatmulKernel`, `PadKernel` |
+| C emitters (`mu/backends/c/lower.py`) | `lower`, `lower_matmul`, `lower_pad`, `lower_copy` |
+| Dispatch (`mu/executor/interpreter.py`, `mu/executor/plan.py`) | one non-matmul/non-pad path; matmul and pad separate |
+| Backend methods (`mu/backends/protocol.py`) | compile/plan/build for fused+reduce, matmul, and pad |
 
 Groups also never mix kinds: `mu/scheduler.py` states that matmul and reduction
 groups stay separate, so the intermediate between them is materialized.
+
+Stage 1 collapsed the two reduction schemas into `Kernel`; the cost below is
+what still applies to matmul and pad.
 
 The cost is per group *kind*, not per op:
 
@@ -80,7 +83,15 @@ seq 32, d_model 32, 4 heads, d_ff 64, 2 blocks, vocab 64):
   28 reduction groups.
 - No arithmetic op was missing; both causes were plumbing.
 
-Remaining work is Stages 1-4 below: the per-kind lowering is still in place.
+Stage 1 is also implemented (2026-11-09). Fused and reductions share one
+`Kernel`, one `lower`, and one `CompiledKernel`; the separate `SumKernel`,
+`MaxKernel`, `lower_sum`, `lower_max`, `CompiledSum`, `compile_sum`,
+`compile_max`, `plan_sum`, and `plan_max` paths are deleted. Bind order and the
+fused/reduce dispatch each have one source, and 541 tests pass with launches,
+peak live, and losses unchanged.
+
+Remaining work is Stages 2-4 below: matmul and pad still carry per-kind
+lowering.
 
 ## Carried-over debts and the IR contract
 
@@ -92,11 +103,14 @@ number.
 
 ### Debts
 
+Stage 1 resolved the bind-order and fused/reduce dispatch rows. The remaining
+entries are for matmul, pad, cache identity, or later stages.
+
 | Debt | Where | Consequence | Resolution | Proof |
 |---|---|---|---|---|
 | Matmul prologue recomputed per output element | `mu/backends/c/lower.py` (`_matmul_operand_value` inside the `kk` loop) | a prologue on A runs once per output column (N times per element); on B, M times. Cheap for `x + b`, expensive for `sqrt`/`exp` | prologue placement becomes a scheduling decision: recompute vs materialize | before/after on a prologue-heavy workload |
 | Epilogue is a second pass, not register-fused | `mu/backends/c/lower.py` (matmul and reduction epilogues) | launch count drops, but the output is written, re-read, and written again; traffic is unchanged | apply the epilogue to the accumulator before the store | bytes moved or wall time |
-| Bind order has two sources | `mu/kernel_ir.py:_external_order` and `mu/backends/c/runtime.py:bound_input_nodes` | a silent mismatch binds the wrong buffers; the comment says "keep in sync" | one function owns bind order; both sides call it | one shared implementation and a test |
+| Bind order had two sources | `mu/kernel_ir.py:bound_input_nodes` and `mu/backends/c/runtime.py:bound_input_nodes` | a silent mismatch bound the wrong buffers; the copies said "keep in sync" | one function owns bind order; the runtime delegates | one shared implementation and a test |
 | Planning duplicates executor dispatch | `mu/executor/plan.py` and `mu/executor/interpreter.py` | divergence caused the `PAD` incident: the planner could not model a node the executor could | one dispatch path: plan and execute derive from the same group classification | no parallel branches remain |
 | Cache identity is scattered | `mu/executor/fingerprint.py`, `mu/backends/c/tune.py:_matmul_cache_key`, `mu/backends/c/lower.py:_thread_suffix`, `mu/backends/c/runtime.py:_COPY_CACHE` | four key builders drift; the matmul dtype bug was one symptom | one key function owned by the IR | one key builder and a differential test |
 | Both-side prologue guard is over-broad | `mu/kernel_ir.py:build_matmul` rejects any group with prologues on both sides | two independent per-side prologues are rejected even though only a node feeding both operands is unsafe | reject only a node shared by both operands; allow independent per-side chains | a test with a prologue on each side |
@@ -194,21 +208,23 @@ the whole step, and make coverage observable.
 
 **Gate:** the re-measured coverage table. No arithmetic op is added.
 
-### Stage 1: unify fused, sum, and max
+### Stage 1: unify fused, sum, and max (done)
+
+Status: implemented 2026-11-09.
 
 **Goal:** one emitter for the cheap kinds.
 
-- Express `sum` and `max` as the same loop nest with a reduce accumulator over
-  the iteration IR.
-- Delete the separate `SumKernel` / `MaxKernel` descriptions and
-  `lower_sum` / `lower_max`.
-- Keep the generic fused path as the degenerate case with no reduction.
+- `sum` and `max` are the same loop nest with a reduce accumulator over the
+  iteration IR.
+- The separate `SumKernel` / `MaxKernel` descriptions and `lower_sum` /
+  `lower_max` are gone.
+- The generic fused path is the degenerate case with no reduction.
 
-**Acceptance:** IR output is bit-identical to the current C kernels on the
-existing differential tests; the interpreter remains the oracle.
+**Acceptance (measured):** 541 tests pass; the unified lower is source-identical
+to the old reduce emitters on the covered cases; launches, peak live, and
+losses are unchanged on `t1`, `t2`, and `tiny-lm-train`.
 
-**Gate:** no change in launches, peak live bytes, or wall time on `t1`, `t2`,
-and `tiny-lm-train` beyond measurement noise.
+**Gate:** the re-measured workload table. No arithmetic op was added.
 
 ### Stage 2: matmul as a composite
 

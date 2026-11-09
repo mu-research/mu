@@ -24,9 +24,6 @@ class CBackend:
             kernel, lib, tiles, func=func, allocator=allocator, in_dtypes=in_dtypes
         )
 
-    def build_sum(self, kernel, lib, func="kernel", allocator=None):
-        return runtime.CompiledSum(kernel, lib, func=func, allocator=allocator)
-
     def build_pad(self, kernel, lib, func="kernel", allocator=None):
         return runtime.CompiledPad(kernel, lib, func=func, allocator=allocator)
 
@@ -51,12 +48,6 @@ class CBackend:
             nodes, terminal, resolve_input, allocator=allocator
         )
 
-    def compile_sum(self, nodes, terminal, resolve_input, allocator=None):
-        return runtime.compile_sum(nodes, terminal, resolve_input, allocator=allocator)
-
-    def compile_max(self, nodes, terminal, resolve_input, allocator=None):
-        return runtime.compile_max(nodes, terminal, resolve_input, allocator=allocator)
-
     def compile_pad(self, nodes, terminal, resolve_input, allocator=None):
         return runtime.compile_pad(nodes, terminal, resolve_input, allocator=allocator)
 
@@ -68,12 +59,6 @@ class CBackend:
 
     def plan_matmul(self, nodes, terminal, resolve_input):
         return tune.plan_matmul(nodes, terminal, resolve_input)
-
-    def plan_sum(self, nodes, terminal, resolve_input):
-        return plan.plan_sum(nodes, terminal, resolve_input)
-
-    def plan_max(self, nodes, terminal, resolve_input):
-        return plan.plan_max(nodes, terminal, resolve_input)
 
     def plan_pad(self, nodes, terminal, resolve_input):
         return plan.plan_pad(nodes, terminal, resolve_input)

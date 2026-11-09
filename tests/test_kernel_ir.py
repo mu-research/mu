@@ -16,7 +16,6 @@ from mu.kernel_ir import (
     UnsupportedKernel,
     build_kernel,
     build_matmul,
-    build_sum,
     contiguous_strides,
 )
 from mu.scheduler import Scheduler
@@ -68,18 +67,18 @@ def test_matmul_kernel_shape_properties():
     assert k.out_numel == 2 * 7 * 4 * 5
 
 
-def test_symbolic_shape_rejected_by_build_sum():
+def test_symbolic_shape_rejected_by_build_kernel():
     b = Tensor([1.0]).expand(Var("B"))
     node = b.sum().node
     with pytest.raises(UnsupportedKernel, match="symbolic shape"):
-        build_sum([node], node, lambda n: ("buf", b.buffer, (Var("B"),), (1,), 0))
+        build_kernel([node], node, lambda n: ("buf", b.buffer, (Var("B"),), (1,), 0))
 
 
-def test_symbolic_stride_rejected_by_build_sum():
+def test_symbolic_stride_rejected_by_build_kernel():
     b = Tensor([[1.0, 2.0]])
     node = b.sum(dim=1).node
     with pytest.raises(UnsupportedKernel, match="symbolic shape"):
-        build_sum(
+        build_kernel(
             [node],
             node,
             lambda n: ("buf", b.buffer, (1, 2), (Var("S"), 1), 0),
@@ -135,12 +134,12 @@ def test_build_matmul_aliased_operand():
     assert k.a is k.b
 
 
-def test_build_sum_axes_mismatch_is_value_error():
+def test_build_kernel_axes_mismatch_is_value_error():
     t = Tensor([[1.0, 2.0], [3.0, 4.0]]).sum()
     node = t.node
     node.arg = (0, 1, 2)  # more axes than rank
     with pytest.raises(ValueError, match="axes"):
-        build_sum([node], node, _buf)
+        build_kernel([node], node, _buf)
 
 
 def test_stitch_family_covers_ir_kinds():

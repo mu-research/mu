@@ -159,9 +159,9 @@ delete that entry in the same change.
 5. Grad rule in `Tensor._vjp` (or explicit deferral with reason).
 6. Differential test vs NumPy: shapes, broadcasting, dtype edges.
 7. Gradcheck test vs finite differences.
-8. If it needs a kernel: `*Kernel` + `build_*` + `lower_*` (the 8 steps above
-   are the full slice; `docs/architecture.md` shows where lowering and the
-   device fit).
+8. If it needs a kernel, extend the unified `Kernel`/`lower` (fused or
+   reduce); do not add a per-kind builder or emitter. New group kinds follow
+   the contract in `docs/lowering-ir.md`.
 
 ## Definition of done
 
