@@ -139,14 +139,7 @@ class CompiledKernel:
 def compile_group(
     nodes, terminal, resolve_input, allocator: CpuAllocator | None = None
 ):
-    kernel = build_kernel(list(nodes), terminal, resolve_input)
-    return CompiledKernel(kernel, compile_source(lower(kernel)), allocator=allocator)
-
-
-def compile_reduction(
-    nodes, terminal, resolve_input, allocator: CpuAllocator | None = None
-):
-    """Compile a sum/max group through the unified kernel and runtime class."""
+    """Compile a fused or reduction group through one kernel and runtime class."""
     kernel = build_kernel(list(nodes), terminal, resolve_input)
     return CompiledKernel(kernel, compile_source(lower(kernel)), allocator=allocator)
 

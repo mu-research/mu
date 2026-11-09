@@ -85,11 +85,12 @@ seq 32, d_model 32, 4 heads, d_ff 64, 2 blocks, vocab 64):
 - No arithmetic op was missing; both causes were plumbing.
 
 Stage 1 is also implemented (2026-11-09). Fused and reductions share one
-`Kernel`, one `lower`, and one `CompiledKernel`; the separate `SumKernel`,
-`MaxKernel`, `lower_sum`, `lower_max`, `CompiledSum`, `compile_sum`,
-`compile_max`, `plan_sum`, and `plan_max` paths are deleted. Bind order and the
-fused/reduce dispatch each have one source, and 532 tests pass with launches,
-peak live, and losses unchanged.
+`Kernel`, one `lower`, one `CompiledKernel`, and one `compile_group` /
+`plan_group` path; the separate `SumKernel`, `MaxKernel`, `lower_sum`,
+`lower_max`, `CompiledSum`, `compile_sum`, `compile_max`, `plan_sum`, and
+`plan_max` paths are deleted. Bind order and the fused/reduce dispatch each
+have one source, and 537 tests pass with launches, peak live, and losses
+unchanged.
 
 Remaining work is Stages 2-4 below: matmul and pad still carry per-kind
 lowering.
@@ -221,7 +222,7 @@ Status: implemented 2026-11-09.
   `lower_max` are gone.
 - The generic fused path is the degenerate case with no reduction.
 
-**Acceptance (measured):** 532 tests pass; the unified lower was source-identical
+**Acceptance (measured):** 537 tests pass; the unified lower was source-identical
 to the old reduce emitters during the A/B step and is numerically identical
 after their deletion; launches, peak live, and losses are unchanged on `t1`,
 `t2`, and `tiny-lm-train`.

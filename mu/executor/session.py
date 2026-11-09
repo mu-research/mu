@@ -73,6 +73,6 @@ class CompileSession:
             elif kind == "pad":
                 cc = self.backend.build_pad(plan["kernel"], lib, func=func)
             else:
-                cc = self.backend.build_fused(plan["kernel"], lib, func=func)
+                raise ValueError(f"unknown plan kind {kind!r}")
             self.compiled[key] = cc
         return self

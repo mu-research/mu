@@ -88,7 +88,7 @@ def test_session_source_identity_with_legacy():
             FAMILY.get(n.op) == "elementwise" or n is sums[0] for n in compute
         ):
             (sum_node,) = sums
-            _, planned_src = c_plan.plan_reduction(compute, sum_node, plan_resolve)
+            _, planned_src = c_plan.plan_group(compute, sum_node, plan_resolve)
             assert planned_src == lower(build_kernel(compute, sum_node, resolve))
         else:
             terminals = ex._group_terminals(

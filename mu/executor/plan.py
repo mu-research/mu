@@ -186,7 +186,7 @@ class Planner:
                                 prologue, t, resolve
                             )
                             session.plans[mkey] = (
-                                "fused",
+                                "kernel",
                                 {"kernel": kernel, "source": source},
                             )
                 elif len(compute) == 1 and compute[0].op is Op.PAD:
@@ -229,27 +229,18 @@ class Planner:
                         {n: i for i, n in enumerate(route.prologue)} if route else {}
                     )
                     for t in terminals:
-                        sub, kind, key = keys.terminal(t, pos, pos_pro)
+                        sub, _kind, key = keys.terminal(t, pos, pos_pro)
                         if key is None:
                             continue
                         if replay is not None and key in replay.plans:
                             continue
                         if key in session.compiled or key in session.plans:
                             continue
-                        if kind == "fused":
-                            kernel, source = self.ex.backend.plan_group(sub, t, resolve)
-                            session.plans[key] = (
-                                "fused",
-                                {"kernel": kernel, "source": source},
-                            )
-                        else:
-                            kernel, source = self.ex.backend.plan_reduction(
-                                sub, t, resolve
-                            )
-                            session.plans[key] = (
-                                "kernel",
-                                {"kernel": kernel, "source": source},
-                            )
+                        kernel, source = self.ex.backend.plan_group(sub, t, resolve)
+                        session.plans[key] = (
+                            "kernel",
+                            {"kernel": kernel, "source": source},
+                        )
                 # Views-only or exotic groups stay on the legacy path.
             except (
                 UnsupportedKernel,

@@ -422,12 +422,7 @@ class Executor:
                             replay.plans[key] = cc
                             replay.misses += 1
                     else:
-                        compile_fn = (
-                            self.backend.compile_group
-                            if kind == "fused"
-                            else self.backend.compile_reduction
-                        )
-                        cc = compile_fn(
+                        cc = self.backend.compile_group(
                             sub,
                             terminal,
                             lambda n: self._resolve_for_kernel(n, values),
