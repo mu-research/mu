@@ -27,6 +27,9 @@ class CBackend:
     def build_sum(self, kernel, lib, func="kernel", allocator=None):
         return runtime.CompiledSum(kernel, lib, func=func, allocator=allocator)
 
+    def build_pad(self, kernel, lib, func="kernel", allocator=None):
+        return runtime.CompiledPad(kernel, lib, func=func, allocator=allocator)
+
     def cache_matmul(self, key, compiled):
         tune.cache_matmul(key, compiled)
 
@@ -49,6 +52,9 @@ class CBackend:
     def compile_max(self, nodes, terminal, resolve_input, allocator=None):
         return runtime.compile_max(nodes, terminal, resolve_input, allocator=allocator)
 
+    def compile_pad(self, nodes, terminal, resolve_input, allocator=None):
+        return runtime.compile_pad(nodes, terminal, resolve_input, allocator=allocator)
+
     def plan_group(self, nodes, terminal, resolve_input):
         return plan.plan_group(nodes, terminal, resolve_input)
 
@@ -60,6 +66,9 @@ class CBackend:
 
     def plan_max(self, nodes, terminal, resolve_input):
         return plan.plan_max(nodes, terminal, resolve_input)
+
+    def plan_pad(self, nodes, terminal, resolve_input):
+        return plan.plan_pad(nodes, terminal, resolve_input)
 
     def bound_input_nodes(self, compute):
         return runtime.bound_input_nodes(compute)

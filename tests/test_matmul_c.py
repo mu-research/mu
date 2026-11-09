@@ -1,5 +1,7 @@
 """Phase 6 (matmul hot path): tiled C matmul vs interpreter vs NumPy."""
 
+from contextlib import contextmanager
+
 import numpy as np
 import pytest
 
@@ -186,3 +188,44 @@ def test_tuning_runs_when_opted_in(monkeypatch):
         assert "times" in entry and entry["winner"] in tune._MATMUL_TILE_CHOICES
     finally:
         _pop_tune_keys(shape_key)
+
+
+@contextmanager
+def _isolated_matmul_cache():
+    saved = dict(tune._MATMUL_CACHE)
+    tune._MATMUL_CACHE.clear()
+    try:
+        yield
+    finally:
+        tune._MATMUL_CACHE.clear()
+        tune._MATMUL_CACHE.update(saved)
+
+
+def _bool_float_pair():
+    rng = np.random.default_rng(7)
+    a = (rng.random((4, 4)) < 0.5).tolist()
+    b = (rng.standard_normal((4, 4)) * 0.5).tolist()
+    return np.asarray(a, dtype=np.float64), np.asarray(b, dtype=np.float64)
+
+
+def test_matmul_cache_separates_input_dtypes_float_first():
+    with _isolated_matmul_cache():
+        a_f, b_f = _bool_float_pair()
+        out_f, _ = realize_c(Tensor(b_f.tolist()).matmul(Tensor(b_f.tolist())))
+        assert_close(out_f, b_f @ b_f)
+        out_b, ex = realize_c(
+            Tensor(a_f.astype(bool).tolist()).matmul(Tensor(b_f.tolist()))
+        )
+        assert_close(out_b, a_f.astype(bool).astype(np.float64) @ b_f)
+        assert ex.stats["c_launches"] == 1
+
+
+def test_matmul_cache_separates_input_dtypes_bool_first():
+    with _isolated_matmul_cache():
+        a_f, b_f = _bool_float_pair()
+        out_b, _ = realize_c(
+            Tensor(a_f.astype(bool).tolist()).matmul(Tensor(b_f.tolist()))
+        )
+        assert_close(out_b, a_f.astype(bool).astype(np.float64) @ b_f)
+        out_f, _ = realize_c(Tensor(b_f.tolist()).matmul(Tensor(b_f.tolist())))
+        assert_close(out_f, b_f @ b_f)

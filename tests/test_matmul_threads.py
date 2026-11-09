@@ -52,7 +52,7 @@ def test_small_stays_serial():
         assert ex.stats["c_launches"] == 1
         # Small work is below the 8M MAC default, so source has no dispatch.
         key = next(iter(tune._MATMUL_CACHE))
-        assert key[-1] == 1
+        assert key[-2] == 1  # nthreads; in_dtypes is the last key element
 
 
 def test_threaded_matches_serial_no_batch():

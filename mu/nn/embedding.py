@@ -1,0 +1,52 @@
+"""Token embedding: integer ids to dense vectors via one-hot matmul."""
+
+import random
+
+from mu.nn.module import Module
+from mu.nn.parameter import Parameter
+from mu.tensor import Tensor
+
+
+class Embedding(Module):
+    """Lookup table mapping integer token ids to dense vectors.
+
+    Forward is a one-hot matmul (ids one-hot encoded, then `@ weight`), so
+    it composes only existing ops and lowers through the existing
+    scheduler. One-hot materializes `N * num_embeddings` bools; the gather
+    primitive arrives only if that dominates (same gate as cross-entropy).
+    """
+
+    def __init__(self, num_embeddings: int, embedding_dim: int) -> None:
+        super().__init__()
+        if num_embeddings <= 0 or embedding_dim <= 0:
+            raise ValueError(
+                f"Embedding needs positive sizes, got {(num_embeddings, embedding_dim)}"
+            )
+        self.num_embeddings = num_embeddings
+        self.embedding_dim = embedding_dim
+        weight = [
+            [random.gauss(0.0, 1.0) * 0.02 for _ in range(embedding_dim)]
+            for _ in range(num_embeddings)
+        ]
+        self.weight = Parameter(weight)
+
+    def forward(self, ids: Tensor) -> Tensor:
+        """Embed integer ids `(...)` into `(..., embedding_dim)`."""
+        if not isinstance(ids, Tensor):
+            raise TypeError(
+                f"Embedding needs a Tensor of ids, got {type(ids).__name__}"
+            )
+        if ids.dtype.kind != "int":
+            raise TypeError(f"Embedding needs integer ids, got {ids.dtype}")
+        flat = ids.data
+        if flat and (min(flat) < 0 or max(flat) >= self.num_embeddings):
+            raise ValueError(
+                f"Embedding id out of [0, {self.num_embeddings}): "
+                f"min {min(flat)}, max {max(flat)}"
+            )
+        n = 1
+        for d in ids.shape:
+            n *= d
+        vocab = Tensor(list(range(self.num_embeddings)))
+        onehot = ids.reshape(n, 1).eq(vocab.reshape(1, self.num_embeddings))
+        return onehot.matmul(self.weight).reshape(*ids.shape, self.embedding_dim)

@@ -4,6 +4,13 @@ from mu.stitch import FAMILY, Op
 from mu.storage import concrete
 
 
+def _norm_arg(arg):
+    """Hashable form of a node arg (reduction axes are lists)."""
+    if isinstance(arg, list):
+        return tuple(arg)
+    return arg
+
+
 def _fingerprint_group(compute, values, ex):
     """Structural key for replay, or None if not replayable.
 
@@ -23,6 +30,8 @@ def _fingerprint_group(compute, values, ex):
         FAMILY.get(n.op) == "elementwise" or n is sums[0] for n in compute
     ):
         kind = "sum"
+    elif len(compute) == 1 and compute[0].op is Op.PAD:
+        kind = "pad"
     elif all(FAMILY.get(n.op) == "elementwise" for n in compute):
         kind = "fused"
     else:
@@ -30,7 +39,13 @@ def _fingerprint_group(compute, values, ex):
     try:
         in_group = set(compute)
         node_sigs = tuple(
-            (n.op.name, tuple(concrete(n.shape)), n.dtype.kind, n.dtype.bits)
+            (
+                n.op.name,
+                tuple(concrete(n.shape)),
+                n.dtype.kind,
+                n.dtype.bits,
+                _norm_arg(n.arg),
+            )
             for n in compute
         )
         exts: list = []

@@ -224,7 +224,7 @@ def _time(fn):
 
 
 def _ref_spec(batch=None):
-    # Locked in docs/notes/PLAN.md §3.1: deep MLP with scaled square + residual adds.
+    # Locked in the reference workload spec: deep MLP with scaled square + residual adds.
     # Batch is parametric via REF_BATCH (default 32); edge modes pass 1.
     # Phase 9 grows batch until activations dominate params.
     if batch is None:
@@ -427,6 +427,86 @@ def mu_t1_train():
     }
 
 
+def _tiny_lm_spec():
+    """Tiny decoder-only LM workload: char-level next-token prediction."""
+    return {
+        "b": int(os.environ.get("REF_BATCH", 4)),
+        "s": int(os.environ.get("TINYLM_SEQ", 32)),
+        "d": int(os.environ.get("TINYLM_D", 32)),
+        "h": int(os.environ.get("TINYLM_HEADS", 4)),
+        "ff": int(os.environ.get("TINYLM_FF", 64)),
+        "blocks": int(os.environ.get("TINYLM_BLOCKS", 2)),
+        "vocab": int(os.environ.get("TINYLM_VOCAB", 64)),
+        "steps": int(os.environ.get("TINYLM_STEPS", 10)),
+        "lr": 0.05,
+    }
+
+
+def mu_tiny_lm_train():
+    """Named workload tiny-lm: decoder-only transformer, cross-entropy."""
+    import random
+
+    from mu.executor.interpreter import Executor
+    from mu.nn import CrossEntropyLoss, SGD, TransformerLM
+    from mu.scheduler import Scheduler
+    from mu.stitch import Stitch
+    from mu.tensor.core import Tensor
+
+    spec = _tiny_lm_spec()
+    random.seed(0)
+    model = TransformerLM(
+        spec["vocab"],
+        spec["d"],
+        spec["h"],
+        spec["ff"],
+        spec["blocks"],
+        spec["s"],
+    )
+    # Deterministic repeating pattern: learnable, no corpus needed.
+    ids = [
+        [(i + j) % spec["vocab"] for j in range(spec["s"])] for i in range(spec["b"])
+    ]
+    x = Tensor(ids)
+    t = Tensor([row[1:] + row[:1] for row in ids])
+    loss_fn = CrossEntropyLoss()
+    opt = SGD(model.parameters(), lr=spec["lr"])
+
+    def realize(t):
+        stitch = Stitch(t.node)
+        ex = Executor(stitch)
+        out = ex.run_candidates(Scheduler(stitch).schedule(), backend="c")
+        return out.data, ex
+
+    _, fwd_ex = realize(model(x))
+    forward_launches = fwd_ex.stats["launches"]
+    peak = fwd_ex.peak_live_bytes
+
+    def run_steps():
+        losses = []
+        t0 = time.perf_counter()
+        for _ in range(spec["steps"]):
+            opt.zero_grad()
+            loss = loss_fn(model(x), t)
+            loss.backward(backend="c")
+            losses.append(float(loss.item()))
+            opt.step()
+        return time.perf_counter() - t0, losses
+
+    cold_s, losses = run_steps()
+    warm_s, warm_losses = run_steps()
+    assert losses[-1] < losses[0], f"tiny-lm did not converge: {losses}"
+    return {
+        "cold_s": cold_s,
+        "warm_s": warm_s,
+        "loss_first": losses[0],
+        "loss_last": losses[-1],
+        "warm_loss_last": warm_losses[-1],
+        "forward_launches": forward_launches,
+        "forward_peak_live_bytes": peak,
+        "spec": spec,
+    }
+
+
 def _t2_spec():
     """Stacked transformer workload: realistic sizes, env-overridable."""
     return {
@@ -533,6 +613,7 @@ MODES = {
     "b8c-mu-train-1024": mu_ref_train,
     "t1-mu-train": mu_t1_train,
     "t2-mu-train": mu_t2_train,
+    "tiny-lm-train": mu_tiny_lm_train,
 }
 
 
@@ -561,6 +642,7 @@ def main():
             ("b8c-mu-train-1024", {"REF_BATCH": "1024"}, 2400),
             ("t1-mu-train", {}, 1800),
             ("t2-mu-train", {}, 3600),
+            ("tiny-lm-train", {}, 1200),
         ]
         is_darwin = platform.system() == "Darwin"
         results = {}

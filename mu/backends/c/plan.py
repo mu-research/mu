@@ -1,8 +1,8 @@
 """Planning: lower a group without compiling, for session bundling."""
 
-from mu.kernel_ir import build_kernel, build_max, build_sum
+from mu.kernel_ir import build_kernel, build_max, build_pad, build_sum
 
-from .lower import lower, lower_max, lower_sum
+from .lower import lower, lower_max, lower_pad, lower_sum
 
 
 def plan_group(nodes, terminal, resolve_input):
@@ -26,3 +26,9 @@ def plan_max(nodes, terminal, resolve_input):
     """Lower one max group without compiling: (kernel, source)."""
     kernel = build_max(list(nodes), terminal, resolve_input)
     return kernel, lower_max(kernel)
+
+
+def plan_pad(nodes, terminal, resolve_input):
+    """Lower one pad group without compiling: (kernel, source)."""
+    kernel = build_pad(list(nodes), terminal, resolve_input)
+    return kernel, lower_pad(kernel)

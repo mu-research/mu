@@ -1,0 +1,53 @@
+the little model woke up at dawn.
+the little model learned to read.
+the little model learned to write.
+the little model read every line.
+the little model wrote every line.
+the sun rose over the hill.
+the sun set behind the hill.
+the birds sang in the morning.
+the birds slept in the evening.
+the river ran to the sea.
+the river ran fast and free.
+a cat sat on the mat.
+a cat slept on the mat.
+a dog ran in the park.
+a dog played in the park.
+we read one line at a time.
+we learn one word at a time.
+the model reads one token at a time.
+the model writes one token at a time.
+first it sees the start.
+then it guesses what is next.
+when it is right, the loss is low.
+when it is wrong, the loss is high.
+step by step the loss goes down.
+step by step the text gets better.
+the little model woke up at dawn.
+the little model learned to read.
+the little model learned to write.
+the little model read every line.
+the little model wrote every line.
+the sun rose over the hill.
+the sun set behind the hill.
+the birds sang in the morning.
+the birds slept in the evening.
+the river ran to the sea.
+the river ran fast and free.
+a cat sat on the mat.
+a cat slept on the mat.
+a dog ran in the park.
+a dog played in the park.
+we read one line at a time.
+we learn one word at a time.
+the model reads one token at a time.
+the model writes one token at a time.
+first it sees the start.
+then it guesses what is next.
+when it is right, the loss is low.
+when it is wrong, the loss is high.
+step by step the loss goes down.
+step by step the text gets better.
+the little model woke up at dawn.
+the little model learned to read.
+the little model learned to write.

@@ -135,12 +135,16 @@ def _tune_tiles(kernel):
     return tiles
 
 
-def compile_matmul_auto(
-    nodes, terminal, resolve_input, allocator: CpuAllocator | None = None
-):
-    kernel = build_matmul(list(nodes), terminal, resolve_input)
-    nthreads = _matmul_thread_count(kernel)
-    key = (
+def _matmul_cache_key(kernel, nthreads, in_dtypes):
+    """In-process key for one compiled matmul.
+
+    Includes the bound input dtypes: the same (m, n, k, strides) with
+    different operand dtypes (e.g. bool vs float) compiles to a different
+    function signature, so they must never share an artifact. A bool buffer
+    bound where floats are expected reads out of bounds (or silently
+    misreads, in the other order).
+    """
+    return (
         kernel.m,
         kernel.n,
         kernel.k,
@@ -155,7 +159,17 @@ def compile_matmul_auto(
         _prologue_key(kernel),
         tuple(kernel.batch_shape),
         nthreads,
+        tuple(in_dtypes),
     )
+
+
+def compile_matmul_auto(
+    nodes, terminal, resolve_input, allocator: CpuAllocator | None = None
+):
+    kernel = build_matmul(list(nodes), terminal, resolve_input)
+    nthreads = _matmul_thread_count(kernel)
+    in_dtypes = runtime._bound_input_dtypes(list(nodes), resolve_input)
+    key = _matmul_cache_key(kernel, nthreads, in_dtypes)
     if key in _MATMUL_CACHE:
         return _MATMUL_CACHE[key]
 
@@ -164,7 +178,6 @@ def compile_matmul_auto(
     except NeedsTuning:
         tiles = _tune_tiles(kernel)
 
-    in_dtypes = runtime._bound_input_dtypes(list(nodes), resolve_input)
     compiled = _compile_matmul_kernel(kernel, tiles, allocator, in_dtypes, nthreads)
     _MATMUL_CACHE[key] = compiled
     return compiled
@@ -187,22 +200,8 @@ def plan_matmul(nodes, terminal, resolve_input):
     """
     kernel = build_matmul(list(nodes), terminal, resolve_input)
     nthreads = _matmul_thread_count(kernel)
-    key = (
-        kernel.m,
-        kernel.n,
-        kernel.k,
-        kernel.out_dtype.kind,
-        kernel.out_dtype.bits,
-        tuple(kernel.a.strides),
-        kernel.a.offset,
-        tuple(kernel.b.strides),
-        kernel.b.offset,
-        kernel.a is kernel.b,
-        _epilogue_key(kernel),
-        _prologue_key(kernel),
-        tuple(kernel.batch_shape),
-        nthreads,
-    )
+    in_dtypes = runtime._bound_input_dtypes(list(nodes), resolve_input)
+    key = _matmul_cache_key(kernel, nthreads, in_dtypes)
     hit = _MATMUL_CACHE.get(key)
     if hit is not None:
         return {"cached": hit}
@@ -212,7 +211,7 @@ def plan_matmul(nodes, terminal, resolve_input):
         "tiles": tiles,
         "source": lower_matmul(kernel, tiles, nthreads),
         "cache_key": key,
-        "in_dtypes": runtime._bound_input_dtypes(list(nodes), resolve_input),
+        "in_dtypes": in_dtypes,
     }
 
 

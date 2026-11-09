@@ -86,6 +86,19 @@ def contiguous_strides(shape):
     return strides_for_shape(tuple(shape))
 
 
+class _DtypeOnly:
+    """Metadata-only stand-in for a value the kernel computes in registers.
+
+    `KernelBuffer` exposes `dtype` through its base buffer; a fused prologue
+    output has no buffer, but lowering only reads `dtype` for bind metadata.
+    """
+
+    __slots__ = ("dtype",)
+
+    def __init__(self, dtype):
+        self.dtype = dtype
+
+
 def build_kernel(nodes, terminal, resolve_input, aliases=None, prebound=()):
     """Build a Kernel for one fused group evaluated at `terminal`.
 
@@ -467,6 +480,68 @@ def build_max(nodes, terminal, resolve_input):
     return kernel
 
 
+class PadKernel:
+    """Device-agnostic write of a strided input into a zero-filled output.
+
+    This is the adjoint of `narrow`: `a` is the slice, `out_shape` is the full
+    target, and `dim`/`start` place the slice along one axis. The output is a
+    fresh contiguous buffer; every other element is zero.
+    """
+
+    __slots__ = ("a", "out_shape", "out_strides", "out_dtype", "dim", "start")
+
+    def __init__(self, a, out_shape, out_strides, out_dtype, dim, start):
+        self.a = a
+        self.out_shape = out_shape
+        self.out_strides = out_strides
+        self.out_dtype = out_dtype
+        self.dim = dim
+        self.start = start
+
+
+def build_pad(nodes, terminal, resolve_input):
+    """Build a PadKernel for a single-PAD group (the `narrow` adjoint)."""
+    nodes = list(nodes)
+    if len(nodes) != 1 or nodes[0].op is not Op.PAD:
+        raise UnsupportedKernel("pad groups hold exactly one PAD node")
+    node = nodes[0]
+    if terminal is not node:
+        raise UnsupportedKernel("pad group terminal must be the PAD node")
+    resolved = resolve_input(node.inputs[0])
+    if resolved[0] != "buf":
+        raise UnsupportedKernel("pad over a scalar is deferred")
+    _, base, shape, strides, offset = resolved
+    a = KernelBuffer(
+        base,
+        _concrete_shape(shape),
+        _concrete_shape(strides),
+        _concrete_dim(offset),
+    )
+    out_shape = _concrete_shape(node.shape)
+    dim = int(node.arg[0])
+    start = int(node.arg[1])
+    if len(a.shape) != len(out_shape):
+        raise ValueError(f"pad input {a.shape} and output {out_shape} rank differ")
+    if dim < 0 or dim >= len(out_shape):
+        raise ValueError(f"pad dim {dim} out of range for {out_shape}")
+    for axis, (src, dst) in enumerate(zip(a.shape, out_shape)):
+        if axis != dim and src != dst:
+            raise ValueError(f"pad input {a.shape} does not fit output {out_shape}")
+    if start < 0 or start + a.shape[dim] > out_shape[dim]:
+        raise ValueError(
+            f"pad slice [{start}, {start + a.shape[dim]}) "
+            f"does not fit axis {dim} of {out_shape}"
+        )
+    if (a.buffer.dtype.kind, a.buffer.dtype.bits) != (
+        node.dtype.kind,
+        node.dtype.bits,
+    ):
+        raise UnsupportedKernel("pad must preserve dtype")
+    return PadKernel(
+        a, out_shape, tuple(strides_for_shape(out_shape)), node.dtype, dim, start
+    )
+
+
 def _reaches_in_group(nodes_set, start, target):
     """True when `target` is reachable from `start` following inputs in-group."""
     seen = set()
@@ -554,16 +629,27 @@ def _build_reduction(nodes, terminal, resolve_input, kind, kernel_cls):
                     raise UnsupportedKernel(
                         f"{kind.name.lower()} epilogue reads an internal node"
                     )
-    resolved = resolve_input(node.inputs[0])
-    if resolved[0] != "buf":
-        raise UnsupportedKernel(f"{kind.name.lower()} over a scalar is deferred")
-    _, base, shape, strides, offset = resolved
-    a = KernelBuffer(
-        base,
-        _concrete_shape(shape),
-        _concrete_shape(strides),
-        _concrete_dim(offset),
-    )
+    if prologue_nodes:
+        # The reduction reads the fused prologue's output, which has no
+        # buffer in this execution: `a` carries shape/dtype metadata only.
+        # Resolving the source node here would look up an in-group value the
+        # executor never stores (the fallback this function used to cause).
+        src_node = node.inputs[0]
+        shape = _concrete_shape(src_node.shape)
+        a = KernelBuffer(
+            _DtypeOnly(src_node.dtype), shape, tuple(strides_for_shape(shape)), 0
+        )
+    else:
+        resolved = resolve_input(node.inputs[0])
+        if resolved[0] != "buf":
+            raise UnsupportedKernel(f"{kind.name.lower()} over a scalar is deferred")
+        _, base, shape, strides, offset = resolved
+        a = KernelBuffer(
+            base,
+            _concrete_shape(shape),
+            _concrete_shape(strides),
+            _concrete_dim(offset),
+        )
     axes = tuple(node.arg)
     out_shape = _concrete_shape(node.shape)
     if len(axes) + len(out_shape) != len(a.shape):

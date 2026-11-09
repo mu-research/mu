@@ -32,8 +32,13 @@ class MultiHeadAttention(Module):
         self.v_proj = Linear(d_model, d_model)
         self.out_proj = Linear(d_model, d_model)
 
-    def forward(self, x: Tensor) -> Tensor:
-        """Unmasked multi-head self-attention over (batch, seq, d_model)."""
+    def forward(self, x: Tensor, mask: Tensor | None = None) -> Tensor:
+        """Self-attention over (batch, seq, d_model), plus an optional mask.
+
+        `mask`, when given, is added to the scores before softmax; it must
+        broadcast to (batch, heads, seq, seq). An upper-triangular `-inf`
+        mask makes this causal.
+        """
         if len(x.shape) != 3:
             raise ValueError(
                 f"MultiHeadAttention needs (batch, seq, d_model), got {x.shape}"
@@ -54,6 +59,12 @@ class MultiHeadAttention(Module):
         # forcing the group onto the interpreter. Algebraically identical up
         # to float rounding.
         scores = (q * scale).matmul(k.permute(0, 1, 3, 2))
+        if mask is not None:
+            if not isinstance(mask, Tensor):
+                raise TypeError(
+                    f"MultiHeadAttention mask must be a Tensor, got {type(mask).__name__}"
+                )
+            scores = scores + mask
         p = scores.softmax(dim=3)
         out = p.matmul(v)
         joined = out.permute(0, 2, 1, 3).reshape(b, s, d)

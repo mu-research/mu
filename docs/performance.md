@@ -28,6 +28,7 @@ Two consequences:
 | `b8c-mu-train-1024` | The same model at batch 1024 |
 | `t1-mu-train` | One pre-norm transformer encoder block, batch 32, seq 16, d_model 64, 4 heads, d_ff 128, MSE |
 | `t2-mu-train` | Stacked pre-norm transformer blocks; sizes controlled by environment variables |
+| `tiny-lm-train` | Decoder-only transformer LM over integer ids: batch 4, seq 32, d_model 32, 4 heads, d_ff 64, 2 blocks, vocab 64, cross-entropy, 10 SGD steps; `TINYLM_*` and `REF_BATCH` override sizes |
 
 All modes use fixed seeds. `REF_BATCH` overrides the default batch size.
 
@@ -67,8 +68,37 @@ Batch-1 forward-only steady state (`b8c-mu-edge`) was 0.74-0.79 ms over 3
 samples. The transformer block (`t1-mu-train`, 20 steps) was about 0.21 s warm
 with 23 forward launches and a 917,504 B forward peak live.
 
+`tiny-lm-train` (10 SGD steps, `COLD=1`) measured 3.42 s cold and 0.188 s warm
+on the same host, with 53 forward launches and 165,888 B forward peak live.
+
 These are measurements from the development host, not assertions checked by
 CI. They move with the compiler, kernel cache state, thermal state, and host.
+
+## Compilation coverage
+
+The compiled path can serve a graph partially: work the backend rejects is
+executed by the reference interpreter instead, so results stay correct but
+slower. Coverage is reported both as scheduled groups and as nodes executed by
+the interpreter on a warmed run; zero means the compiled path handled the
+graph.
+
+`tiny-lm-train` at the defaults (batch 4, seq 32, d_model 32, 4 heads, d_ff 64,
+2 blocks, vocab 64), one instrumented backward step:
+
+| Metric | Value |
+|---|---|
+| Scheduled groups (forward, loss, backward) | 252 |
+| Compiled groups | 252 |
+| Nodes executed by the interpreter | 0 |
+| Forward groups / compiled | 53 / 53 |
+| Warm training step | about 0.017-0.019 s |
+
+Before the Stage 0 fixes the same graph ran 84 nodes in the interpreter at
+about 0.33 s per warm step. Two causes chained: a `PAD` node the session
+planner could not model abandoned planning for the whole graph, and the
+resulting legacy path hit a binder bug in 28 reduction groups. Both are fixed,
+and the suite now pins the zero-interpreter result for `tiny-lm` and a
+transformer block. No arithmetic op was missing.
 
 ## Reading the numbers
 
