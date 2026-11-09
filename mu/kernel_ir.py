@@ -307,10 +307,19 @@ def _build_reduce_kernel(nodes, terminal, resolve_input):
         if terminal is not red
         else bound_input_nodes(prologue_nodes + [red])
     )
+    resolved: dict = {}
+
+    def resolve(n):
+        r = resolved.get(n)
+        if r is None:
+            r = resolve_input(n)
+            resolved[n] = r
+        return r
+
     inputs: list[KernelBuffer] = []
     node_index: dict[Node, int] = {}
     for n in bind_nodes:
-        r = resolve_input(n)
+        r = resolve(n)
         if r[0] != "buf":
             raise UnsupportedKernel("reduction input must be a buffer")
         _, base, shape, strides, offset = r
@@ -331,13 +340,13 @@ def _build_reduce_kernel(nodes, terminal, resolve_input):
     def body_ref(n):
         if n in body_index:
             return ("tmp", body_index[n])
-        r = resolve_input(n)
+        if n in node_index:
+            return ("buf", node_index[n])
+        r = resolve(n)
         if r[0] == "lit":
             _, value, kind, bits = r
             return ("lit", value, kind, bits)
-        if n not in node_index:
-            raise UnsupportedKernel(f"reduction body cannot bind {n!r}")
-        return ("buf", node_index[n])
+        raise UnsupportedKernel(f"reduction body cannot bind {n!r}")
 
     body_ops = []
     for n in prologue_nodes:
@@ -361,13 +370,13 @@ def _build_reduce_kernel(nodes, terminal, resolve_input):
                 return ("acc",)
             if n in epi_index:
                 return ("tmp", epi_index[n])
-            r = resolve_input(n)
+            if n in node_index:
+                return ("buf", node_index[n])
+            r = resolve(n)
             if r[0] == "lit":
                 _, value, kind, bits = r
                 return ("lit", value, kind, bits)
-            if n not in node_index:
-                raise UnsupportedKernel(f"reduction epilogue cannot bind {n!r}")
-            return ("buf", node_index[n])
+            raise UnsupportedKernel(f"reduction epilogue cannot bind {n!r}")
 
         epi_ops = []
         for n in epis:

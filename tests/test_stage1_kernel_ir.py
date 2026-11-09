@@ -3,7 +3,16 @@
 import pytest
 
 from mu import dim
-from mu.kernel_ir import UnsupportedKernel, bound_input_nodes, build_kernel
+from mu.dtype import dtypes
+from mu.executor.interpreter import Executor
+from mu.kernel_ir import (
+    Chain,
+    Kernel,
+    Reduce,
+    UnsupportedKernel,
+    bound_input_nodes,
+    build_kernel,
+)
 from mu.scheduler import Scheduler
 from mu.stitch import Op, Stitch
 from mu.tensor.core import Tensor
@@ -64,3 +73,50 @@ def test_max_empty_axis_is_unsupported():
     t = Tensor([]).max()
     with pytest.raises(UnsupportedKernel, match="empty"):
         build_kernel([t.node], t.node, _resolve)
+
+
+def test_dtype_changing_epilogue_is_rejected_and_falls_back():
+    a = Tensor([[1.0, 2.0], [3.0, 4.0]])
+    t = a.sum(dim=1).eq(0.0)
+    nodes = _group(t)
+    with pytest.raises(UnsupportedKernel, match="preserve dtype"):
+        build_kernel(nodes, t.node, _resolve)
+
+    stitch = Stitch(t.node)
+    ex = Executor(stitch)
+    out = ex.run_candidates(Scheduler(stitch).schedule(), backend="c")
+    assert ex.stats["c_launches"] == 0
+    assert out.data == [False, False]
+
+
+def test_integer_division_prologue_is_rejected():
+    a = Tensor([[4, 6], [8, 10]])
+    b = Tensor([[2, 3], [4, 5]])
+    t = (a / b).sum(dim=1)
+    with pytest.raises(UnsupportedKernel, match="division"):
+        build_kernel(_group(t), t.node, _resolve)
+
+
+def test_kernel_rejects_invalid_combinations():
+    with pytest.raises(ValueError, match="loop_shape"):
+        Kernel(
+            (1,),
+            (1,),
+            dtypes.float32,
+            [],
+            [],
+            [],
+            ("tmp", 0),
+            reduce=Reduce((0,), Op.SUM),
+        )
+    with pytest.raises(ValueError, match="epilogue"):
+        Kernel(
+            (1,),
+            (1,),
+            dtypes.float32,
+            [],
+            [],
+            [],
+            ("tmp", 0),
+            epilogue=Chain([], ("tmp", 0)),
+        )
