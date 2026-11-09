@@ -6,11 +6,12 @@ and roots) so planning stays out of the executor core without a base class.
 
 from mu.backends import NeedsTuning
 from mu.dim import is_contiguous, is_one, strides_for_shape
-from mu.kernel_ir import UnsupportedKernel, split_matmul_group, split_reduction_group
+from mu.kernel_ir import UnsupportedKernel, split_matmul_group
 from mu.stitch import FAMILY, Op
 from mu.storage import Handle, View
 
 from .fingerprint import _fingerprint_group
+from .routing import route_group, terminal_route
 from .session import _PlannedBase
 
 
@@ -144,7 +145,6 @@ class Planner:
             if not compute:
                 continue
             try:
-                sums = [n for n in compute if FAMILY.get(n.op) == "reduction"]
                 heavies = [n for n in compute if FAMILY.get(n.op) == "heavy"]
                 if len(heavies) == 1 and all(
                     FAMILY.get(n.op) in ("heavy", "elementwise") for n in compute
@@ -189,59 +189,6 @@ class Planner:
                                 "fused",
                                 {"kernel": kernel, "source": source},
                             )
-                elif len(sums) == 1 and all(
-                    FAMILY.get(n.op) == "elementwise" or n is sums[0] for n in compute
-                ):
-                    (sum_node,) = sums
-                    prologue, epilogue = split_reduction_group(compute, sum_node)
-                    pro_set = set(prologue)
-                    red_compute = prologue + [sum_node]
-                    pos = {n: i for i, n in enumerate(compute)}
-                    pos_pro = {n: i for i, n in enumerate(prologue)}
-                    terminals = self.ex._group_terminals(
-                        candidate, compute, consumers, keep
-                    )
-                    fp = _fingerprint_group(compute, planned, self.ex)
-                    if fp is None:
-                        continue
-                    fp_red = _fingerprint_group(red_compute, planned, self.ex)
-                    if fp_red is None:
-                        continue
-                    fp_pro = _fingerprint_group(prologue, planned, self.ex)
-                    plan_reduction = self.ex.backend.plan_reduction
-                    for t in terminals:
-                        if t is sum_node:
-                            key: tuple = fp_red
-                        elif t in pro_set:
-                            if fp_pro is None:
-                                continue
-                            key = (fp_pro, pos_pro[t])
-                        else:
-                            key = (fp, pos[t])
-                        if replay is not None and key in replay.plans:
-                            continue
-                        if key in session.compiled or key in session.plans:
-                            continue
-                        if t is sum_node:
-                            kernel, source = plan_reduction(red_compute, t, resolve)
-                            session.plans[key] = (
-                                "kernel",
-                                {"kernel": kernel, "source": source},
-                            )
-                        elif t not in pro_set:
-                            kernel, source = plan_reduction(compute, t, resolve)
-                            session.plans[key] = (
-                                "kernel",
-                                {"kernel": kernel, "source": source},
-                            )
-                        else:
-                            kernel, source = self.ex.backend.plan_group(
-                                prologue, t, resolve
-                            )
-                            session.plans[key] = (
-                                "fused",
-                                {"kernel": kernel, "source": source},
-                            )
                 elif len(compute) == 1 and compute[0].op is Op.PAD:
                     terminals = self.ex._group_terminals(
                         candidate, compute, consumers, keep
@@ -260,26 +207,68 @@ class Planner:
                             "pad",
                             {"kernel": kernel, "source": source},
                         )
-                elif all(FAMILY.get(n.op) == "elementwise" for n in compute):
+                else:
+                    # Fused and reduction groups share one routing decision.
+                    route = route_group(compute)
+                    if route is None and not all(
+                        FAMILY.get(n.op) == "elementwise" for n in compute
+                    ):
+                        continue
+                    if route is not None:
+                        fp_compute = _fingerprint_group(compute, planned, self.ex)
+                        fp_red = _fingerprint_group(route.red_compute, planned, self.ex)
+                        if fp_compute is None or fp_red is None:
+                            continue
+                        fp_prologue = _fingerprint_group(
+                            route.prologue, planned, self.ex
+                        )
+                    else:
+                        fp_compute = _fingerprint_group(compute, planned, self.ex)
+                        if fp_compute is None:
+                            continue
+                        fp_prologue = fp_red = None
                     terminals = self.ex._group_terminals(
                         candidate, compute, consumers, keep
                     )
                     pos = {n: i for i, n in enumerate(compute)}
-                    fp = _fingerprint_group(compute, planned, self.ex)
-                    if fp is None:
-                        continue
+                    pos_pro = (
+                        {n: i for i, n in enumerate(route.prologue)} if route else {}
+                    )
                     for t in terminals:
-                        key = (fp, pos[t])
+                        sub, kind, key_spec = terminal_route(
+                            route, compute, t, pos, pos_pro
+                        )
+                        if key_spec[0] == "red":
+                            key = fp_red
+                        elif key_spec[0] == "prologue":
+                            key = (
+                                (fp_prologue, key_spec[1])
+                                if fp_prologue is not None
+                                else None
+                            )
+                        else:
+                            key = (fp_compute, key_spec[1])
+                        if key is None:
+                            continue
                         if replay is not None and key in replay.plans:
                             continue
                         if key in session.compiled or key in session.plans:
                             continue
-                        kernel, source = self.ex.backend.plan_group(compute, t, resolve)
-                        session.plans[key] = (
-                            "fused",
-                            {"kernel": kernel, "source": source},
-                        )
-                # else: views-only or exotic groups stay on the legacy path.
+                        if kind == "fused":
+                            kernel, source = self.ex.backend.plan_group(sub, t, resolve)
+                            session.plans[key] = (
+                                "fused",
+                                {"kernel": kernel, "source": source},
+                            )
+                        else:
+                            kernel, source = self.ex.backend.plan_reduction(
+                                sub, t, resolve
+                            )
+                            session.plans[key] = (
+                                "kernel",
+                                {"kernel": kernel, "source": source},
+                            )
+                # Views-only or exotic groups stay on the legacy path.
             except (
                 UnsupportedKernel,
                 NeedsTuning,

@@ -13,7 +13,7 @@ from typing import Any
 
 from mu.backends import default_backend
 from mu.dim import is_contiguous, strides_for_shape
-from mu.kernel_ir import UnsupportedKernel, split_matmul_group, split_reduction_group
+from mu.kernel_ir import UnsupportedKernel, split_matmul_group
 from mu.stitch import FAMILY, Op
 from mu.storage import (
     Buffer,
@@ -31,6 +31,7 @@ from .program import Call, CopyCall, Program
 from .slots import assign_from_calls, group_terminals
 from .plan import Planner
 from .replay import ReplayCache
+from .routing import route_group, terminal_route
 from .session import CompileSession
 
 __all__ = ["CompileSession", "Executor", "ReplayCache", "materialize_view"]
@@ -354,132 +355,6 @@ class Executor:
                 self._track_store(values, node, self._execute_node(node, values))
             self._release_group(values, candidate, remaining, keep)
             return
-        sums = [n for n in compute if FAMILY.get(n.op) == "reduction"]
-        sum_group = (
-            backend == "c"
-            and len(sums) == 1
-            and all(FAMILY.get(n.op) == "elementwise" or n is sums[0] for n in compute)
-        )
-        if sum_group:
-            prologue, epilogue = split_reduction_group(compute, sums[0])
-            pro_set = set(prologue)
-            # The reduction terminal does not include epilogue nodes; bind
-            # only its own subtree. `keep` can add a reduction terminal inside
-            # a fused epilogue chain, and the whole-group binding would pass
-            # the epilogue's inputs to a one-input reduction kernel.
-            red_compute = prologue + [sums[0]]
-            pos = {n: i for i, n in enumerate(compute)}
-            pos_pro = {n: i for i, n in enumerate(prologue)}
-            terminals = self._group_terminals(candidate, compute, consumers, keep)
-            try:
-                keys_enabled = replay is not None or compiled
-                fp_red = fp_prologue = fp_compute = None
-                red_fp_done = prologue_fp_done = compute_fp_done = False
-                group_compiled = []
-                for t in terminals:
-                    compile_reduction = self.backend.compile_reduction
-                    if t is sums[0]:
-                        if keys_enabled and not red_fp_done:
-                            fp_red = _fingerprint_group(red_compute, values, self)
-                            red_fp_done = True
-                        key = fp_red if keys_enabled else None
-                    elif t in pro_set:
-                        if keys_enabled and not prologue_fp_done:
-                            fp_prologue = _fingerprint_group(prologue, values, self)
-                            prologue_fp_done = True
-                        key = (
-                            (fp_prologue, pos_pro[t])
-                            if fp_prologue is not None
-                            else None
-                        )
-                    else:
-                        # Epilogue keys cover the whole group: the reduction
-                        # output is internal to it, so the key resolves both
-                        # at plan time (placeholders) and at execution.
-                        if keys_enabled and not compute_fp_done:
-                            fp_compute = _fingerprint_group(compute, values, self)
-                            compute_fp_done = True
-                        key = (fp_compute, pos[t]) if fp_compute is not None else None
-                    if key is not None and replay is not None and key in replay.plans:
-                        replay.hits += 1
-                        cc = replay.plans[key]
-                    elif key is not None and compiled is not None and key in compiled:
-                        cc = compiled[key]
-                        if replay is not None:
-                            replay.plans[key] = cc
-                            replay.misses += 1
-                    elif t is sums[0]:
-                        cc = compile_reduction(
-                            red_compute,
-                            sums[0],
-                            lambda n: self._resolve_for_kernel(n, values),
-                        )
-                        if replay is not None and key is not None:
-                            replay.plans[key] = cc
-                            replay.misses += 1
-                    elif t in pro_set:
-                        cc = self.backend.compile_group(
-                            prologue,
-                            t,
-                            lambda n: self._resolve_for_kernel(n, values),
-                        )
-                        if replay is not None and key is not None:
-                            replay.plans[key] = cc
-                            replay.misses += 1
-                    else:
-                        cc = compile_reduction(
-                            compute,
-                            t,
-                            lambda n: self._resolve_for_kernel(n, values),
-                        )
-                        if replay is not None and key is not None:
-                            replay.plans[key] = cc
-                            replay.misses += 1
-                    group_compiled.append((t, cc))
-            except (UnsupportedKernel, KeyError, TypeError, ValueError):
-                pass
-            else:
-                has_prologue = any(t in pro_set for t, _ in group_compiled)
-                has_red = any(t is sums[0] for t, _ in group_compiled)
-                has_epilogue = any(
-                    t not in pro_set and t is not sums[0] for t, _ in group_compiled
-                )
-                bound_prologue = (
-                    self._bind_buffers(prologue, values) if has_prologue else None
-                )
-                bound_red = self._bind_buffers(red_compute, values) if has_red else None
-                bound_compute = (
-                    self._bind_buffers(compute, values) if has_epilogue else None
-                )
-                for terminal, cc in group_compiled:
-                    if terminal in pro_set:
-                        # Keep terminals run a prologue-only kernel: bind
-                        # and check exactly its inputs, not the whole group.
-                        self._track_store(
-                            values,
-                            terminal,
-                            self._eval_compiled(
-                                terminal, cc, bound_prologue, prologue, values
-                            ),
-                        )
-                    elif terminal is sums[0]:
-                        self._track_store(
-                            values,
-                            terminal,
-                            self._eval_compiled_reduction(
-                                terminal, cc, bound_red, red_compute, values
-                            ),
-                        )
-                    else:
-                        self._track_store(
-                            values,
-                            terminal,
-                            self._eval_compiled_reduction(
-                                terminal, cc, bound_compute, compute, values
-                            ),
-                        )
-                self._release_group(values, candidate, remaining, keep)
-                return
         pad_group = backend == "c" and len(compute) == 1 and compute[0].op is Op.PAD
         if pad_group:
             terminals = self._group_terminals(candidate, compute, consumers, keep)
@@ -523,60 +398,83 @@ class Executor:
                     )
                 self._release_group(values, candidate, remaining, keep)
                 return
-        if all(FAMILY.get(n.op) == "elementwise" for n in compute):
-            in_group = set(compute)
-            terminals = self._group_terminals(candidate, compute, consumers, keep)
-            if backend == "c":
-                try:
-                    keys_enabled = replay is not None or compiled
-                    fp_compute = None
-                    compute_fp_done = False
-                    group_compiled = []
-                    for t in terminals:
+        route = route_group(compute)
+        terminals = self._group_terminals(candidate, compute, consumers, keep)
+        pos_pro = {n: i for i, n in enumerate(route.prologue)} if route else {}
+        if backend == "c":
+            try:
+                keys_enabled = replay is not None or compiled
+                fp_compute = fp_prologue = fp_red = None
+                compute_fp_done = prologue_fp_done = red_fp_done = False
+                group_entries = []
+                for terminal in terminals:
+                    sub, kind, key_spec = terminal_route(
+                        route, compute, terminal, pos, pos_pro
+                    )
+                    if key_spec[0] == "red":
+                        if keys_enabled and not red_fp_done:
+                            fp_red = _fingerprint_group(route.red_compute, values, self)
+                            red_fp_done = True
+                        key = fp_red if keys_enabled else None
+                    elif key_spec[0] == "prologue":
+                        if keys_enabled and not prologue_fp_done:
+                            fp_prologue = _fingerprint_group(
+                                route.prologue, values, self
+                            )
+                            prologue_fp_done = True
+                        key = (
+                            (fp_prologue, key_spec[1])
+                            if fp_prologue is not None
+                            else None
+                        )
+                    else:
                         if keys_enabled and not compute_fp_done:
                             fp_compute = _fingerprint_group(compute, values, self)
                             compute_fp_done = True
-                        key = (fp_compute, pos[t]) if fp_compute is not None else None
-                        if (
-                            key is not None
-                            and replay is not None
-                            and key in replay.plans
-                        ):
-                            replay.hits += 1
-                            cc = replay.plans[key]
-                        elif (
-                            key is not None and compiled is not None and key in compiled
-                        ):
-                            cc = compiled[key]
-                            if replay is not None:
-                                replay.plans[key] = cc
-                                replay.misses += 1
-                        else:
-                            cc = self.backend.compile_group(
-                                compute,
-                                t,
-                                lambda n: self._resolve_for_kernel(n, values),
-                            )
-                            if key is not None and replay is not None:
-                                replay.plans[key] = cc
-                                replay.misses += 1
-                        group_compiled.append((t, cc))
-                except (UnsupportedKernel, KeyError, TypeError, ValueError):
-                    pass
-                else:
-                    bound_compute = (
-                        self._bind_buffers(compute, values) if group_compiled else None
-                    )
-                    for terminal, cc in group_compiled:
-                        self._track_store(
-                            values,
-                            terminal,
-                            self._eval_compiled(
-                                terminal, cc, bound_compute, compute, values
-                            ),
+                        key = (
+                            (fp_compute, key_spec[1])
+                            if fp_compute is not None
+                            else None
                         )
-                    self._release_group(values, candidate, remaining, keep)
-                    return
+                    if key is not None and replay is not None and key in replay.plans:
+                        replay.hits += 1
+                        cc = replay.plans[key]
+                    elif key is not None and compiled is not None and key in compiled:
+                        cc = compiled[key]
+                        if replay is not None:
+                            replay.plans[key] = cc
+                            replay.misses += 1
+                    else:
+                        compile_fn = (
+                            self.backend.compile_group
+                            if kind == "fused"
+                            else self.backend.compile_reduction
+                        )
+                        cc = compile_fn(
+                            sub,
+                            terminal,
+                            lambda n: self._resolve_for_kernel(n, values),
+                        )
+                        if replay is not None and key is not None:
+                            replay.plans[key] = cc
+                            replay.misses += 1
+                    group_entries.append((terminal, cc, sub, kind))
+            except (UnsupportedKernel, KeyError, TypeError, ValueError):
+                pass
+            else:
+                for terminal, cc, sub, kind in group_entries:
+                    buffers = self._bind_buffers(sub, values)
+                    if kind == "fused":
+                        out = self._eval_compiled(terminal, cc, buffers, sub, values)
+                    else:
+                        out = self._eval_compiled_reduction(
+                            terminal, cc, buffers, sub, values
+                        )
+                    self._track_store(values, terminal, out)
+                self._release_group(values, candidate, remaining, keep)
+                return
+        if route is None and all(FAMILY.get(n.op) == "elementwise" for n in compute):
+            in_group = set(compute)
             for terminal in terminals:
                 self._track_store(
                     values,
