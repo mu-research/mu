@@ -34,7 +34,7 @@ _OP_SYMBOLS = {Op.ADD: "+", Op.SUB: "-", Op.MUL: "*", Op.DIV: "/", Op.EQ: "=="}
 _OP_FUNCTIONS = {Op.EXP: "exp", Op.LOG: "log", Op.SQRT: "sqrt", Op.TANH: "tanh"}
 
 # Lowest value per dtype: max-reduction identity. Bool has none (rejected in
-# build_max); f16/bf16 fail earlier in _c_type.
+# build_kernel); f16/bf16 fail earlier in _c_type.
 _MINIMUM = {
     ("float", 32): "-INFINITY",
     ("float", 64): "-INFINITY",

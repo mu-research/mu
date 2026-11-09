@@ -58,9 +58,9 @@ Single-file layers stay flat (`dim.py`, `dtype.py`, `storage.py`, `stitch.py`,
   schedule. Reductions absorb single-consumer producers. Matmuls absorb
   single-consumer epilogues. Groups never mix matmul and reduction; relaxing
   that is part of the [Lowering IR](#lowering-ir) migration.
-- **`mu/kernel_ir.py`** — typed kernel descriptions (`build_kernel`,
-  `build_matmul`, `build_sum`, `build_max`). See [Lowering IR](#lowering-ir)
-  for the target design.
+- **`mu/kernel_ir.py`** — typed kernel descriptions: `Kernel` (fused or
+  reduce), `MatmulKernel`, and `PadKernel`, built by `build_kernel`,
+  `build_matmul`, and `build_pad`. See [Lowering IR](#lowering-ir).
 - **`mu/backends/c/`** — C implementation of the backend protocol:
   `render` (C types and expressions), `lower` (IR to C), `plan` (lower without
   compiling, for bundling), `runtime` (compile/load/allocate/launch),
@@ -106,11 +106,11 @@ graph. Unsupported graphs fall back to the normal loop.
 
 ## Lowering IR
 
-The semantic graph is uniform (one `Op`, `FAMILY`, `Stitch`, `Scheduler`), but
-lowering is per group kind: `kernel_ir` defines `Kernel`, `MatmulKernel`,
-`SumKernel`, and `MaxKernel`, each with its own builder, C lowering, runtime
-class, and dispatch branch. That costs per kind, not per op, and it grows with
-`kinds x backends`.
+The semantic graph is uniform (one `Op`, `FAMILY`, `Stitch`, `Scheduler`).
+Lowering has one `Kernel` for fused and reductions, plus `MatmulKernel` and a
+temporary `PadKernel`. Matmul and pad still carry their own builder, C
+lowering, runtime, and dispatch. That costs per kind, not per op, and it grows
+with `kinds x backends`.
 
 The target is one iteration-level IR: loop nests, index expressions, loads and
 stores, reductions, and matmul as a composite. `Stitch` stays the semantic

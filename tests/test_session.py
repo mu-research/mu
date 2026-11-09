@@ -12,11 +12,11 @@ import pytest
 from mu.backends import NeedsTuning
 from mu.backends.c import plan as c_plan
 from mu.backends.c import tune
-from mu.backends.c.lower import lower, lower_matmul, lower_sum
+from mu.backends.c.lower import lower, lower_matmul
 from mu.backends.c.tune import plan_matmul
 from mu.executor.interpreter import Executor, ReplayCache
 from mu.executor.plan import Planner
-from mu.kernel_ir import UnsupportedKernel, build_kernel, build_matmul, build_sum
+from mu.kernel_ir import UnsupportedKernel, build_kernel, build_matmul
 from mu.scheduler import Scheduler
 from mu.stitch import FAMILY, Op, Stitch
 from mu.tensor.core import Tensor
@@ -88,8 +88,8 @@ def test_session_source_identity_with_legacy():
             FAMILY.get(n.op) == "elementwise" or n is sums[0] for n in compute
         ):
             (sum_node,) = sums
-            _, planned_src = c_plan.plan_sum(compute, sum_node, plan_resolve)
-            assert planned_src == lower_sum(build_sum(compute, sum_node, resolve))
+            _, planned_src = c_plan.plan_group(compute, sum_node, plan_resolve)
+            assert planned_src == lower(build_kernel(compute, sum_node, resolve))
         else:
             terminals = ex._group_terminals(
                 candidate, compute, {n: [] for n in stitch.topo_sort()}, frozenset()

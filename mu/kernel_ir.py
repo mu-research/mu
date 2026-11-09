@@ -31,7 +31,40 @@ class KernelBuffer:
         return self.buffer.dtype
 
 
+class Reduce:
+    """Optional reduction step in a `Kernel`: fold the body into `out`."""
+
+    __slots__ = ("axes", "kind")
+
+    def __init__(self, axes, kind):
+        self.axes = tuple(axes)
+        self.kind = kind
+
+
+class Chain:
+    """Elementwise chain over a kernel's output (the epilogue)."""
+
+    __slots__ = ("ops", "out_ref")
+
+    def __init__(self, ops, out_ref):
+        self.ops = ops
+        self.out_ref = out_ref
+
+
 class Kernel:
+    """One execution plan: an elementwise body with an optional reduction.
+
+    Fused groups have `reduce=None` and `loop_shape == out_shape`. Reduction
+    groups iterate `loop_shape` (the reduction input) and fold `out_ref` into
+    `out` over `reduce.axes`; `epilogue`, when present, is a second elementwise
+    chain over the output with the reduction result as `("acc",)`.
+
+    `inputs` are `KernelBuffer`s in bind order, produced by the one bind-order
+    function; lowering and runtime binding both use that order. For fused
+    kernels `node_dtypes` drives the per-op temporaries; reduce bodies use
+    `out_dtype` for their temporaries and carry `node_dtypes` as metadata.
+    """
+
     __slots__ = (
         "out_shape",
         "out_strides",
@@ -40,10 +73,23 @@ class Kernel:
         "ops",
         "node_dtypes",
         "out_ref",
+        "loop_shape",
+        "reduce",
+        "epilogue",
     )
 
     def __init__(
-        self, out_shape, out_strides, out_dtype, inputs, ops, node_dtypes, out_ref
+        self,
+        out_shape,
+        out_strides,
+        out_dtype,
+        inputs,
+        ops,
+        node_dtypes,
+        out_ref,
+        loop_shape=None,
+        reduce=None,
+        epilogue=None,
     ):
         self.out_shape = out_shape
         self.out_strides = out_strides
@@ -52,6 +98,13 @@ class Kernel:
         self.ops = ops
         self.node_dtypes = node_dtypes
         self.out_ref = out_ref
+        if reduce is not None and loop_shape is None:
+            raise ValueError("a reduction kernel needs loop_shape")
+        if reduce is None and epilogue is not None:
+            raise ValueError("a fused kernel cannot have an epilogue")
+        self.loop_shape = tuple(out_shape) if loop_shape is None else tuple(loop_shape)
+        self.reduce = reduce
+        self.epilogue = epilogue
 
 
 def _concrete_shape(shape):
@@ -86,19 +139,6 @@ def contiguous_strides(shape):
     return strides_for_shape(tuple(shape))
 
 
-class _DtypeOnly:
-    """Metadata-only stand-in for a value the kernel computes in registers.
-
-    `KernelBuffer` exposes `dtype` through its base buffer; a fused prologue
-    output has no buffer, but lowering only reads `dtype` for bind metadata.
-    """
-
-    __slots__ = ("dtype",)
-
-    def __init__(self, dtype):
-        self.dtype = dtype
-
-
 def build_kernel(nodes, terminal, resolve_input, aliases=None, prebound=()):
     """Build a Kernel for one fused group evaluated at `terminal`.
 
@@ -115,6 +155,12 @@ def build_kernel(nodes, terminal, resolve_input, aliases=None, prebound=()):
     aliases = aliases or {}
     if terminal not in nodes:
         raise ValueError("terminal is not in the group")
+    if any(FAMILY.get(node.op) == "reduction" for node in nodes):
+        if aliases or prebound:
+            raise UnsupportedKernel(
+                "reduction groups do not take aliases or prebound inputs"
+            )
+        return _build_reduce_kernel(nodes, terminal, resolve_input)
     for node in nodes:
         if FAMILY.get(node.op) != "elementwise":
             raise UnsupportedKernel(f"cannot compile {node.op}")
@@ -181,6 +227,176 @@ def build_kernel(nodes, terminal, resolve_input, aliases=None, prebound=()):
         ops=ops,
         node_dtypes=[(n.dtype.kind, n.dtype.bits) for n in nodes],
         out_ref=("tmp", tmp_index[terminal]),
+    )
+
+
+def _build_reduce_kernel(nodes, terminal, resolve_input):
+    """Build the unified Kernel for a single-reduction group.
+
+    The body is the elementwise prologue chain evaluated at each iteration;
+    `reduce` folds it into the output over `axes`. When the terminal is an
+    elementwise consumer, `epilogue` is that chain over the reduced output with
+    the reduction result as `("acc",)`.
+    """
+    nodes = list(nodes)
+    reds = [n for n in nodes if FAMILY.get(n.op) == "reduction"]
+    if len(reds) != 1:
+        raise UnsupportedKernel("reduction groups hold exactly one reduction")
+    red = reds[0]
+    if red.op not in (Op.SUM, Op.MAX):
+        raise UnsupportedKernel(f"cannot compile {red.op}")
+    if terminal is not red and FAMILY.get(terminal.op) != "elementwise":
+        raise UnsupportedKernel(
+            "reduction terminal must be the reduction or an elementwise consumer"
+        )
+    if red.dtype.kind == "bool":
+        raise UnsupportedKernel(
+            f"bool {red.op.name.lower()} has no defined lowering yet"
+        )
+
+    prologue_nodes, epilogue_nodes = split_reduction_group(nodes, red)
+    in_group = set(nodes)
+    if any(FAMILY.get(n.op) != "elementwise" for n in prologue_nodes):
+        raise UnsupportedKernel("reduction prologue must be elementwise")
+
+    epis: list = []
+    if terminal is not red:
+        if terminal not in epilogue_nodes:
+            raise UnsupportedKernel(
+                "reduction terminal is neither the reduction nor its consumer"
+            )
+        epis = [n for n in epilogue_nodes if _reaches_in_group(in_group, terminal, n)]
+        if any(FAMILY.get(n.op) != "elementwise" for n in epis):
+            raise UnsupportedKernel("reduction epilogue must be elementwise")
+        red_out = _concrete_shape(red.shape)
+        if _concrete_shape(terminal.shape) != red_out:
+            raise UnsupportedKernel(
+                f"reduction epilogue must end at a {red_out} elementwise node"
+            )
+        if (terminal.dtype.kind, terminal.dtype.bits) != (
+            red.dtype.kind,
+            red.dtype.bits,
+        ):
+            raise UnsupportedKernel("reduction epilogue must preserve dtype")
+        epi_set = set(epis)
+        for n in epis:
+            for i in n.inputs:
+                if i is red or i in epi_set:
+                    continue
+                if i in in_group:
+                    raise UnsupportedKernel("reduction epilogue reads an internal node")
+
+    for n in prologue_nodes + epis:
+        if n.op is Op.DIV and {i.dtype.kind for i in n.inputs} & {"int", "bool"}:
+            raise UnsupportedKernel("integer/bool division has no defined lowering yet")
+
+    (src,) = red.inputs
+    loop_shape = _concrete_shape(src.shape)
+    out_shape = _concrete_shape(red.shape)
+    axes = tuple(red.arg)
+    if len(axes) + len(out_shape) != len(loop_shape):
+        raise ValueError(
+            f"{red.op.name.lower()} axes {axes} do not match input "
+            f"{loop_shape} -> output {out_shape}"
+        )
+    if red.op is Op.MAX and any(loop_shape[ax] == 0 for ax in axes):
+        raise UnsupportedKernel("max over an empty axis is undefined")
+
+    bind_nodes = (
+        bound_input_nodes(nodes)
+        if terminal is not red
+        else bound_input_nodes(prologue_nodes + [red])
+    )
+    resolved: dict = {}
+
+    def resolve(n):
+        r = resolved.get(n)
+        if r is None:
+            r = resolve_input(n)
+            resolved[n] = r
+        return r
+
+    inputs: list[KernelBuffer] = []
+    node_index: dict[Node, int] = {}
+    for n in bind_nodes:
+        r = resolve(n)
+        if r[0] != "buf":
+            raise UnsupportedKernel("reduction input must be a buffer")
+        _, base, shape, strides, offset = r
+        node_index[n] = len(inputs)
+        inputs.append(
+            KernelBuffer(
+                base,
+                _concrete_shape(shape),
+                _concrete_shape(strides),
+                _concrete_dim(offset),
+            )
+        )
+
+    body_index = {n: i for i, n in enumerate(prologue_nodes)}
+    if prologue_nodes and src not in body_index:
+        raise UnsupportedKernel("reduction prologue does not end at its input")
+
+    def body_ref(n):
+        if n in body_index:
+            return ("tmp", body_index[n])
+        if n in node_index:
+            return ("buf", node_index[n])
+        r = resolve(n)
+        if r[0] == "lit":
+            _, value, kind, bits = r
+            return ("lit", value, kind, bits)
+        raise UnsupportedKernel(f"reduction body cannot bind {n!r}")
+
+    body_ops = []
+    for n in prologue_nodes:
+        if len(n.inputs) == 1:
+            body_ops.append((n.op, body_ref(n.inputs[0]), None))
+        else:
+            body_ops.append((n.op, body_ref(n.inputs[0]), body_ref(n.inputs[1])))
+    if src in body_index:
+        body_ref_out = ("tmp", body_index[src])
+    elif src in node_index:
+        body_ref_out = ("buf", node_index[src])
+    else:
+        raise UnsupportedKernel(f"{red.op.name.lower()} over a scalar is deferred")
+
+    epilogue = None
+    if terminal is not red:
+        epi_index = {n: i for i, n in enumerate(epis)}
+
+        def epi_ref(n):
+            if n is red:
+                return ("acc",)
+            if n in epi_index:
+                return ("tmp", epi_index[n])
+            if n in node_index:
+                return ("buf", node_index[n])
+            r = resolve(n)
+            if r[0] == "lit":
+                _, value, kind, bits = r
+                return ("lit", value, kind, bits)
+            raise UnsupportedKernel(f"reduction epilogue cannot bind {n!r}")
+
+        epi_ops = []
+        for n in epis:
+            if len(n.inputs) == 1:
+                epi_ops.append((n.op, epi_ref(n.inputs[0]), None))
+            else:
+                epi_ops.append((n.op, epi_ref(n.inputs[0]), epi_ref(n.inputs[1])))
+        epilogue = Chain(epi_ops, ("tmp", epi_index[terminal]))
+
+    return Kernel(
+        out_shape=out_shape,
+        out_strides=tuple(strides_for_shape(out_shape)),
+        out_dtype=red.dtype,
+        inputs=inputs,
+        ops=body_ops,
+        node_dtypes=[(n.dtype.kind, n.dtype.bits) for n in prologue_nodes],
+        out_ref=body_ref_out,
+        loop_shape=loop_shape,
+        reduce=Reduce(axes, red.op),
+        epilogue=epilogue,
     )
 
 
@@ -253,11 +469,11 @@ class MatmulKernel:
         return numel
 
 
-def _external_order(nodes):
-    """External inputs in bind order (mirrors `backends.c.bound_input_nodes`).
+def bound_input_nodes(nodes):
+    """External inputs in bind order (one source for building and binding).
 
-    Lives here so Kernel IR can prebind the same order the backends bind,
-    without importing the backend layer.
+    Kernel IR and the backends both use this order; `runtime.bound_input_nodes`
+    delegates here so the two cannot drift.
     """
     in_group = set(nodes)
     seen = set()
@@ -357,7 +573,7 @@ def build_matmul(nodes, terminal, resolve_input):
         raise ValueError(f"matmul out shape {node.shape} != {tuple(batch) + (m, n)}")
     # One prebound prefix in bind order shared by prologue and epilogue, so
     # every buffer has exactly the slot `_bind_buffers` provides.
-    prebound = [i for i in _external_order(nodes) if resolve_input(i)[0] == "buf"]
+    prebound = [i for i in bound_input_nodes(nodes) if resolve_input(i)[0] == "buf"]
     prologue = None
     prologue_side = None
     if pro_a or pro_b:
@@ -402,82 +618,6 @@ def build_matmul(nodes, terminal, resolve_input):
         a_param=pre_index.get(a_node),
         b_param=pre_index.get(b_node),
     )
-
-
-class SumKernel:
-    """Device-agnostic reduction over a strided input.
-
-    `a` is the reduction input. `prologue` is an optional fused elementwise
-    chain evaluated per input element before accumulation (same `Kernel`
-    built by `build_kernel`; its out shape is the input shape and its final
-    temp feeds the accumulator). `epilogue` is an optional fused elementwise
-    chain applied per output element after accumulation (the reduction output
-    is referenced as `("acc",)` inside it, mirroring `MatmulKernel.epilogue`).
-    None means a plain reduction.
-    """
-
-    __slots__ = (
-        "a",
-        "axes",
-        "out_shape",
-        "out_strides",
-        "out_dtype",
-        "prologue",
-        "epilogue",
-    )
-
-    def __init__(
-        self, a, axes, out_shape, out_strides, out_dtype, prologue=None, epilogue=None
-    ):
-        self.a = a
-        self.axes = axes
-        self.out_shape = out_shape
-        self.out_strides = out_strides
-        self.out_dtype = out_dtype
-        self.prologue = prologue
-        self.epilogue = epilogue
-
-
-class MaxKernel:
-    """Device-agnostic max reduction over strided input axes.
-
-    Same shape as `SumKernel` (`a`, `axes`, output shape/strides/dtype,
-    optional elementwise `prologue` and `epilogue`); only the accumulation
-    differs (conditional update from a type minimum instead of `+=` from
-    zero).
-    """
-
-    __slots__ = (
-        "a",
-        "axes",
-        "out_shape",
-        "out_strides",
-        "out_dtype",
-        "prologue",
-        "epilogue",
-    )
-
-    def __init__(
-        self, a, axes, out_shape, out_strides, out_dtype, prologue=None, epilogue=None
-    ):
-        self.a = a
-        self.axes = axes
-        self.out_shape = out_shape
-        self.out_strides = out_strides
-        self.out_dtype = out_dtype
-        self.prologue = prologue
-        self.epilogue = epilogue
-
-
-def build_sum(nodes, terminal, resolve_input):
-    return _build_reduction(nodes, terminal, resolve_input, Op.SUM, SumKernel)
-
-
-def build_max(nodes, terminal, resolve_input):
-    kernel = _build_reduction(nodes, terminal, resolve_input, Op.MAX, MaxKernel)
-    if any(kernel.a.shape[ax] == 0 for ax in kernel.axes):
-        raise UnsupportedKernel("max over an empty axis is undefined")
-    return kernel
 
 
 class PadKernel:
@@ -579,128 +719,3 @@ def split_reduction_group(nodes, red):
         else:
             prologue_nodes.append(n)
     return prologue_nodes, epilogue_nodes
-
-
-def _build_reduction(nodes, terminal, resolve_input, kind, kernel_cls):
-    nodes = list(nodes)
-    reds = [n for n in nodes if FAMILY.get(n.op) == "reduction"]
-    if len(reds) != 1 or (
-        reds[0] is not terminal and FAMILY.get(terminal.op) != "elementwise"
-    ):
-        raise UnsupportedKernel(
-            f"{kind.name.lower()} groups hold exactly one {kind.name} terminal"
-        )
-    node = reds[0]
-    if node.op is not kind:
-        raise UnsupportedKernel(f"mixed reduction group: {node.op} is not {kind}")
-    if node.dtype.kind == "bool":
-        raise UnsupportedKernel(f"bool {kind.name.lower()} has no defined lowering yet")
-    prologue_nodes, epilogue_nodes = split_reduction_group(nodes, node)
-    in_group = set(nodes)
-    # Structural epilogue checks first (no buffer resolution): a shape- or
-    # dtype-changing epilogue must fail here as UnsupportedKernel so both
-    # the session planner and the legacy per-group path fall back to the
-    # interpreter instead of crashing on a missing in-group value.
-    epis: list = []
-    if terminal is not node:
-        if terminal not in epilogue_nodes:
-            raise UnsupportedKernel(
-                f"{kind.name.lower()} terminal is neither the reduction nor its consumer"
-            )
-        epis = [n for n in epilogue_nodes if _reaches_in_group(in_group, terminal, n)]
-        if any(FAMILY.get(n.op) != "elementwise" for n in epis):
-            raise UnsupportedKernel(f"{kind.name.lower()} epilogue must be elementwise")
-        red_out = _concrete_shape(node.shape)
-        if tuple(_concrete_shape(terminal.shape)) != red_out:
-            raise UnsupportedKernel(
-                f"{kind.name.lower()} epilogue must end at a {red_out} elementwise node"
-            )
-        if (terminal.dtype.kind, terminal.dtype.bits) != (
-            node.dtype.kind,
-            node.dtype.bits,
-        ):
-            raise UnsupportedKernel(f"{kind.name.lower()} epilogue must preserve dtype")
-        epi_set = set(epis)
-        for n in epis:
-            for i in n.inputs:
-                if i is node or i in epi_set:
-                    continue
-                if i in in_group:
-                    raise UnsupportedKernel(
-                        f"{kind.name.lower()} epilogue reads an internal node"
-                    )
-    if prologue_nodes:
-        # The reduction reads the fused prologue's output, which has no
-        # buffer in this execution: `a` carries shape/dtype metadata only.
-        # Resolving the source node here would look up an in-group value the
-        # executor never stores (the fallback this function used to cause).
-        src_node = node.inputs[0]
-        shape = _concrete_shape(src_node.shape)
-        a = KernelBuffer(
-            _DtypeOnly(src_node.dtype), shape, tuple(strides_for_shape(shape)), 0
-        )
-    else:
-        resolved = resolve_input(node.inputs[0])
-        if resolved[0] != "buf":
-            raise UnsupportedKernel(f"{kind.name.lower()} over a scalar is deferred")
-        _, base, shape, strides, offset = resolved
-        a = KernelBuffer(
-            base,
-            _concrete_shape(shape),
-            _concrete_shape(strides),
-            _concrete_dim(offset),
-        )
-    axes = tuple(node.arg)
-    out_shape = _concrete_shape(node.shape)
-    if len(axes) + len(out_shape) != len(a.shape):
-        raise ValueError(
-            f"{kind.name.lower()} axes {axes} do not match input {a.shape} -> output {out_shape}"
-        )
-    prologue = None
-    if prologue_nodes:
-        if any(FAMILY.get(n.op) != "elementwise" for n in prologue_nodes):
-            raise UnsupportedKernel(f"{kind.name.lower()} prologue must be elementwise")
-        (src,) = node.inputs
-        prologue = build_kernel(prologue_nodes, src, resolve_input)
-    epilogue = None
-    if terminal is not node:
-        # Epilogue inputs besides the accumulator must be external buffers.
-        # Nodes shared with the prologue side need no guard: they are
-        # prebound below, so both sides share one buffer slot
-        # (matmul-epilogue style).
-        (src,) = node.inputs
-        prebound = []
-        seen_pre = set()
-        for n in prologue_nodes:
-            for i in n.inputs:
-                if i in in_group or i in seen_pre:
-                    continue
-                seen_pre.add(i)
-                if resolve_input(i)[0] == "buf":
-                    prebound.append(i)
-        if src not in in_group and src not in seen_pre:
-            if resolve_input(src)[0] == "buf":
-                prebound.append(src)
-        epi_set = set(epis)
-        for n in epis:
-            for i in n.inputs:
-                if i is node or i in epi_set:
-                    continue
-                if resolve_input(i)[0] != "buf":
-                    continue
-                if i in in_group:
-                    raise UnsupportedKernel(
-                        f"{kind.name.lower()} epilogue reads an internal node"
-                    )
-        epilogue = build_kernel(
-            epis, terminal, resolve_input, aliases={node: ("acc",)}, prebound=prebound
-        )
-    return kernel_cls(
-        a,
-        axes,
-        out_shape,
-        tuple(strides_for_shape(out_shape)),
-        node.dtype,
-        prologue,
-        epilogue,
-    )

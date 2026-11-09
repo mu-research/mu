@@ -99,7 +99,6 @@ def main() -> None:
         "workloads",
         nargs="*",
         choices=list(MODES),
-        default=[],
         help="workloads to run (default: all)",
     )
     parser.add_argument("--json", action="store_true", help="machine-readable output")

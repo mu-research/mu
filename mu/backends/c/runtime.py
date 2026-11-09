@@ -6,22 +6,13 @@ from typing import Any
 from mu.device import CpuAllocator, CpuDevice
 from mu.kernel_ir import (
     UnsupportedKernel,
+    bound_input_nodes as _bound_input_nodes,
     build_kernel,
-    build_max,
     build_pad,
-    build_sum,
 )
 from mu.storage import Buffer, View
-from mu.stitch import Op
 
-from .lower import (
-    _reduction_inputs,
-    lower,
-    lower_copy,
-    lower_max,
-    lower_pad,
-    lower_sum,
-)
+from .lower import lower, lower_copy, lower_pad
 from .render import _CTYPES
 
 _DEVICE = CpuDevice()
@@ -40,23 +31,12 @@ def bundle_and_load(sources):
 
 
 def bound_input_nodes(compute):
-    """External inputs in bind order, shared with `Executor._bind_buffers`.
+    """External inputs in bind order; the single source is `kernel_ir`.
 
-    Both sides must traverse group members in the same order so compiled
-    kernels bind the buffers the compiler planned for. Keep in sync.
+    Both the compiler and `Executor._bind_buffers` call this, so lowering and
+    runtime binding cannot drift.
     """
-    in_group = set(compute)
-    seen = set()
-    ordered = []
-    for n in compute:
-        for inp in n.inputs:
-            if inp in in_group or inp in seen:
-                continue
-            seen.add(inp)
-            if inp.op is Op.CONST:
-                continue
-            ordered.append(inp)
-    return ordered
+    return _bound_input_nodes(compute)
 
 
 def _bound_input_dtypes(compute, resolve_input):
@@ -159,6 +139,7 @@ class CompiledKernel:
 def compile_group(
     nodes, terminal, resolve_input, allocator: CpuAllocator | None = None
 ):
+    """Compile a fused or reduction group through one kernel and runtime class."""
     kernel = build_kernel(list(nodes), terminal, resolve_input)
     return CompiledKernel(kernel, compile_source(lower(kernel)), allocator=allocator)
 
@@ -341,69 +322,3 @@ class CompiledMatmul:
             self.kernel.out_dtype,
             buffers,
         )
-
-
-class CompiledSum:
-    def __init__(
-        self, kernel, lib, func="kernel", allocator: CpuAllocator | None = None
-    ):
-        self.kernel = kernel
-        self.lib = lib
-        self._allocator = allocator or _DEVICE.allocator
-        out_t: Any = _CTYPES[(kernel.out_dtype.kind, kernel.out_dtype.bits)]
-        in_ts: list[Any] = [
-            _CTYPES[(b.buffer.dtype.kind, b.buffer.dtype.bits)]
-            for b in _reduction_inputs(kernel)
-        ]
-        self._out_t = out_t
-        self._in_ts = in_ts
-        self._fn = getattr(lib, func)
-        self._fn.argtypes = [ctypes.POINTER(out_t)] + [ctypes.POINTER(t) for t in in_ts]
-        self._fn.restype = None
-
-    def _out_numel(self):
-        numel = 1
-        for d in self.kernel.out_shape:
-            numel *= d
-        return numel
-
-    def run(self, buffers):
-        return _run_compiled(
-            "sum",
-            self._fn,
-            self._out_t,
-            self._in_ts,
-            buffers,
-            self._out_numel(),
-            self.kernel.out_dtype,
-            self._allocator,
-        )
-
-    def run_into(self, out_buffer, buffers):
-        """Write into `out_buffer` (a slot) instead of allocating."""
-        return _run_into(
-            "sum",
-            self._fn,
-            self._out_t,
-            self._in_ts,
-            out_buffer,
-            self._out_numel(),
-            self.kernel.out_dtype,
-            buffers,
-        )
-
-
-# Max reductions run on the same machinery (conditional update instead of
-
-
-CompiledMax = CompiledSum
-
-
-def compile_sum(nodes, terminal, resolve_input, allocator: CpuAllocator | None = None):
-    kernel = build_sum(list(nodes), terminal, resolve_input)
-    return CompiledSum(kernel, compile_source(lower_sum(kernel)), allocator=allocator)
-
-
-def compile_max(nodes, terminal, resolve_input, allocator: CpuAllocator | None = None):
-    kernel = build_max(list(nodes), terminal, resolve_input)
-    return CompiledMax(kernel, compile_source(lower_max(kernel)), allocator=allocator)

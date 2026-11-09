@@ -207,7 +207,7 @@ def test_c_run_rejects_stale_matmul_buffer():
 
 
 def test_c_run_rejects_stale_sum_buffer():
-    from mu.backends.c.runtime import compile_sum
+    from mu.backends.c.runtime import compile_group
     from mu.storage import Buffer
 
     a = Tensor([1.0, 2.0])
@@ -217,9 +217,9 @@ def test_c_run_rejects_stale_sum_buffer():
     ex = Executor(stitch)
     values = _values_for(ex, stitch)
     compute = _compute_of(groups)
-    compiled = compile_sum(
+    compiled = compile_group(
         groups[0].nodes, out.node, lambda n: ex._resolve_for_kernel(n, values)
     )
     stale = Buffer.from_values([9.0, 9.0])
     with pytest.raises(RuntimeError, match="stale"):
-        ex._eval_compiled_sum(out.node, compiled, [stale], compute, values)
+        ex._eval_compiled_reduction(out.node, compiled, [stale], compute, values)
