@@ -6,13 +6,13 @@ from typing import Any
 from mu.device import CpuAllocator, CpuDevice
 from mu.kernel_ir import (
     UnsupportedKernel,
+    bound_input_nodes as _bound_input_nodes,
     build_kernel,
     build_max,
     build_pad,
     build_sum,
 )
 from mu.storage import Buffer, View
-from mu.stitch import Op
 
 from .lower import (
     _reduction_inputs,
@@ -40,23 +40,12 @@ def bundle_and_load(sources):
 
 
 def bound_input_nodes(compute):
-    """External inputs in bind order, shared with `Executor._bind_buffers`.
+    """External inputs in bind order; the single source is `kernel_ir`.
 
-    Both sides must traverse group members in the same order so compiled
-    kernels bind the buffers the compiler planned for. Keep in sync.
+    Both the compiler and `Executor._bind_buffers` call this, so lowering and
+    runtime binding cannot drift.
     """
-    in_group = set(compute)
-    seen = set()
-    ordered = []
-    for n in compute:
-        for inp in n.inputs:
-            if inp in in_group or inp in seen:
-                continue
-            seen.add(inp)
-            if inp.op is Op.CONST:
-                continue
-            ordered.append(inp)
-    return ordered
+    return _bound_input_nodes(compute)
 
 
 def _bound_input_dtypes(compute, resolve_input):

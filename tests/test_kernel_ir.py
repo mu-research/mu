@@ -86,10 +86,14 @@ def test_symbolic_stride_rejected_by_build_sum():
         )
 
 
-def test_build_kernel_rejects_non_elementwise():
+def test_build_kernel_builds_reduce():
     node = Tensor([1.0, 2.0]).sum().node
-    with pytest.raises(UnsupportedKernel, match="cannot compile"):
-        build_kernel([node], node, lambda n: ("buf", None, (2,), (1,), 0))
+    k = build_kernel([node], node, _buf)
+    assert k.reduce is not None
+    assert k.reduce.kind is Op.SUM
+    assert k.reduce.axes == (0,)
+    assert k.loop_shape == (2,)
+    assert k.out_shape == ()
 
 
 def test_build_kernel_rejects_div():
