@@ -82,6 +82,83 @@ seq 32, d_model 32, 4 heads, d_ff 64, 2 blocks, vocab 64):
 
 Remaining work is Stages 1-4 below: the per-kind lowering is still in place.
 
+## Carried-over debts and the IR contract
+
+The migration must not port today's seams forward. This section lists what is
+broken or fragile in the current implementation, how the iteration IR resolves
+it, and the invariants every stage must satisfy. Mechanical items are fixed by
+construction; performance items are targets that need a named workload and a
+number.
+
+### Debts
+
+| Debt | Where | Consequence | Resolution | Proof |
+|---|---|---|---|---|
+| Matmul prologue recomputed per output element | `mu/backends/c/lower.py` (`_matmul_operand_value` inside the `kk` loop) | a prologue on A runs once per output column (N times per element); on B, M times. Cheap for `x + b`, expensive for `sqrt`/`exp` | prologue placement becomes a scheduling decision: recompute vs materialize | before/after on a prologue-heavy workload |
+| Epilogue is a second pass, not register-fused | `mu/backends/c/lower.py` (matmul and reduction epilogues) | launch count drops, but the output is written, re-read, and written again; traffic is unchanged | apply the epilogue to the accumulator before the store | bytes moved or wall time |
+| Bind order has two sources | `mu/kernel_ir.py:_external_order` and `mu/backends/c/runtime.py:bound_input_nodes` | a silent mismatch binds the wrong buffers; the comment says "keep in sync" | one function owns bind order; both sides call it | one shared implementation and a test |
+| Planning duplicates executor dispatch | `mu/executor/plan.py` and `mu/executor/interpreter.py` | divergence caused the `PAD` incident: the planner could not model a node the executor could | one dispatch path: plan and execute derive from the same group classification | no parallel branches remain |
+| Cache identity is scattered | `mu/executor/fingerprint.py`, `mu/backends/c/tune.py:_matmul_cache_key`, `mu/backends/c/lower.py:_thread_suffix`, `mu/backends/c/runtime.py:_COPY_CACHE` | four key builders drift; the matmul dtype bug was one symptom | one key function owned by the IR | one key builder and a differential test |
+| Both-side prologue guard is over-broad | `mu/kernel_ir.py:build_matmul` rejects any group with prologues on both sides | two independent per-side prologues are rejected even though only a node feeding both operands is unsafe | reject only a node shared by both operands; allow independent per-side chains | a test with a prologue on each side |
+| `keep` terminals force the interpreter | `mu/executor/interpreter.py` (extra terminals branch) | checkpointing can silently de-optimize a fused chain | multi-output kernels | coverage test with `keep` |
+| Symbolic shapes rejected | `mu/kernel_ir.py:_concrete_shape` | decode/KV-cache graphs fall back | symbolic-capable dims in the IR and cache key | a decode-shaped test at Stage 4 |
+
+### The IR contract
+
+Every stage states which of these it satisfies. Items 2, 3, 8, and 9 are
+mechanical: they are either true or not. Items 4, 5, 7, and 10 need a measured
+result.
+
+1. **Node set and granularity.** The execution IR holds elementwise ops,
+   reductions, matmul, and the iteration primitives (loop nest, index
+   expression, load, store). Semantic ops stay high-level until the scheduling
+   stage; the IR is not lowered to raw loops up front.
+2. **One bind order.** A single function produces the external inputs in
+   binding order. `kernel_ir` and `runtime` both call it; no mirrored copy.
+3. **One cache identity.** A single function produces the structural key used
+   by in-process caches, replay, sessions, and symbol names. It includes op
+   sequence, shapes, dtypes, node args, and every external buffer's shape,
+   strides, offset, and dtype.
+4. **Prologue placement is scheduled.** Recompute and materialize are both
+   legal; the scheduler chooses with a cost rule and a named workload. The
+   default must not silently choose the expensive one.
+5. **Epilogue applies before the store.** No write/re-read/write pass. The
+   accumulator feeds the chain, and the chain result is stored once.
+6. **Multi-output.** A group can produce more than one retained value, so
+   `keep` terminals do not force the interpreter.
+7. **Symbolic-capable dims.** The IR and cache key accept symbolic dimensions
+   from the start, even if only concrete paths are tested before Stage 4.
+8. **One dispatch path.** Group classification, planning, and execution read
+   the same rule. There is no second planner branch to keep in sync.
+9. **Per-side prologues.** A prologue on A, on B, or on both is legal when the
+   chains are independent. Only a node that feeds both operands stays split.
+10. **Mixed fusion needs legality and a cost check.** Allowing mixed groups is
+    not the same as always fusing them; fusion can lose (measured crossover
+    between 1M and 10M elements).
+11. **Deletion rule for variants.** A tuned kernel (for example the tiled
+    matmul) is a schedule variant, not a second IR. If it does not match the
+    generic path numerically and earn its keep in a measurement, one of the two
+    is deleted within a fixed window.
+
+### Explicitly accepted tradeoffs
+
+These are not debts; they are chosen limits, and the IR keeps them until a
+workload changes the trade:
+
+- prologue and epilogue chains are elementwise only;
+- epilogues preserve shape and dtype;
+- one stage per group until Stage 3;
+- float32 reductions accumulate in `double`;
+- bool and integer edge cases fall back to the interpreter;
+- fusion is single-consumer and legality-only, with no general cost model.
+
+### Contract acceptance
+
+- Each stage names the contract items it satisfies and the items it defers.
+- New tests: bind-order identity, cache-key identity, prologue/epilogue
+  matrix, `keep` coverage, per-side prologue, mixed-group legality.
+- No performance claim without a before/after number on a named workload.
+
 ## Stages
 
 ### Stage 0: correctness and coverage metric (done)

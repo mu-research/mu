@@ -9,6 +9,7 @@ Python 3.12, `uv`, zero runtime dependencies. Read this before touching code.
 2. `docs/architecture.md` — layers, seams, and dependency direction.
 3. `docs/performance.md` — how measurements are taken, and on what.
 4. `docs/limitations.md` — scope: what the framework does not do.
+5. `docs/workflow.md` — the change loop, gates, and triggers.
 
 Working notes in `docs/notes/` are private (gitignored). Do not link them,
 quote them, or record their paths in tracked files.
@@ -36,12 +37,14 @@ in the private plan, not here — this file states rules, not status.
 ## Commands
 
 ```sh
+./scripts/check.sh                    # all gates (pytest, ruff, mypy)
 uv run pytest -q                      # full suite (must stay green)
 uv run pytest tests/test_tensor.py -v # focused
 uv run pytest tests/test_architecture.py -v  # dependency direction
 uv run ruff check .                   # lint (must stay clean)
 uv run ruff format --check .          # formatting (must stay clean)
 uv run mypy                           # type checking (must stay clean)
+uv run python bench/report.py         # named-workload evidence report
 uv run python -c "..."                # scratch checks
 ```
 
@@ -100,9 +103,13 @@ delete that entry in the same change.
   key) without updating the docs and asking first.
 - **Do not rewrite architecture claims.** Claims are promoted or demoted only by
   measured results, not by editing prose.
+- **Evidence over prose.** For design claims, state the assumptions and what
+  would falsify them. Cite the code or a measured number; do not present
+  confident synthesis as fact.
 - **Do not delete, skip, or weaken tests** to make a change pass.
 - **Small, focused changes.** Keep the full suite green.
-- **Do not commit unless asked.**
+- **Do not commit unless asked.** Before committing, run `scripts/check.sh`
+  and report the result.
 
 ## Single source of truth
 
@@ -163,6 +170,8 @@ A task is done when:
 - the change is minimal and reuses existing helpers (no duplicate
   shape/broadcast/stride/dtype logic),
 - tests cover the behavior and its edges (differential vs NumPy where possible),
+- every behavior change has an observable check — a test, a coverage metric, or
+  a measured number; a silent fallback or a missing metric is a regression,
 - `uv run pytest -q` is green (includes `tests/test_architecture.py`),
 - no new dependencies and no unrelated refactors,
 - any scope or seam change is reflected in `docs/architecture.md` (and the
@@ -173,3 +182,8 @@ A task is done when:
 Ask before: adding a dependency, changing a seam, changing public `Tensor`
 semantics, removing tests, or editing claims in `docs/architecture.md` or
 `docs/performance.md`.
+
+A structural change (seam, lowering IR, scheduler rule, cache key, device
+boundary) starts with a written contract in `docs/`: invariants, single sources
+of truth, deletion rule, and the metric that proves it. Use
+`docs/design-contract-template.md`. No code before the contract is reviewed.
