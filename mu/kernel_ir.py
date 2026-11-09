@@ -44,11 +44,10 @@ class Reduce:
 class Chain:
     """Elementwise chain over a kernel's output (the epilogue)."""
 
-    __slots__ = ("ops", "node_dtypes", "out_ref")
+    __slots__ = ("ops", "out_ref")
 
-    def __init__(self, ops, node_dtypes, out_ref):
+    def __init__(self, ops, out_ref):
         self.ops = ops
-        self.node_dtypes = node_dtypes
         self.out_ref = out_ref
 
 
@@ -60,8 +59,8 @@ class Kernel:
     `out` over `reduce.axes`; `epilogue`, when present, is a second elementwise
     chain over the output with the reduction result as `("acc",)`.
 
-    `inputs` are `KernelBuffer`s in bind order; `input_nodes` records the same
-    order as graph nodes so runtime binding and lowering share one source.
+    `inputs` are `KernelBuffer`s in bind order, produced by the one bind-order
+    function; lowering and runtime binding both use that order.
     """
 
     __slots__ = (
@@ -75,7 +74,6 @@ class Kernel:
         "loop_shape",
         "reduce",
         "epilogue",
-        "input_nodes",
     )
 
     def __init__(
@@ -90,7 +88,6 @@ class Kernel:
         loop_shape=None,
         reduce=None,
         epilogue=None,
-        input_nodes=None,
     ):
         self.out_shape = out_shape
         self.out_strides = out_strides
@@ -102,7 +99,6 @@ class Kernel:
         self.loop_shape = tuple(out_shape) if loop_shape is None else tuple(loop_shape)
         self.reduce = reduce
         self.epilogue = epilogue
-        self.input_nodes = tuple(input_nodes) if input_nodes is not None else ()
 
 
 def _concrete_shape(shape):
@@ -225,7 +221,6 @@ def build_kernel(nodes, terminal, resolve_input, aliases=None, prebound=()):
         ops=ops,
         node_dtypes=[(n.dtype.kind, n.dtype.bits) for n in nodes],
         out_ref=("tmp", tmp_index[terminal]),
-        input_nodes=tuple(sorted(buf_index, key=buf_index.__getitem__)),
     )
 
 
@@ -374,11 +369,7 @@ def _build_reduce_kernel(nodes, terminal, resolve_input):
                 epi_ops.append((n.op, epi_ref(n.inputs[0]), None))
             else:
                 epi_ops.append((n.op, epi_ref(n.inputs[0]), epi_ref(n.inputs[1])))
-        epilogue = Chain(
-            epi_ops,
-            [(n.dtype.kind, n.dtype.bits) for n in epis],
-            ("tmp", epi_index[terminal]),
-        )
+        epilogue = Chain(epi_ops, ("tmp", epi_index[terminal]))
 
     return Kernel(
         out_shape=out_shape,
@@ -391,7 +382,6 @@ def _build_reduce_kernel(nodes, terminal, resolve_input):
         loop_shape=loop_shape,
         reduce=Reduce(axes, red.op),
         epilogue=epilogue,
-        input_nodes=tuple(bind_nodes),
     )
 
 

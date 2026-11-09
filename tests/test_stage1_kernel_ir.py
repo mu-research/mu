@@ -37,12 +37,12 @@ def test_reduce_metadata():
     assert ("acc",) in refs
 
 
-def test_input_order_is_the_shared_function():
+def test_runtime_bind_order_delegates_to_kernel_ir():
+    from mu.backends.c import runtime
+
     a = Tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
-    t = (a * 2.0).sum(dim=1)
-    nodes = _group(t)
-    k = build_kernel(nodes, t.node, _resolve)
-    assert k.input_nodes == tuple(bound_input_nodes(nodes))
+    nodes = _group((a * 2.0).sum(dim=1))
+    assert runtime.bound_input_nodes(nodes) == bound_input_nodes(nodes)
 
 
 def test_bool_reduce_falls_back():
