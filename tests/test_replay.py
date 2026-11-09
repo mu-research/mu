@@ -222,4 +222,4 @@ def test_c_run_rejects_stale_sum_buffer():
     )
     stale = Buffer.from_values([9.0, 9.0])
     with pytest.raises(RuntimeError, match="stale"):
-        ex._eval_compiled_sum(out.node, compiled, [stale], compute, values)
+        ex._eval_compiled_reduction(out.node, compiled, [stale], compute, values)

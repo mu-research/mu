@@ -152,6 +152,14 @@ def compile_group(
     return CompiledKernel(kernel, compile_source(lower(kernel)), allocator=allocator)
 
 
+def compile_reduction(
+    nodes, terminal, resolve_input, allocator: CpuAllocator | None = None
+):
+    """Compile a sum/max group through the unified kernel and runtime class."""
+    kernel = build_kernel(list(nodes), terminal, resolve_input)
+    return CompiledKernel(kernel, compile_source(lower(kernel)), allocator=allocator)
+
+
 class CompiledCopy:
     """Runs one `lower_copy` kernel: strided read, contiguous write."""
 

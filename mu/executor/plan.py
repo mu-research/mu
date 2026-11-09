@@ -208,12 +208,8 @@ class Planner:
                     if fp_red is None:
                         continue
                     fp_pro = _fingerprint_group(prologue, planned, self.ex)
+                    plan_reduction = self.ex.backend.plan_reduction
                     for t in terminals:
-                        plan_reduction = (
-                            self.ex.backend.plan_sum
-                            if sum_node.op is Op.SUM
-                            else self.ex.backend.plan_max
-                        )
                         if t is sum_node:
                             key: tuple = fp_red
                         elif t in pro_set:
@@ -229,13 +225,13 @@ class Planner:
                         if t is sum_node:
                             kernel, source = plan_reduction(red_compute, t, resolve)
                             session.plans[key] = (
-                                "sum",
+                                "kernel",
                                 {"kernel": kernel, "source": source},
                             )
                         elif t not in pro_set:
                             kernel, source = plan_reduction(compute, t, resolve)
                             session.plans[key] = (
-                                "sum",
+                                "kernel",
                                 {"kernel": kernel, "source": source},
                             )
                         else:

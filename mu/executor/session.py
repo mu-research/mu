@@ -70,6 +70,8 @@ class CompileSession:
                 self.backend.cache_matmul(plan["cache_key"], cc)
             elif kind == "sum":
                 cc = self.backend.build_sum(plan["kernel"], lib, func=func)
+            elif kind == "kernel":
+                cc = self.backend.build_fused(plan["kernel"], lib, func=func)
             elif kind == "pad":
                 cc = self.backend.build_pad(plan["kernel"], lib, func=func)
             else:

@@ -16,6 +16,12 @@ def plan_group(nodes, terminal, resolve_input):
     return kernel, lower(kernel)
 
 
+def plan_reduction(nodes, terminal, resolve_input):
+    """Lower one sum/max group without compiling: (kernel, source)."""
+    kernel = build_kernel(list(nodes), terminal, resolve_input)
+    return kernel, lower(kernel)
+
+
 def plan_sum(nodes, terminal, resolve_input):
     """Lower one sum group without compiling: (kernel, source)."""
     kernel = build_sum(list(nodes), terminal, resolve_input)

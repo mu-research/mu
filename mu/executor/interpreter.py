@@ -377,11 +377,7 @@ class Executor:
                 red_fp_done = prologue_fp_done = compute_fp_done = False
                 group_compiled = []
                 for t in terminals:
-                    compile_reduction = (
-                        self.backend.compile_sum
-                        if sums[0].op is Op.SUM
-                        else self.backend.compile_max
-                    )
+                    compile_reduction = self.backend.compile_reduction
                     if t is sums[0]:
                         if keys_enabled and not red_fp_done:
                             fp_red = _fingerprint_group(red_compute, values, self)
@@ -470,7 +466,7 @@ class Executor:
                         self._track_store(
                             values,
                             terminal,
-                            self._eval_compiled_sum(
+                            self._eval_compiled_reduction(
                                 terminal, cc, bound_red, red_compute, values
                             ),
                         )
@@ -478,7 +474,7 @@ class Executor:
                         self._track_store(
                             values,
                             terminal,
-                            self._eval_compiled_sum(
+                            self._eval_compiled_reduction(
                                 terminal, cc, bound_compute, compute, values
                             ),
                         )
@@ -637,7 +633,7 @@ class Executor:
             node=terminal, shape=terminal.shape, dtype=terminal.dtype, buffer=out
         )
 
-    def _eval_compiled_sum(self, terminal, compiled, buffers, compute, values):
+    def _eval_compiled_reduction(self, terminal, compiled, buffers, compute, values):
         self._assert_fresh_binding(compute, values, buffers)
         out = compiled.run(buffers)
         self._record_call(terminal, compiled, compute, buffers)

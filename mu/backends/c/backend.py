@@ -41,6 +41,11 @@ class CBackend:
             nodes, terminal, resolve_input, allocator=allocator
         )
 
+    def compile_reduction(self, nodes, terminal, resolve_input, allocator=None):
+        return runtime.compile_reduction(
+            nodes, terminal, resolve_input, allocator=allocator
+        )
+
     def compile_matmul_auto(self, nodes, terminal, resolve_input, allocator=None):
         return tune.compile_matmul_auto(
             nodes, terminal, resolve_input, allocator=allocator
@@ -57,6 +62,9 @@ class CBackend:
 
     def plan_group(self, nodes, terminal, resolve_input):
         return plan.plan_group(nodes, terminal, resolve_input)
+
+    def plan_reduction(self, nodes, terminal, resolve_input):
+        return plan.plan_reduction(nodes, terminal, resolve_input)
 
     def plan_matmul(self, nodes, terminal, resolve_input):
         return tune.plan_matmul(nodes, terminal, resolve_input)
