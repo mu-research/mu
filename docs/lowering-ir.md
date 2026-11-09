@@ -29,8 +29,9 @@ The cost is per group *kind*, not per op:
 
 - A new elementwise op is a `FAMILY` entry, an interpreter-table entry, and a
   `_render_op` case: a few lines plus tests.
-- A new kind is a full vertical slice: kernel description, builder, C lowering,
-  runtime class, planner entry, and two dispatch branches.
+- A new reduction op composes on the unified `Kernel` and `lower`.
+- A new group kind (gather, fused attention) still needs a lowering; that is
+  what Stages 2-4 target.
 
 Production pressure grows kinds and backends, not elementwise ops. Fused
 attention, gather/scatter, top-k, mixed precision, and dynamic shapes are all
@@ -87,7 +88,7 @@ Stage 1 is also implemented (2026-11-09). Fused and reductions share one
 `Kernel`, one `lower`, and one `CompiledKernel`; the separate `SumKernel`,
 `MaxKernel`, `lower_sum`, `lower_max`, `CompiledSum`, `compile_sum`,
 `compile_max`, `plan_sum`, and `plan_max` paths are deleted. Bind order and the
-fused/reduce dispatch each have one source, and 541 tests pass with launches,
+fused/reduce dispatch each have one source, and 532 tests pass with launches,
 peak live, and losses unchanged.
 
 Remaining work is Stages 2-4 below: matmul and pad still carry per-kind
@@ -220,9 +221,10 @@ Status: implemented 2026-11-09.
   `lower_max` are gone.
 - The generic fused path is the degenerate case with no reduction.
 
-**Acceptance (measured):** 541 tests pass; the unified lower is source-identical
-to the old reduce emitters on the covered cases; launches, peak live, and
-losses are unchanged on `t1`, `t2`, and `tiny-lm-train`.
+**Acceptance (measured):** 532 tests pass; the unified lower was source-identical
+to the old reduce emitters during the A/B step and is numerically identical
+after their deletion; launches, peak live, and losses are unchanged on `t1`,
+`t2`, and `tiny-lm-train`.
 
 **Gate:** the re-measured workload table. No arithmetic op was added.
 

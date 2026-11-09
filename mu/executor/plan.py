@@ -11,7 +11,7 @@ from mu.stitch import FAMILY, Op
 from mu.storage import Handle, View
 
 from .fingerprint import _fingerprint_group
-from .routing import route_group, terminal_route
+from .routing import GroupKeys, route_group
 from .session import _PlannedBase
 
 
@@ -214,19 +214,13 @@ class Planner:
                         FAMILY.get(n.op) == "elementwise" for n in compute
                     ):
                         continue
-                    if route is not None:
-                        fp_compute = _fingerprint_group(compute, planned, self.ex)
-                        fp_red = _fingerprint_group(route.red_compute, planned, self.ex)
-                        if fp_compute is None or fp_red is None:
-                            continue
-                        fp_prologue = _fingerprint_group(
-                            route.prologue, planned, self.ex
-                        )
-                    else:
-                        fp_compute = _fingerprint_group(compute, planned, self.ex)
-                        if fp_compute is None:
-                            continue
-                        fp_prologue = fp_red = None
+                    keys = GroupKeys(
+                        route,
+                        compute,
+                        lambda nodes: _fingerprint_group(nodes, planned, self.ex),
+                    )
+                    if not keys.ready():
+                        continue
                     terminals = self.ex._group_terminals(
                         candidate, compute, consumers, keep
                     )
@@ -235,19 +229,7 @@ class Planner:
                         {n: i for i, n in enumerate(route.prologue)} if route else {}
                     )
                     for t in terminals:
-                        sub, kind, key_spec = terminal_route(
-                            route, compute, t, pos, pos_pro
-                        )
-                        if key_spec[0] == "red":
-                            key = fp_red
-                        elif key_spec[0] == "prologue":
-                            key = (
-                                (fp_prologue, key_spec[1])
-                                if fp_prologue is not None
-                                else None
-                            )
-                        else:
-                            key = (fp_compute, key_spec[1])
+                        sub, kind, key = keys.terminal(t, pos, pos_pro)
                         if key is None:
                             continue
                         if replay is not None and key in replay.plans:

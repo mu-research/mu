@@ -31,7 +31,7 @@ from .program import Call, CopyCall, Program
 from .slots import assign_from_calls, group_terminals
 from .plan import Planner
 from .replay import ReplayCache
-from .routing import route_group, terminal_route
+from .routing import GroupKeys, route_group
 from .session import CompileSession
 
 __all__ = ["CompileSession", "Executor", "ReplayCache", "materialize_view"]
@@ -404,38 +404,15 @@ class Executor:
         if backend == "c":
             try:
                 keys_enabled = replay is not None or compiled
-                fp_compute = fp_prologue = fp_red = None
-                compute_fp_done = prologue_fp_done = red_fp_done = False
+                fingerprint = (
+                    (lambda nodes: _fingerprint_group(nodes, values, self))
+                    if keys_enabled
+                    else None
+                )
+                keys = GroupKeys(route, compute, fingerprint)
                 group_entries = []
                 for terminal in terminals:
-                    sub, kind, key_spec = terminal_route(
-                        route, compute, terminal, pos, pos_pro
-                    )
-                    if key_spec[0] == "red":
-                        if keys_enabled and not red_fp_done:
-                            fp_red = _fingerprint_group(route.red_compute, values, self)
-                            red_fp_done = True
-                        key = fp_red if keys_enabled else None
-                    elif key_spec[0] == "prologue":
-                        if keys_enabled and not prologue_fp_done:
-                            fp_prologue = _fingerprint_group(
-                                route.prologue, values, self
-                            )
-                            prologue_fp_done = True
-                        key = (
-                            (fp_prologue, key_spec[1])
-                            if fp_prologue is not None
-                            else None
-                        )
-                    else:
-                        if keys_enabled and not compute_fp_done:
-                            fp_compute = _fingerprint_group(compute, values, self)
-                            compute_fp_done = True
-                        key = (
-                            (fp_compute, key_spec[1])
-                            if fp_compute is not None
-                            else None
-                        )
+                    sub, kind, key = keys.terminal(terminal, pos, pos_pro)
                     if key is not None and replay is not None and key in replay.plans:
                         replay.hits += 1
                         cc = replay.plans[key]

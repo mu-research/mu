@@ -272,7 +272,6 @@ def _lower_reduction(kernel):
                 out_c,
                 kind_name,
                 indent,
-                kernel,
             )
         )
     lines.append("}")
@@ -708,7 +707,7 @@ def _kernel_inputs(kernel):
 
 
 def _epilogue_lines(
-    chain, inputs, out_shape, out_strides, out_dtype, out_c, kind, indent, owner
+    chain, inputs, out_shape, out_strides, out_dtype, out_c, kind, indent
 ):
     """C lines for an epilogue pass over the output.
 
@@ -747,7 +746,7 @@ def _epilogue_lines(
     for t_idx, (op, left, right) in enumerate(chain.ops):
         lines.append(
             f"{ebody}{temp_c} t{t_idx} = "
-            f"{_render_op(op, left, right, owner, index_exprs)};"
+            f"{_render_op(op, left, right, chain, index_exprs)};"
         )
     elast = chain.out_ref[1] if chain.out_ref[0] == "tmp" else None
     if elast is None:

@@ -60,7 +60,9 @@ class Kernel:
     chain over the output with the reduction result as `("acc",)`.
 
     `inputs` are `KernelBuffer`s in bind order, produced by the one bind-order
-    function; lowering and runtime binding both use that order.
+    function; lowering and runtime binding both use that order. For fused
+    kernels `node_dtypes` drives the per-op temporaries; reduce bodies use
+    `out_dtype` for their temporaries and carry `node_dtypes` as metadata.
     """
 
     __slots__ = (
@@ -96,6 +98,10 @@ class Kernel:
         self.ops = ops
         self.node_dtypes = node_dtypes
         self.out_ref = out_ref
+        if reduce is not None and loop_shape is None:
+            raise ValueError("a reduction kernel needs loop_shape")
+        if reduce is None and epilogue is not None:
+            raise ValueError("a fused kernel cannot have an epilogue")
         self.loop_shape = tuple(out_shape) if loop_shape is None else tuple(loop_shape)
         self.reduce = reduce
         self.epilogue = epilogue

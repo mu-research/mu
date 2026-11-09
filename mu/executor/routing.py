@@ -54,3 +54,75 @@ def terminal_route(route, compute, terminal, pos, pos_pro):
     if terminal in route.pro_set:
         return route.prologue, "fused", ("prologue", pos_pro[terminal])
     return compute, "reduce", ("compute", pos[terminal])
+
+
+_UNSET = object()
+
+
+class GroupKeys:
+    """Lazy fingerprints and cache keys for one routed group's terminals.
+
+    `fingerprint(nodes)` is the caller's key function (live values or planned
+    placeholders) or None when keys are disabled. One instance per group, so
+    the executor and planner share the key rules instead of mirroring them.
+    """
+
+    __slots__ = (
+        "route",
+        "compute",
+        "fingerprint",
+        "_compute",
+        "_prologue",
+        "_red",
+    )
+
+    def __init__(self, route, compute, fingerprint):
+        self.route = route
+        self.compute = compute
+        self.fingerprint = fingerprint
+        self._compute = _UNSET
+        self._prologue = _UNSET
+        self._red = _UNSET
+
+    def _cached(self, slot, nodes):
+        value = getattr(self, slot)
+        if value is _UNSET:
+            value = self.fingerprint(nodes)
+            setattr(self, slot, value)
+        return value
+
+    def compute_fp(self):
+        return self._cached("_compute", self.compute)
+
+    def prologue_fp(self):
+        if self.route is None:
+            return None
+        return self._cached("_prologue", self.route.prologue)
+
+    def red_fp(self):
+        if self.route is None:
+            return None
+        return self._cached("_red", self.route.red_compute)
+
+    def ready(self):
+        """True when every key the planner needs can be built."""
+        if self.compute_fp() is None:
+            return False
+        return self.route is None or self.red_fp() is not None
+
+    def terminal(self, terminal, pos, pos_pro):
+        """Return (sub_compute, kind, key); key is None when disabled/invalid."""
+        sub, kind, key_spec = terminal_route(
+            self.route, self.compute, terminal, pos, pos_pro
+        )
+        if self.fingerprint is None:
+            return sub, kind, None
+        if key_spec[0] == "red":
+            key = self.red_fp()
+        elif key_spec[0] == "prologue":
+            fp = self.prologue_fp()
+            key = (fp, key_spec[1]) if fp is not None else None
+        else:
+            fp = self.compute_fp()
+            key = (fp, key_spec[1]) if fp is not None else None
+        return sub, kind, key
