@@ -12,10 +12,9 @@ from mu.dim import Var
 from mu.dtype import dtypes
 from mu.kernel_ir import (
     KernelBuffer,
-    MatmulKernel,
+    Matmul,
     UnsupportedKernel,
     build_kernel,
-    build_matmul,
     contiguous_strides,
 )
 from mu.scheduler import Scheduler
@@ -58,13 +57,13 @@ def test_kernel_buffer_dtype_property():
     assert kb.dtype is dtypes.float32
 
 
-def test_matmul_kernel_shape_properties():
+def test_matmul_descriptor_dimensions():
     from mu.storage import Buffer
 
     kb = KernelBuffer(Buffer(bytearray(16), dtypes.float32), (2, 2), (2, 1), 0)
-    k = MatmulKernel(4, 5, 3, kb, kb, dtypes.float32, batch_shape=(2, 7))
-    assert k.out_shape == (2, 7, 4, 5)
-    assert k.out_numel == 2 * 7 * 4 * 5
+    mm = Matmul(4, 5, 3, kb, kb, batch_shape=(2, 7))
+    assert (mm.m, mm.n, mm.k) == (4, 5, 3)
+    assert mm.batch_shape == (2, 7)
 
 
 def test_symbolic_shape_rejected_by_build_kernel():
@@ -114,24 +113,24 @@ def test_build_kernel_basic():
     assert len(k.ops) == 2
 
 
-def test_build_matmul_rejects_rank_lt_2():
+def test_matmul_rejects_rank_lt_2():
     a = Tensor([1.0, 2.0])
     b = Tensor([[1.0], [2.0]])
     with pytest.raises(ValueError, match="rank"):
         a.matmul(b)
 
 
-def test_build_matmul_rejects_scalar_operand():
+def test_build_kernel_matmul_rejects_non_buffer_operand():
     node = Tensor([[1.0]]).matmul(Tensor([[1.0]])).node
-    with pytest.raises(UnsupportedKernel, match="scalar"):
-        build_matmul([node], node, lambda n: ("lit", 2.0, "float", 32))
+    with pytest.raises(UnsupportedKernel, match="buffer"):
+        build_kernel([node], node, lambda n: ("lit", 2.0, "float", 32))
 
 
-def test_build_matmul_aliased_operand():
+def test_build_kernel_matmul_aliased_operand():
     a = Tensor([[1.0, 2.0], [3.0, 4.0]])
     t = a.matmul(a)
-    k = build_matmul(_group(t), t.node, _buf)
-    assert k.a is k.b
+    k = build_kernel(_group(t), t.node, _buf)
+    assert k.matmul.a is k.matmul.b
 
 
 def test_build_kernel_axes_mismatch_is_value_error():

@@ -1,8 +1,7 @@
-"""Stage 2 S2.1: unified matmul metadata matches the per-kind builder."""
+"""Stage 2: unified matmul stage metadata and invariants."""
 
 import pytest
 
-from mu.backends.c.lower import _kernel_inputs
 from mu.dtype import dtypes
 from mu.executor.interpreter import Executor
 from mu.executor.plan import Planner
@@ -12,7 +11,6 @@ from mu.kernel_ir import (
     Reduce,
     UnsupportedKernel,
     build_kernel,
-    build_matmul,
 )
 from mu.scheduler import Scheduler
 from mu.stitch import Op, Stitch
@@ -37,88 +35,80 @@ def _resolve(stitch):
     return resolve
 
 
-def _assert_operand(got, want):
-    assert got.shape == want.shape
-    assert got.strides == want.strides
-    assert got.offset == want.offset
-    assert got.buffer.dtype is want.buffer.dtype
-
-
-def _assert_inputs(new, old):
-    old_inputs = _kernel_inputs(old)
-    assert len(new.inputs) == len(old_inputs)
-    for got, want in zip(new.inputs, old_inputs):
-        _assert_operand(got, want)
-
-
 CASES = [
-    ("plain", lambda: Tensor.randn(2, 2).matmul(Tensor.randn(2, 2))),
-    ("batched", lambda: Tensor.randn(2, 3, 4).matmul(Tensor.randn(2, 4, 5))),
-    ("alias", lambda: (lambda x: x.matmul(x))(Tensor.randn(2, 2))),
+    ("plain", lambda: Tensor.randn(2, 2).matmul(Tensor.randn(2, 2)), None, False),
+    (
+        "batched",
+        lambda: Tensor.randn(2, 3, 4).matmul(Tensor.randn(2, 4, 5)),
+        None,
+        False,
+    ),
+    ("alias", lambda: (lambda x: x.matmul(x))(Tensor.randn(2, 2)), None, False),
     (
         "int",
         lambda: Tensor([[1, 2], [3, 4]]).matmul(Tensor([[5, 6], [7, 8]])),
+        None,
+        False,
     ),
     (
         "prologue_a",
         lambda: (Tensor.randn(2, 2) * 2.0).matmul(Tensor.randn(2, 2)),
+        "a",
+        False,
     ),
     (
         "prologue_b",
         lambda: Tensor.randn(2, 2).matmul(Tensor.randn(2, 2) + 1.0),
+        "b",
+        False,
     ),
     (
         "epilogue",
         lambda: Tensor.randn(2, 2).matmul(Tensor.randn(2, 2)) * 2.0 + 1.0,
+        None,
+        True,
     ),
     (
         "prologue_epilogue",
         lambda: (Tensor.randn(2, 2) * 2.0).matmul(Tensor.randn(2, 2)) * 3.0,
+        "a",
+        True,
     ),
     (
         "transposed_a",
         lambda: Tensor.randn(2, 3).permute(1, 0).matmul(Tensor.randn(2, 4)),
+        None,
+        False,
     ),
 ]
 
 
-@pytest.mark.parametrize("name,make", CASES)
-def test_unified_matmul_matches_per_kind_builder(name, make):
+@pytest.mark.parametrize("name,make,side,has_epilogue", CASES)
+def test_unified_matmul_metadata(name, make, side, has_epilogue):
     t = make()
     stitch, compute = _case(t)
-    resolve = _resolve(stitch)
-    old = build_matmul(compute, t.node, resolve)
-    new = build_kernel(compute, t.node, resolve)
-
-    mm = new.matmul
+    kernel = build_kernel(compute, t.node, _resolve(stitch))
+    mm = kernel.matmul
     assert mm is not None
-    assert (mm.m, mm.n, mm.k) == (old.m, old.n, old.k)
-    assert mm.batch_shape == tuple(old.batch_shape)
-    assert new.out_shape == old.out_shape
-    assert new.out_dtype is old.out_dtype
-    assert mm.a_index == old.a_param
-    assert mm.b_index == old.b_param
-    assert mm.prologue_side == old.prologue_side
-    _assert_operand(mm.a, old.a)
-    _assert_operand(mm.b, old.b)
-    assert (mm.a is mm.b) == (old.a is old.b)
 
-    if old.prologue is None:
-        assert mm.prologue is None
-    else:
-        assert mm.prologue.ops == old.prologue.ops
-        assert mm.prologue.out_ref == old.prologue.out_ref
-
-    if old.epilogue is None:
-        assert new.epilogue is None
-    else:
-        assert new.epilogue.ops == old.epilogue.ops
-        assert new.epilogue.out_ref == old.epilogue.out_ref
-
-    _assert_inputs(new, old)
-    assert new.schedule.variant == "tuned"
-    assert new.schedule.tiles == (16, 16, 16)
-    assert new.schedule.nthreads == 1
+    assert mm.prologue_side == side
+    assert (mm.prologue is not None) == (side is not None)
+    assert (kernel.epilogue is not None) == has_epilogue
+    assert mm.a.shape[-1] == mm.b.shape[-2] == mm.k
+    assert mm.m == mm.a.shape[-2]
+    assert mm.n == mm.b.shape[-1]
+    assert mm.batch_shape == mm.a.shape[:-2] == mm.b.shape[:-2]
+    assert kernel.out_shape == tuple(mm.batch_shape) + (mm.m, mm.n)
+    assert kernel.out_dtype is t.node.dtype
+    assert (mm.a_index is None) == (side == "a")
+    assert (mm.b_index is None) == (side == "b")
+    assert (mm.a is mm.b) == (name == "alias")
+    if name == "alias":
+        assert mm.a_index == mm.b_index
+    assert kernel.inputs
+    assert kernel.schedule.variant == "tuned"
+    assert kernel.schedule.tiles == (16, 16, 16)
+    assert kernel.schedule.nthreads == 1
 
 
 def test_both_side_prologues_stay_split():

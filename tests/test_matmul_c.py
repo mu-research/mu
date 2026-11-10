@@ -6,7 +6,7 @@ import pytest
 from mu.backends.c import tune
 from mu.backends.c.lower import lower
 from mu.executor.interpreter import Executor
-from mu.kernel_ir import UnsupportedKernel, build_kernel, build_matmul
+from mu.kernel_ir import UnsupportedKernel, build_kernel
 from mu.scheduler import Scheduler
 from mu.stitch import Op, Stitch
 from mu.storage import Handle
@@ -99,18 +99,18 @@ def test_matmul_bool_falls_back_to_interp():
     assert out.data == [1, 1, 0, 0]
 
 
-def test_build_matmul_rejects():
+def test_build_kernel_matmul_rejects():
     from mu.dim import Var
 
     a = Tensor([[1.0, 2.0]])
     b = Tensor([[1.0], [2.0]])
     stitch = Stitch((a.matmul(b)).node)
     (node,) = [n for n in stitch.topo_sort() if n.op is Op.MATMUL]
-    with pytest.raises(UnsupportedKernel, match="exactly one"):
-        build_matmul([], node, lambda n: None)
+    with pytest.raises(ValueError, match="terminal"):
+        build_kernel([], node, lambda n: None)
     bv = Var("B")
     with pytest.raises(UnsupportedKernel, match="symbolic"):
-        build_matmul(
+        build_kernel(
             [node],
             node,
             lambda n: ("buf", None, (bv, 1), (1, 1), 0),

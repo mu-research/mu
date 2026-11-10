@@ -9,7 +9,7 @@ from mu.device import CpuAllocator
 from mu.kernel_ir import MATMUL_DEFAULT_TILES, MatmulSchedule
 
 from . import runtime
-from .lower import _kernel_inputs, lower
+from .lower import lower
 
 _MATMUL_TILE_CHOICES = ((16, 16, 16), (32, 32, 32), (64, 64, 32))
 _MATMUL_DEFAULT_TILES = MATMUL_DEFAULT_TILES
@@ -30,16 +30,12 @@ _IS_DARWIN: bool = sys.platform == "darwin"
 
 
 def _matmul_dims(kernel):
-    mm = getattr(kernel, "matmul", None)
-    if mm is not None:
-        return mm.m, mm.n, mm.k, mm.batch_shape
-    return kernel.m, kernel.n, kernel.k, kernel.batch_shape
+    mm = kernel.matmul
+    return mm.m, mm.n, mm.k, mm.batch_shape
 
 
 def _kernel_buffers(kernel):
-    if getattr(kernel, "matmul", None) is not None:
-        return [b.buffer for b in kernel.inputs]
-    return [b.buffer for b in _kernel_inputs(kernel)]
+    return [b.buffer for b in kernel.inputs]
 
 
 def _matmul_thread_count(kernel) -> int:

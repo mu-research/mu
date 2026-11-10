@@ -136,7 +136,7 @@ def test_prologue_threaded_matches_serial():
 
 
 def test_both_sides_build_rejected():
-    from mu.kernel_ir import build_matmul as bm
+    from mu.kernel_ir import build_kernel
 
     rng = np.random.default_rng(8)
     a = rng.standard_normal((2, 2))
@@ -145,7 +145,7 @@ def test_both_sides_build_rejected():
     stitch = Stitch(ta.node)
     compute = list(stitch.topo_sort())
     with pytest.raises(UnsupportedKernel):
-        bm(
+        build_kernel(
             compute,
             ta.node,
             lambda n: (_ for _ in ()).throw(AssertionError("unreachable")),

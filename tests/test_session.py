@@ -12,10 +12,10 @@ import pytest
 from mu.backends import NeedsTuning
 from mu.backends.c import plan as c_plan
 from mu.backends.c import tune
-from mu.backends.c.lower import lower, lower_matmul
+from mu.backends.c.lower import lower
 from mu.executor.interpreter import Executor, ReplayCache
 from mu.executor.plan import Planner
-from mu.kernel_ir import UnsupportedKernel, build_kernel, build_matmul
+from mu.kernel_ir import UnsupportedKernel, build_kernel
 from mu.scheduler import Scheduler
 from mu.stitch import FAMILY, Op, Stitch
 from mu.tensor.core import Tensor
@@ -71,15 +71,11 @@ def test_session_source_identity_with_legacy():
         sums = [n for n in compute if n.op is Op.SUM]
         if len(compute) == 1 and compute[0].op is Op.MATMUL:
             got, planned_src = c_plan.plan_group(compute, compute[0], plan_resolve)
-            legacy_kernel = build_matmul(compute, compute[0], resolve)
-            assert planned_src == lower_matmul(legacy_kernel, (16, 16, 16))
-            mm = got.matmul
-            assert (mm.m, mm.n, mm.k) == (
-                legacy_kernel.m,
-                legacy_kernel.n,
-                legacy_kernel.k,
-            )
-            assert tuple(mm.a.strides) == tuple(legacy_kernel.a.strides)
+            built = build_kernel(compute, compute[0], resolve)
+            assert planned_src == lower(built)
+            mm, bm = got.matmul, built.matmul
+            assert (mm.m, mm.n, mm.k) == (bm.m, bm.n, bm.k)
+            assert tuple(mm.a.strides) == tuple(bm.a.strides)
         elif len(sums) == 1 and all(
             FAMILY.get(n.op) == "elementwise" or n is sums[0] for n in compute
         ):

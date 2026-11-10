@@ -4,11 +4,11 @@ import sys
 
 import pytest
 
-from mu.backends.c.lower import lower, lower_matmul
+from mu.backends.c.lower import lower
 from mu.backends.c.runtime import CompiledKernel, compile_source
 from mu.executor.interpreter import Executor
 from mu.executor.plan import Planner
-from mu.kernel_ir import UnsupportedKernel, build_kernel, build_matmul
+from mu.kernel_ir import UnsupportedKernel, build_kernel
 from mu.scheduler import Scheduler
 from mu.stitch import FAMILY, Op, Stitch
 from mu.storage import Handle
@@ -102,16 +102,6 @@ def _run(kernel, buffers, variant):
     kernel.schedule.variant = variant
     compiled = CompiledKernel(kernel, compile_source(lower(kernel)))
     return compiled.run(buffers).to_list()
-
-
-@pytest.mark.parametrize("name,make", CASES)
-def test_tuned_source_matches_the_old_emitter(name, make):
-    t = make()
-    stitch, compute = _case(t)
-    resolve = _planned_resolve(stitch)
-    old = build_matmul(compute, t.node, resolve)
-    new = build_kernel(compute, t.node, resolve)
-    assert lower(new) == lower_matmul(old, (16, 16, 16))
 
 
 @pytest.mark.parametrize("name,make", CASES)
