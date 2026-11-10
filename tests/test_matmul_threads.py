@@ -1,12 +1,14 @@
 """R4 GCD threading: thresholding and bit-identical results."""
 
 import os
+import sys
 
 import numpy as np
 import pytest
 
-from mu.backends.c.runtime import compile_group
+from mu.backends.c import tune
 from mu.executor.interpreter import Executor
+from mu.kernel_ir import build_kernel
 from mu.scheduler import Scheduler
 from mu.stitch import Op, Stitch
 from mu.storage import Handle
@@ -15,6 +17,7 @@ from mu.tensor.core import Tensor
 
 def _run(t, threads):
     os.environ["MU_THREADS"] = str(threads)
+    os.environ["MU_THREAD_MIN_WORK"] = "1"
     stitch = Stitch(t.node)
     ex = Executor(stitch)
     out = ex.run_candidates(Scheduler(stitch).schedule(), backend="c")
@@ -50,13 +53,40 @@ def test_small_stays_serial():
             values[n] = Handle(node=n, shape=n.shape, dtype=n.dtype, buffer=n.value)
         elif n.op is Op.CONST:
             values[n] = n.value
-    cc = compile_group(
+    os.environ.pop("MU_THREAD_MIN_WORK", None)
+    kernel = build_kernel(
         groups[0].nodes,
         t.node,
         lambda n: ex._resolve_for_kernel(n, values),
     )
+    cc = tune.compile_matmul_kernel(kernel)
     # Small work is below the 8M MAC default, so the schedule stays serial.
     assert cc.kernel.schedule.nthreads == 1
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="threaded matmul is Darwin-only")
+def test_large_uses_threads():
+    os.environ["MU_THREADS"] = "4"
+    os.environ["MU_THREAD_MIN_WORK"] = "1"
+    a = np.ones((128, 256)).tolist()
+    b = np.ones((256, 128)).tolist()
+    t = Tensor(a).matmul(Tensor(b))
+    stitch = Stitch(t.node)
+    groups = Scheduler(stitch).schedule()
+    ex = Executor(stitch)
+    values = {}
+    for n in stitch.topo_sort():
+        if n.op is Op.INPUT:
+            values[n] = Handle(node=n, shape=n.shape, dtype=n.dtype, buffer=n.value)
+        elif n.op is Op.CONST:
+            values[n] = n.value
+    kernel = build_kernel(
+        groups[0].nodes,
+        t.node,
+        lambda n: ex._resolve_for_kernel(n, values),
+    )
+    cc = tune.compile_matmul_kernel(kernel)
+    assert cc.kernel.schedule.nthreads > 1
 
 
 def test_threaded_matches_serial_no_batch():
