@@ -59,16 +59,7 @@ class CompileSession:
         for key, kind, plan in pending:
             func = funcs[by_source[plan["source"]]]
             cc: Any
-            if kind == "matmul":
-                cc = self.backend.build_matmul(
-                    plan["kernel"],
-                    lib,
-                    plan["tiles"],
-                    func=func,
-                    in_dtypes=plan.get("in_dtypes"),
-                )
-                self.backend.cache_matmul(plan["cache_key"], cc)
-            elif kind == "kernel":
+            if kind == "kernel":
                 cc = self.backend.build_fused(plan["kernel"], lib, func=func)
             elif kind == "pad":
                 cc = self.backend.build_pad(plan["kernel"], lib, func=func)

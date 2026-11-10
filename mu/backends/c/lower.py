@@ -91,8 +91,8 @@ def _chain_key(chain, *head):
 def _prologue_key(kernel):
     """Hashable identity of a matmul prologue (`None` when absent).
 
-    Part of the `_MATMUL_CACHE` key: same (m, n, k, strides) with different
-    prologues must not share a compiled artifact. `out_shape` here is the
+    Used by the threaded symbol suffix: same (m, n, k, strides) with different
+    prologues must not share worker/context names. `out_shape` here is the
     operand shape the prologue produces.
     """
     pro = kernel.prologue
@@ -104,8 +104,8 @@ def _prologue_key(kernel):
 def _epilogue_key(kernel):
     """Hashable identity of a matmul epilogue (`None` when absent).
 
-    Part of the `_MATMUL_CACHE` key: same (m, n, k, strides) with different
-    epilogues must not share a compiled artifact.
+    Used by the threaded symbol suffix: same (m, n, k, strides) with different
+    epilogues must not share worker/context names.
     """
     epi = kernel.epilogue
     if epi is None:
@@ -438,11 +438,10 @@ def _lower_reduction(kernel):
 
 
 def _thread_suffix(kernel, tiles, nthreads) -> str:
-    """Deterministic C identifier suffix per matmul variant.
+    """Deterministic C identifier suffix per threaded matmul variant.
 
-    Hash of the full cache identity (shape, strides, epilogue, tiles,
-    threads) so bundled kernels never collide and identical kernels share
-    one artifact.
+    Hash of the variant identity (shape, strides, epilogue, tiles, threads) so
+    bundled threaded kernels never collide on worker/context names.
     """
     epi = _epilogue_key(kernel)
     pro = _prologue_key(kernel)

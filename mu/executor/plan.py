@@ -175,20 +175,12 @@ class Planner:
                             continue
                         if mkey in session.compiled or mkey in session.plans:
                             continue
-                        if t is final:
-                            plan = self.ex.backend.plan_matmul(compute, final, resolve)
-                            if "cached" in plan:
-                                session.compiled[mkey] = plan["cached"]
-                            else:
-                                session.plans[mkey] = ("matmul", plan)
-                        else:
-                            kernel, source = self.ex.backend.plan_group(
-                                prologue, t, resolve
-                            )
-                            session.plans[mkey] = (
-                                "kernel",
-                                {"kernel": kernel, "source": source},
-                            )
+                        sub = compute if t is final else prologue
+                        kernel, source = self.ex.backend.plan_group(sub, t, resolve)
+                        session.plans[mkey] = (
+                            "kernel",
+                            {"kernel": kernel, "source": source},
+                        )
                 elif len(compute) == 1 and compute[0].op is Op.PAD:
                     terminals = self.ex._group_terminals(
                         candidate, compute, consumers, keep

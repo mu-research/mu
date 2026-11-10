@@ -153,7 +153,7 @@ runtime.compile_source = timed_cs  # type: ignore[misc]
 subprocess.run = timed_run
 ctypes.CDLL = timed_cdll  # type: ignore[misc, assignment]
 runtime.compile_group = wrap(runtime, "compile_group", "kernel")
-tune.compile_matmul_auto = wrap(tune, "compile_matmul_auto", "matmul")
+tune.compile_matmul_kernel = wrap(tune, "compile_matmul_kernel", "matmul")
 
 orig_bundle = runtime.bundle_and_load
 bundle_sources_per_call: list = []

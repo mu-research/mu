@@ -5,16 +5,16 @@ import os
 import numpy as np
 import pytest
 
-from mu.backends.c import tune
+from mu.backends.c.runtime import compile_group
 from mu.executor.interpreter import Executor
 from mu.scheduler import Scheduler
-from mu.stitch import Stitch
+from mu.stitch import Op, Stitch
+from mu.storage import Handle
 from mu.tensor.core import Tensor
 
 
 def _run(t, threads):
     os.environ["MU_THREADS"] = str(threads)
-    tune._MATMUL_CACHE.clear()
     stitch = Stitch(t.node)
     ex = Executor(stitch)
     out = ex.run_candidates(Scheduler(stitch).schedule(), backend="c")
@@ -34,25 +34,29 @@ def _restore_threads():
         os.environ.pop("MU_THREAD_MIN_WORK", None)
     else:
         os.environ["MU_THREAD_MIN_WORK"] = old_w
-    tune._MATMUL_CACHE.clear()
 
 
 def test_small_stays_serial():
-    import sys
-
     a = np.ones((2, 3, 4)).tolist()
     b = np.ones((2, 4, 5)).tolist()
     os.environ["MU_THREADS"] = "4"
-    tune._MATMUL_CACHE.clear()
     t = Tensor(a).matmul(Tensor(b))
     stitch = Stitch(t.node)
+    groups = Scheduler(stitch).schedule()
     ex = Executor(stitch)
-    ex.run_candidates(Scheduler(stitch).schedule(), backend="c")
-    if sys.platform == "darwin":
-        assert ex.stats["c_launches"] == 1
-        # Small work is below the 8M MAC default, so source has no dispatch.
-        key = next(iter(tune._MATMUL_CACHE))
-        assert key[-2] == 1  # nthreads; in_dtypes is the last key element
+    values = {}
+    for n in stitch.topo_sort():
+        if n.op is Op.INPUT:
+            values[n] = Handle(node=n, shape=n.shape, dtype=n.dtype, buffer=n.value)
+        elif n.op is Op.CONST:
+            values[n] = n.value
+    cc = compile_group(
+        groups[0].nodes,
+        t.node,
+        lambda n: ex._resolve_for_kernel(n, values),
+    )
+    # Small work is below the 8M MAC default, so the schedule stays serial.
+    assert cc.kernel.schedule.nthreads == 1
 
 
 def test_threaded_matches_serial_no_batch():

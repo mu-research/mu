@@ -5,7 +5,6 @@ from typing import Any
 
 from mu.device import CpuAllocator, CpuDevice
 from mu.kernel_ir import (
-    UnsupportedKernel,
     bound_input_nodes as _bound_input_nodes,
     build_kernel,
     build_pad,
@@ -37,22 +36,6 @@ def bound_input_nodes(compute):
     runtime binding cannot drift.
     """
     return _bound_input_nodes(compute)
-
-
-def _bound_input_dtypes(compute, resolve_input):
-    """Dtype (kind, bits) per bound buffer, in `bound_input_nodes` order.
-
-    Lets `CompiledMatmul` type its C params exactly as `_bind_buffers`
-    will bind them — including epilogue inputs that coincide with (a, b),
-    which bind once. CONST nodes are skipped on both sides.
-    """
-    dts = []
-    for n in bound_input_nodes(compute):
-        r = resolve_input(n)
-        if r[0] != "buf":
-            raise UnsupportedKernel(f"cannot bind non-buffer input {n!r}")
-        dts.append((r[1].dtype.kind, r[1].dtype.bits))
-    return dts
 
 
 def _run_into(label, fn, out_t, in_ts, out_buffer, out_numel, out_dtype, buffers):
@@ -136,12 +119,16 @@ class CompiledKernel:
         )
 
 
+def compile_kernel(kernel, allocator: CpuAllocator | None = None):
+    """Compile one planned kernel into a `CompiledKernel`."""
+    return CompiledKernel(kernel, compile_source(lower(kernel)), allocator=allocator)
+
+
 def compile_group(
     nodes, terminal, resolve_input, allocator: CpuAllocator | None = None
 ):
-    """Compile a fused or reduction group through one kernel and runtime class."""
-    kernel = build_kernel(list(nodes), terminal, resolve_input)
-    return CompiledKernel(kernel, compile_source(lower(kernel)), allocator=allocator)
+    """Compile a fused, reduction, or matmul group through one kernel class."""
+    return compile_kernel(build_kernel(list(nodes), terminal, resolve_input), allocator)
 
 
 class CompiledCopy:
@@ -269,56 +256,3 @@ def compile_copy(view, allocator: CpuAllocator | None = None):
     cc = CompiledCopy(in_shape, in_dtype, in_dtype, compile_source(source), allocator)
     _COPY_CACHE[key] = cc
     return cc
-
-
-class CompiledMatmul:
-    def __init__(
-        self,
-        kernel,
-        lib,
-        tiles,
-        func="kernel",
-        allocator: CpuAllocator | None = None,
-        in_dtypes=None,
-    ):
-        self.kernel = kernel
-        self.lib = lib
-        self.tiles = tuple(tiles)
-        self._allocator = allocator or _DEVICE.allocator
-        out_t: Any = _CTYPES[(kernel.out_dtype.kind, kernel.out_dtype.bits)]
-        if in_dtypes is None:
-            in_dtypes = [
-                (kernel.a.buffer.dtype.kind, kernel.a.buffer.dtype.bits),
-                (kernel.b.buffer.dtype.kind, kernel.b.buffer.dtype.bits),
-            ]
-        in_ts: list[Any] = [_CTYPES[d] for d in in_dtypes]
-        self._out_t = out_t
-        self._in_ts = in_ts
-        self._fn = getattr(lib, func)
-        self._fn.argtypes = [ctypes.POINTER(out_t)] + [ctypes.POINTER(t) for t in in_ts]
-        self._fn.restype = None
-
-    def run(self, buffers):
-        return _run_compiled(
-            "matmul",
-            self._fn,
-            self._out_t,
-            self._in_ts,
-            buffers,
-            self.kernel.out_numel,
-            self.kernel.out_dtype,
-            self._allocator,
-        )
-
-    def run_into(self, out_buffer, buffers):
-        """Write into `out_buffer` (a slot) instead of allocating."""
-        return _run_into(
-            "matmul",
-            self._fn,
-            self._out_t,
-            self._in_ts,
-            out_buffer,
-            self.kernel.out_numel,
-            self.kernel.out_dtype,
-            buffers,
-        )

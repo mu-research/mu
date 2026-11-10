@@ -297,7 +297,7 @@ class Executor:
                             replay.plans[key] = cc
                             replay.misses += 1
                     elif t is final:
-                        cc = self.backend.compile_matmul_auto(
+                        cc = self.backend.compile_group(
                             compute,
                             final,
                             lambda n: self._resolve_for_kernel(n, values),
@@ -496,8 +496,11 @@ class Executor:
         self.stats["c_launches"] += 1
         self.stats["allocs"] += 1
         self.stats["bytes_written"] += out.nbytes
+        out_numel = 1
+        for d in kernel.out_shape:
+            out_numel *= d
         self.stats["bytes_read"] += (
-            kernel.out_numel * kernel.k * sum(b.dtype.itemsize for b in buffers)
+            out_numel * kernel.matmul.k * sum(b.dtype.itemsize for b in buffers)
         )
         return Handle(
             node=terminal, shape=terminal.shape, dtype=terminal.dtype, buffer=out

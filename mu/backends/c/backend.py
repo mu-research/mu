@@ -5,6 +5,8 @@ diagnostic monkeypatching — e.g. `bench/cold_breakdown.py` timing
 `runtime.compile_group` — still reaches the implementation.
 """
 
+from mu.kernel_ir import build_kernel
+
 from . import plan, runtime, tune
 
 
@@ -17,40 +19,23 @@ class CBackend:
     def build_fused(self, kernel, lib, func="kernel", allocator=None):
         return runtime.CompiledKernel(kernel, lib, func=func, allocator=allocator)
 
-    def build_matmul(
-        self, kernel, lib, tiles, func="kernel", allocator=None, in_dtypes=None
-    ):
-        return runtime.CompiledMatmul(
-            kernel, lib, tiles, func=func, allocator=allocator, in_dtypes=in_dtypes
-        )
-
     def build_pad(self, kernel, lib, func="kernel", allocator=None):
         return runtime.CompiledPad(kernel, lib, func=func, allocator=allocator)
-
-    def cache_matmul(self, key, compiled):
-        tune.cache_matmul(key, compiled)
 
     def compile_copy(self, view):
         return runtime.compile_copy(view)
 
     def compile_group(self, nodes, terminal, resolve_input, allocator=None):
-        return runtime.compile_group(
-            nodes, terminal, resolve_input, allocator=allocator
-        )
-
-    def compile_matmul_auto(self, nodes, terminal, resolve_input, allocator=None):
-        return tune.compile_matmul_auto(
-            nodes, terminal, resolve_input, allocator=allocator
-        )
+        kernel = build_kernel(list(nodes), terminal, resolve_input)
+        if kernel.matmul is not None:
+            return tune.compile_matmul_kernel(kernel, allocator=allocator)
+        return runtime.compile_kernel(kernel, allocator=allocator)
 
     def compile_pad(self, nodes, terminal, resolve_input, allocator=None):
         return runtime.compile_pad(nodes, terminal, resolve_input, allocator=allocator)
 
     def plan_group(self, nodes, terminal, resolve_input):
         return plan.plan_group(nodes, terminal, resolve_input)
-
-    def plan_matmul(self, nodes, terminal, resolve_input):
-        return tune.plan_matmul(nodes, terminal, resolve_input)
 
     def plan_pad(self, nodes, terminal, resolve_input):
         return plan.plan_pad(nodes, terminal, resolve_input)

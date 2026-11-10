@@ -1,15 +1,15 @@
 """Phase 6 (matmul hot path): tiled C matmul vs interpreter vs NumPy."""
 
-from contextlib import contextmanager
-
 import numpy as np
 import pytest
 
 from mu.backends.c import tune
+from mu.backends.c.lower import lower
 from mu.executor.interpreter import Executor
-from mu.kernel_ir import UnsupportedKernel, build_matmul
+from mu.kernel_ir import UnsupportedKernel, build_kernel, build_matmul
 from mu.scheduler import Scheduler
 from mu.stitch import Op, Stitch
+from mu.storage import Handle
 from mu.tensor.core import Tensor
 
 
@@ -117,20 +117,23 @@ def test_build_matmul_rejects():
         )
 
 
-def test_tune_cache_reuses_winner():
-    from mu.backends.c.tune import _MATMUL_CACHE
-
+def test_tile_choice_is_cached():
     a = Tensor([[1.0, 2.0], [3.0, 4.0]])
     b = Tensor([[5.0, 6.0], [7.0, 8.0]])
     stitch = Stitch((a.matmul(b)).node)
     groups = Scheduler(stitch).schedule()
     ex = Executor(stitch)
-    before = len(_MATMUL_CACHE)
-    ex.run_candidates(groups, backend="c")
-    mid = len(_MATMUL_CACHE)
-    assert mid >= before
-    ex.run_candidates(groups, backend="c")
-    assert len(_MATMUL_CACHE) == mid
+    shape_key = (2, 2, 2, "float", 32)
+    tune._TILE_CHOICE_CACHE.pop(shape_key, None)
+    tune._MATMUL_TUNE_LOG.pop(shape_key, None)
+    try:
+        ex.run_candidates(groups, backend="c")
+        first = tune._TILE_CHOICE_CACHE[shape_key]
+        ex.run_candidates(groups, backend="c")
+        assert tune._TILE_CHOICE_CACHE[shape_key] == first
+    finally:
+        tune._TILE_CHOICE_CACHE.pop(shape_key, None)
+        tune._MATMUL_TUNE_LOG.pop(shape_key, None)
 
 
 def test_w2_end_to_end_compiled():
@@ -158,8 +161,6 @@ def _large_pair(m, n, k, seed):
 def _pop_tune_keys(shape_key):
     tune._TILE_CHOICE_CACHE.pop(shape_key, None)
     tune._MATMUL_TUNE_LOG.pop(shape_key, None)
-    for key in [k for k in tune._MATMUL_CACHE if k[:5] == shape_key]:
-        del tune._MATMUL_CACHE[key]
 
 
 def test_default_tiles_when_tuning_disabled(monkeypatch):
@@ -190,17 +191,6 @@ def test_tuning_runs_when_opted_in(monkeypatch):
         _pop_tune_keys(shape_key)
 
 
-@contextmanager
-def _isolated_matmul_cache():
-    saved = dict(tune._MATMUL_CACHE)
-    tune._MATMUL_CACHE.clear()
-    try:
-        yield
-    finally:
-        tune._MATMUL_CACHE.clear()
-        tune._MATMUL_CACHE.update(saved)
-
-
 def _bool_float_pair():
     rng = np.random.default_rng(7)
     a = (rng.random((4, 4)) < 0.5).tolist()
@@ -208,24 +198,33 @@ def _bool_float_pair():
     return np.asarray(a, dtype=np.float64), np.asarray(b, dtype=np.float64)
 
 
-def test_matmul_cache_separates_input_dtypes_float_first():
-    with _isolated_matmul_cache():
-        a_f, b_f = _bool_float_pair()
-        out_f, _ = realize_c(Tensor(b_f.tolist()).matmul(Tensor(b_f.tolist())))
-        assert_close(out_f, b_f @ b_f)
-        out_b, ex = realize_c(
-            Tensor(a_f.astype(bool).tolist()).matmul(Tensor(b_f.tolist()))
-        )
-        assert_close(out_b, a_f.astype(bool).astype(np.float64) @ b_f)
-        assert ex.stats["c_launches"] == 1
+def _matmul_source(t):
+    stitch = Stitch(t.node)
+    groups = Scheduler(stitch).schedule()
+    ex = Executor(stitch)
+    values = {}
+    for n in stitch.topo_sort():
+        if n.op is Op.INPUT:
+            values[n] = Handle(node=n, shape=n.shape, dtype=n.dtype, buffer=n.value)
+        elif n.op is Op.CONST:
+            values[n] = n.value
+    compute = [n for n in groups[0].nodes if n.op not in (Op.INPUT, Op.CONST)]
+    kernel = build_kernel(compute, t.node, lambda n: ex._resolve_for_kernel(n, values))
+    return lower(kernel)
 
 
-def test_matmul_cache_separates_input_dtypes_bool_first():
-    with _isolated_matmul_cache():
-        a_f, b_f = _bool_float_pair()
-        out_b, _ = realize_c(
-            Tensor(a_f.astype(bool).tolist()).matmul(Tensor(b_f.tolist()))
-        )
-        assert_close(out_b, a_f.astype(bool).astype(np.float64) @ b_f)
-        out_f, _ = realize_c(Tensor(b_f.tolist()).matmul(Tensor(b_f.tolist())))
-        assert_close(out_f, b_f @ b_f)
+def test_bool_and_float_matmul_lower_differently():
+    a_f, b_f = _bool_float_pair()
+    bool_src = _matmul_source(
+        Tensor(a_f.astype(bool).tolist()).matmul(Tensor(b_f.tolist()))
+    )
+    float_src = _matmul_source(Tensor(b_f.tolist()).matmul(Tensor(b_f.tolist())))
+    assert bool_src != float_src
+
+    out_b, ex = realize_c(
+        Tensor(a_f.astype(bool).tolist()).matmul(Tensor(b_f.tolist()))
+    )
+    assert_close(out_b, a_f.astype(bool).astype(np.float64) @ b_f)
+    assert ex.stats["c_launches"] == 1
+    out_f, _ = realize_c(Tensor(b_f.tolist()).matmul(Tensor(b_f.tolist())))
+    assert_close(out_f, b_f @ b_f)
