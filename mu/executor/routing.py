@@ -1,11 +1,11 @@
 """Group routing shared by the executor and the planner.
 
 One classification decides which sub-group a terminal compiles from: the whole
-fused group, a reduction's prologue, or the reduction output. Keeping it here
-is what stops the execute and plan paths from drifting.
+fused group, a reduction's prologue/output, or a matmul's prologue/final.
+Keeping it here is what stops the execute and plan paths from drifting.
 """
 
-from mu.kernel_ir import split_reduction_group
+from mu.kernel_ir import UnsupportedKernel, split_matmul_group, split_reduction_group
 from mu.stitch import FAMILY
 
 
@@ -21,15 +21,39 @@ class ReductionRoute:
         self.red_compute = prologue + [red]
 
 
-def route_group(compute):
-    """Return a `ReductionRoute` for a reduction group, else None.
+class MatmulRoute:
+    """A matmul group split into its prologue and final sub-groups."""
 
-    A reduction group holds exactly one reduction and only elementwise nodes
-    besides it. Heavy groups are handled by the matmul path; anything else is
-    a fused group.
+    __slots__ = ("node", "prologue", "pro_set")
+
+    def __init__(self, node, prologue):
+        self.node = node
+        self.prologue = prologue
+        self.pro_set = set(prologue)
+
+
+def route_group(compute):
+    """Classify one scheduled group: MatmulRoute, ReductionRoute, or None.
+
+    Matmul groups hold exactly one heavy node and only elementwise nodes
+    besides it; a both-side or unattached prologue returns None so the caller
+    falls back. Reduction groups hold exactly one reduction and only
+    elementwise nodes besides it; anything else is a fused group.
     """
-    if any(FAMILY.get(n.op) == "heavy" for n in compute):
-        return None
+    heavies = [n for n in compute if FAMILY.get(n.op) == "heavy"]
+    if heavies:
+        if len(heavies) != 1 or any(
+            FAMILY.get(n.op) not in ("heavy", "elementwise") for n in compute
+        ):
+            return None
+        try:
+            pro_a, pro_b, _ = split_matmul_group(compute, heavies[0])
+        except UnsupportedKernel:
+            return None
+        if pro_a and pro_b:
+            return None
+        return MatmulRoute(heavies[0], pro_a + pro_b)
+
     sums = [n for n in compute if FAMILY.get(n.op) == "reduction"]
     if not sums:
         return None
@@ -44,11 +68,16 @@ def route_group(compute):
 def terminal_route(route, compute, terminal, pos, pos_pro):
     """Return (sub_compute, kind, key_spec) for one terminal.
 
-    `kind` is "fused" or "reduce". `key_spec` is ("compute", i), ("red",), or
-    ("prologue", i); the caller resolves it to a fingerprint.
+    `kind` is "fused", "reduce", or "matmul". `key_spec` is ("compute", i),
+    ("red",), ("final",), or ("prologue", i); the caller resolves it to a
+    fingerprint.
     """
     if route is None:
         return compute, "fused", ("compute", pos[terminal])
+    if isinstance(route, MatmulRoute):
+        if terminal in route.pro_set:
+            return route.prologue, "fused", ("prologue", pos_pro[terminal])
+        return compute, "matmul", ("final",)
     if terminal is route.red:
         return route.red_compute, "reduce", ("red",)
     if terminal in route.pro_set:
@@ -100,7 +129,7 @@ class GroupKeys:
         return self._cached("_prologue", self.route.prologue)
 
     def red_fp(self):
-        if self.route is None:
+        if not isinstance(self.route, ReductionRoute):
             return None
         return self._cached("_red", self.route.red_compute)
 
@@ -108,7 +137,9 @@ class GroupKeys:
         """True when every key the planner needs can be built."""
         if self.compute_fp() is None:
             return False
-        return self.route is None or self.red_fp() is not None
+        if isinstance(self.route, ReductionRoute):
+            return self.red_fp() is not None
+        return True
 
     def terminal(self, terminal, pos, pos_pro):
         """Return (sub_compute, kind, key); key is None when disabled/invalid."""
@@ -119,6 +150,8 @@ class GroupKeys:
             return sub, kind, None
         if key_spec[0] == "red":
             key = self.red_fp()
+        elif key_spec[0] == "final":
+            key = self.compute_fp()
         elif key_spec[0] == "prologue":
             fp = self.prologue_fp()
             key = (fp, key_spec[1]) if fp is not None else None
