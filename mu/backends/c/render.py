@@ -64,7 +64,7 @@ def _literal(value, kind, bits):
     raise UnsupportedKernel(f"cannot render literal {value!r}")
 
 
-def _render_ref(ref, kernel, inputs_c):
+def _render_ref(ref, kernel, inputs_c, acc_name="acc"):
     tag = ref[0]
     if tag == "tmp":
         return f"t{ref[1]}"
@@ -72,16 +72,18 @@ def _render_ref(ref, kernel, inputs_c):
         i = ref[1]
         return f"in{i}[{inputs_c[i]}]"
     if tag == "acc":
-        return "acc"
+        return acc_name
     _, value, kind, bits = ref
     return _literal(value, kind, bits)
 
 
-def _render_op(op, left, right, kernel, index_exprs):
+def _render_op(op, left, right, kernel, index_exprs, acc_name="acc"):
     """Render one elementwise op: infix symbol or unary math call."""
     if op in _OP_FUNCTIONS:
-        return f"{_OP_FUNCTIONS[op]}({_render_ref(left, kernel, index_exprs)})"
+        return (
+            f"{_OP_FUNCTIONS[op]}({_render_ref(left, kernel, index_exprs, acc_name)})"
+        )
     return (
-        f"({_render_ref(left, kernel, index_exprs)} {_OP_SYMBOLS[op]} "
-        f"{_render_ref(right, kernel, index_exprs)})"
+        f"({_render_ref(left, kernel, index_exprs, acc_name)} {_OP_SYMBOLS[op]} "
+        f"{_render_ref(right, kernel, index_exprs, acc_name)})"
     )

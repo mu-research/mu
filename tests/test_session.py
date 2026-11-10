@@ -12,11 +12,10 @@ import pytest
 from mu.backends import NeedsTuning
 from mu.backends.c import plan as c_plan
 from mu.backends.c import tune
-from mu.backends.c.lower import lower, lower_matmul
-from mu.backends.c.tune import plan_matmul
+from mu.backends.c.lower import lower
 from mu.executor.interpreter import Executor, ReplayCache
 from mu.executor.plan import Planner
-from mu.kernel_ir import UnsupportedKernel, build_kernel, build_matmul
+from mu.kernel_ir import UnsupportedKernel, build_kernel
 from mu.scheduler import Scheduler
 from mu.stitch import FAMILY, Op, Stitch
 from mu.tensor.core import Tensor
@@ -71,19 +70,12 @@ def test_session_source_identity_with_legacy():
         compute = [n for n in candidate.nodes if n.op not in (Op.INPUT, Op.CONST)]
         sums = [n for n in compute if n.op is Op.SUM]
         if len(compute) == 1 and compute[0].op is Op.MATMUL:
-            plan = plan_matmul(compute, compute[0], plan_resolve)
-            legacy_kernel = build_matmul(compute, compute[0], resolve)
-            if "cached" in plan:
-                got = plan["cached"].kernel
-            else:
-                assert plan["source"] == lower_matmul(legacy_kernel, plan["tiles"])
-                got = plan["kernel"]
-            assert (got.m, got.n, got.k) == (
-                legacy_kernel.m,
-                legacy_kernel.n,
-                legacy_kernel.k,
-            )
-            assert tuple(got.a.strides) == tuple(legacy_kernel.a.strides)
+            got, planned_src = c_plan.plan_group(compute, compute[0], plan_resolve)
+            built = build_kernel(compute, compute[0], resolve)
+            assert planned_src == lower(built)
+            mm, bm = got.matmul, built.matmul
+            assert (mm.m, mm.n, mm.k) == (bm.m, bm.n, bm.k)
+            assert tuple(mm.a.strides) == tuple(bm.a.strides)
         elif len(sums) == 1 and all(
             FAMILY.get(n.op) == "elementwise" or n is sums[0] for n in compute
         ):
@@ -136,8 +128,6 @@ def test_session_tuning_need_falls_back_to_legacy(monkeypatch):
     shape_key = (2, 2, 2, "float", 32)
     tune._TILE_CHOICE_CACHE.pop(shape_key, None)
     tune._MATMUL_TUNE_LOG.pop(shape_key, None)
-    for key in [k for k in tune._MATMUL_CACHE if k[:5] == shape_key]:
-        del tune._MATMUL_CACHE[key]
     a = Tensor([[1.0, 2.0], [3.0, 4.0]])
     b = Tensor([[5.0, 6.0], [7.0, 8.0]])
     stitch = Stitch((a.matmul(b)).node)
@@ -145,7 +135,7 @@ def test_session_tuning_need_falls_back_to_legacy(monkeypatch):
     ex = Executor(stitch)
     planned = Planner(ex)._plan_values(stitch.topo_sort())
     with pytest.raises(NeedsTuning):
-        plan_matmul([mnode], mnode, lambda n: ex._resolve_for_kernel(n, planned))
+        c_plan.plan_group([mnode], mnode, lambda n: ex._resolve_for_kernel(n, planned))
     res, _ = _realize(stitch)
     assert res.data == pytest.approx([19.0, 22.0, 43.0, 50.0])
     assert tune._MATMUL_TUNE_LOG[shape_key]["winner"] in tune._MATMUL_TILE_CHOICES

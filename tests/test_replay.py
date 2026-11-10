@@ -186,7 +186,7 @@ def test_c_run_rejects_stale_fused_buffer():
 
 
 def test_c_run_rejects_stale_matmul_buffer():
-    from mu.backends.c.tune import compile_matmul_auto
+    from mu.backends.c.runtime import compile_group
     from mu.storage import Buffer
 
     a = Tensor([[1.0, 2.0], [3.0, 4.0]])
@@ -197,7 +197,7 @@ def test_c_run_rejects_stale_matmul_buffer():
     ex = Executor(stitch)
     values = _values_for(ex, stitch)
     compute = _compute_of(groups)
-    compiled = compile_matmul_auto(
+    compiled = compile_group(
         groups[0].nodes, out.node, lambda n: ex._resolve_for_kernel(n, values)
     )
     fresh = ex._bind_buffers(compute, values)

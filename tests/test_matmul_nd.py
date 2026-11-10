@@ -1,8 +1,7 @@
 """N-D batched matmul: B1 is interp + shape + VJP (no kernel changes).
 
-The C path still rejects rank > 2 here (`build_matmul`); those groups fall
-back to the interpreter, so forward and grad tests exercise the oracle.
-Tests pinning `.c_launches` arrive with B3.
+The unified matmul stage handles N-D shapes; these tests keep the
+interpreter parity and add compiled-source coverage.
 """
 
 import numpy as np
@@ -99,7 +98,7 @@ def test_matmul_nd_epilogue_compiles_to_c():
 
 def _canonical_kernel(extra=None):
     from mu.dim import strides_for_shape
-    from mu.kernel_ir import build_matmul
+    from mu.kernel_ir import build_kernel
 
     a = Tensor([[1.0, 2.0], [3.0, 4.0]])
     b = Tensor([[5.0, 6.0], [7.0, 8.0]])
@@ -115,17 +114,15 @@ def _canonical_kernel(extra=None):
             return ("lit", n.value, n.dtype.kind, n.dtype.bits)
         raise AssertionError(n.op)
 
-    return build_matmul(nodes, t.node, resolve)
+    return build_kernel(nodes, t.node, resolve)
 
 
 def test_matmul_2d_source_byte_identical():
     """Rank-2 must emit exactly the old C; the disk cache keys on source."""
-    from mu.backends.c.lower import lower_matmul
+    from mu.backends.c.lower import lower
 
-    assert lower_matmul(_canonical_kernel(), (16, 16, 16)) == _PLAIN_2D_SOURCE
-    assert lower_matmul(_canonical_kernel(lambda t: t * 2.0), (16, 16, 16)) == (
-        _EPILOGUE_2D_SOURCE
-    )
+    assert lower(_canonical_kernel()) == _PLAIN_2D_SOURCE
+    assert lower(_canonical_kernel(lambda t: t * 2.0)) == _EPILOGUE_2D_SOURCE
 
 
 _PLAIN_2D_SOURCE = """#include <stdint.h>

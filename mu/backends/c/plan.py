@@ -2,6 +2,7 @@
 
 from mu.kernel_ir import build_kernel, build_pad
 
+from . import tune
 from .lower import lower, lower_pad
 
 
@@ -13,6 +14,8 @@ def plan_group(nodes, terminal, resolve_input):
     where compile_group would.
     """
     kernel = build_kernel(list(nodes), terminal, resolve_input)
+    if kernel.matmul is not None:
+        return tune.plan_matmul_kernel(kernel)
     return kernel, lower(kernel)
 
 

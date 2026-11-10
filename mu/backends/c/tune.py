@@ -1,4 +1,4 @@
-"""Matmul tuning and in-process caching: tiles, thread count, caches."""
+"""Matmul tuning: tile/thread choice and the scheduled compile/plan helpers."""
 
 import os
 import sys
@@ -6,15 +6,14 @@ import time
 
 from mu.backends.protocol import NeedsTuning
 from mu.device import CpuAllocator
-from mu.kernel_ir import build_matmul
+from mu.kernel_ir import MATMUL_DEFAULT_TILES, MatmulSchedule
 
 from . import runtime
-from .lower import _epilogue_key, _kernel_inputs, _prologue_key, lower_matmul
+from .lower import lower
 
 _MATMUL_TILE_CHOICES = ((16, 16, 16), (32, 32, 32), (64, 64, 32))
-_MATMUL_DEFAULT_TILES = (16, 16, 16)
+_MATMUL_DEFAULT_TILES = MATMUL_DEFAULT_TILES
 _MATMUL_TUNE_MIN_WORK = 1_000_000
-_MATMUL_CACHE: dict = {}
 _TILE_CHOICE_CACHE: dict = {}
 _MATMUL_TUNE_LOG: dict = {}
 
@@ -28,6 +27,15 @@ _THREAD_MIN_WORK_DEFAULT = 8_000_000
 # Keep the platform check out of `if sys.platform ...`: mypy narrows
 # `sys.platform` to the target OS and would call the rest unreachable on Linux.
 _IS_DARWIN: bool = sys.platform == "darwin"
+
+
+def _matmul_dims(kernel):
+    mm = kernel.matmul
+    return mm.m, mm.n, mm.k, mm.batch_shape
+
+
+def _kernel_buffers(kernel):
+    return [b.buffer for b in kernel.inputs]
 
 
 def _matmul_thread_count(kernel) -> int:
@@ -51,23 +59,23 @@ def _matmul_thread_count(kernel) -> int:
         )
     except ValueError:
         min_work = _THREAD_MIN_WORK_DEFAULT
-    if kernel.out_numel * kernel.k < min_work:
+    m, n, k, batch = _matmul_dims(kernel)
+    out_numel = m * n
+    rows = m
+    for d in batch:
+        out_numel *= d
+        rows *= d
+    if out_numel * k < min_work:
         return 1
-    total_rows = kernel.m
-    for d in kernel.batch_shape:
-        total_rows *= d
-    if total_rows <= 1:
+    if rows <= 1:
         return 1
-    return min(want, total_rows)
+    return min(want, rows)
 
 
-def _compile_matmul_kernel(kernel, tiles, allocator=None, in_dtypes=None, nthreads=1):
-    return runtime.CompiledMatmul(
-        kernel,
-        runtime.compile_source(lower_matmul(kernel, tiles, nthreads)),
-        tiles,
-        allocator=allocator,
-        in_dtypes=in_dtypes,
+def _compile_scheduled(kernel, tiles, nthreads, allocator=None):
+    kernel.schedule = MatmulSchedule("tuned", tiles, nthreads)
+    return runtime.CompiledKernel(
+        kernel, runtime.compile_source(lower(kernel)), allocator=allocator
     )
 
 
@@ -78,16 +86,11 @@ def _choose_tiles(kernel):
     real buffers. Callers without buffers (e.g. ahead-of-time planning) fall
     back to a path that has them.
     """
-    shape_key = (
-        kernel.m,
-        kernel.n,
-        kernel.k,
-        kernel.out_dtype.kind,
-        kernel.out_dtype.bits,
-    )
+    m, n, k, _batch = _matmul_dims(kernel)
+    shape_key = (m, n, k, kernel.out_dtype.kind, kernel.out_dtype.bits)
     tiles = _TILE_CHOICE_CACHE.get(shape_key)
     if tiles is None:
-        if kernel.m * kernel.n * kernel.k < _MATMUL_TUNE_MIN_WORK:
+        if m * n * k < _MATMUL_TUNE_MIN_WORK:
             tiles = _MATMUL_DEFAULT_TILES
             _MATMUL_TUNE_LOG[shape_key] = {"skipped": "small", "winner": tiles}
         elif os.environ.get("MU_TUNE", "0") != "1":
@@ -105,23 +108,13 @@ def _choose_tiles(kernel):
     return tiles
 
 
-def _kernel_in_dtypes(kernel):
-    return [(b.buffer.dtype.kind, b.buffer.dtype.bits) for b in _kernel_inputs(kernel)]
-
-
 def _tune_tiles(kernel):
-    shape_key = (
-        kernel.m,
-        kernel.n,
-        kernel.k,
-        kernel.out_dtype.kind,
-        kernel.out_dtype.bits,
-    )
-    buffers = [b.buffer for b in _kernel_inputs(kernel)]
-    in_dtypes = _kernel_in_dtypes(kernel)
+    m, n, k, _batch = _matmul_dims(kernel)
+    shape_key = (m, n, k, kernel.out_dtype.kind, kernel.out_dtype.bits)
+    buffers = _kernel_buffers(kernel)
     timed = []
     for choice in _MATMUL_TILE_CHOICES:
-        cc = _compile_matmul_kernel(kernel, choice, in_dtypes=in_dtypes)
+        cc = _compile_scheduled(kernel, choice, 1)
         best = min(_time_run(cc, buffers) for _ in range(2))
         timed.append((best, choice))
     timed.sort(key=lambda t: t[0])
@@ -135,86 +128,25 @@ def _tune_tiles(kernel):
     return tiles
 
 
-def _matmul_cache_key(kernel, nthreads, in_dtypes):
-    """In-process key for one compiled matmul.
-
-    Includes the bound input dtypes: the same (m, n, k, strides) with
-    different operand dtypes (e.g. bool vs float) compiles to a different
-    function signature, so they must never share an artifact. A bool buffer
-    bound where floats are expected reads out of bounds (or silently
-    misreads, in the other order).
-    """
-    return (
-        kernel.m,
-        kernel.n,
-        kernel.k,
-        kernel.out_dtype.kind,
-        kernel.out_dtype.bits,
-        tuple(kernel.a.strides),
-        kernel.a.offset,
-        tuple(kernel.b.strides),
-        kernel.b.offset,
-        kernel.a is kernel.b,
-        _epilogue_key(kernel),
-        _prologue_key(kernel),
-        tuple(kernel.batch_shape),
-        nthreads,
-        tuple(in_dtypes),
-    )
-
-
-def compile_matmul_auto(
-    nodes, terminal, resolve_input, allocator: CpuAllocator | None = None
-):
-    kernel = build_matmul(list(nodes), terminal, resolve_input)
+def compile_matmul_kernel(kernel, allocator: CpuAllocator | None = None):
+    """Choose the schedule, lower, and compile one unified matmul kernel."""
     nthreads = _matmul_thread_count(kernel)
-    in_dtypes = runtime._bound_input_dtypes(list(nodes), resolve_input)
-    key = _matmul_cache_key(kernel, nthreads, in_dtypes)
-    if key in _MATMUL_CACHE:
-        return _MATMUL_CACHE[key]
-
     try:
         tiles = _choose_tiles(kernel)
     except NeedsTuning:
         tiles = _tune_tiles(kernel)
+    return _compile_scheduled(kernel, tiles, nthreads, allocator)
 
-    compiled = _compile_matmul_kernel(kernel, tiles, allocator, in_dtypes, nthreads)
-    _MATMUL_CACHE[key] = compiled
-    return compiled
+
+def plan_matmul_kernel(kernel):
+    """Choose the schedule and lower one matmul kernel without compiling."""
+    nthreads = _matmul_thread_count(kernel)
+    tiles = _choose_tiles(kernel)
+    kernel.schedule = MatmulSchedule("tuned", tiles, nthreads)
+    return kernel, lower(kernel)
 
 
 def _time_run(compiled, buffers):
     t0 = time.perf_counter()
     compiled.run(buffers)
     return time.perf_counter() - t0
-
-
-def plan_matmul(nodes, terminal, resolve_input):
-    """Lower one matmul group without compiling.
-
-    Returns {"cached": cc} on an in-process cache hit, else {"kernel",
-    "tiles", "source", "cache_key"}. Raises NeedsTuning when tile choice
-    needs timed runs on real buffers (the caller then uses the legacy
-    per-group path, which has them), and UnsupportedKernel exactly where
-    compile_matmul_auto would.
-    """
-    kernel = build_matmul(list(nodes), terminal, resolve_input)
-    nthreads = _matmul_thread_count(kernel)
-    in_dtypes = runtime._bound_input_dtypes(list(nodes), resolve_input)
-    key = _matmul_cache_key(kernel, nthreads, in_dtypes)
-    hit = _MATMUL_CACHE.get(key)
-    if hit is not None:
-        return {"cached": hit}
-    tiles = _choose_tiles(kernel)
-    return {
-        "kernel": kernel,
-        "tiles": tiles,
-        "source": lower_matmul(kernel, tiles, nthreads),
-        "cache_key": key,
-        "in_dtypes": in_dtypes,
-    }
-
-
-def cache_matmul(key, compiled):
-    """Record a session-built matmul so later runs reuse it in-process."""
-    _MATMUL_CACHE[key] = compiled

@@ -6,12 +6,12 @@ and roots) so planning stays out of the executor core without a base class.
 
 from mu.backends import NeedsTuning
 from mu.dim import is_contiguous, is_one, strides_for_shape
-from mu.kernel_ir import UnsupportedKernel, split_matmul_group
+from mu.kernel_ir import UnsupportedKernel
 from mu.stitch import FAMILY, Op
 from mu.storage import Handle, View
 
 from .fingerprint import _fingerprint_group
-from .routing import GroupKeys, route_group
+from .routing import GroupKeys, MatmulRoute, route_group
 from .session import _PlannedBase
 
 
@@ -145,51 +145,7 @@ class Planner:
             if not compute:
                 continue
             try:
-                heavies = [n for n in compute if FAMILY.get(n.op) == "heavy"]
-                if len(heavies) == 1 and all(
-                    FAMILY.get(n.op) in ("heavy", "elementwise") for n in compute
-                ):
-                    terminals = self.ex._group_terminals(
-                        candidate, compute, consumers, keep
-                    )
-                    pro_a, pro_b, _ = split_matmul_group(compute, heavies[0])
-                    prologue = pro_a + pro_b
-                    pro_set = set(prologue)
-                    finals = [t for t in terminals if t not in pro_set]
-                    if len(finals) != 1:
-                        continue
-                    final = finals[0]
-                    pos_pro = {n: i for i, n in enumerate(prologue)}
-                    fp = _fingerprint_group(compute, planned, self.ex)
-                    if fp is None:
-                        continue
-                    fp_pro = _fingerprint_group(prologue, planned, self.ex)
-                    for t in terminals:
-                        if t is final:
-                            mkey = fp
-                        else:
-                            if fp_pro is None:
-                                continue
-                            mkey = (fp_pro, pos_pro[t])
-                        if replay is not None and mkey in replay.plans:
-                            continue
-                        if mkey in session.compiled or mkey in session.plans:
-                            continue
-                        if t is final:
-                            plan = self.ex.backend.plan_matmul(compute, final, resolve)
-                            if "cached" in plan:
-                                session.compiled[mkey] = plan["cached"]
-                            else:
-                                session.plans[mkey] = ("matmul", plan)
-                        else:
-                            kernel, source = self.ex.backend.plan_group(
-                                prologue, t, resolve
-                            )
-                            session.plans[mkey] = (
-                                "kernel",
-                                {"kernel": kernel, "source": source},
-                            )
-                elif len(compute) == 1 and compute[0].op is Op.PAD:
+                if len(compute) == 1 and compute[0].op is Op.PAD:
                     terminals = self.ex._group_terminals(
                         candidate, compute, consumers, keep
                     )
@@ -208,7 +164,7 @@ class Planner:
                             {"kernel": kernel, "source": source},
                         )
                 else:
-                    # Fused and reduction groups share one routing decision.
+                    # Fused, reduction, and matmul groups share one route.
                     route = route_group(compute)
                     if route is None and not all(
                         FAMILY.get(n.op) == "elementwise" for n in compute
@@ -224,6 +180,10 @@ class Planner:
                     terminals = self.ex._group_terminals(
                         candidate, compute, consumers, keep
                     )
+                    if isinstance(route, MatmulRoute):
+                        finals = [t for t in terminals if t not in route.pro_set]
+                        if len(finals) != 1:
+                            continue
                     pos = {n: i for i, n in enumerate(compute)}
                     pos_pro = (
                         {n: i for i, n in enumerate(route.prologue)} if route else {}

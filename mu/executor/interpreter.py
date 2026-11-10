@@ -13,7 +13,7 @@ from typing import Any
 
 from mu.backends import default_backend
 from mu.dim import is_contiguous, strides_for_shape
-from mu.kernel_ir import UnsupportedKernel, split_matmul_group
+from mu.kernel_ir import UnsupportedKernel
 from mu.stitch import FAMILY, Op
 from mu.storage import (
     Buffer,
@@ -31,7 +31,7 @@ from .program import Call, CopyCall, Program
 from .slots import assign_from_calls, group_terminals
 from .plan import Planner
 from .replay import ReplayCache
-from .routing import GroupKeys, route_group
+from .routing import GroupKeys, MatmulRoute, route_group
 from .session import CompileSession
 
 __all__ = ["CompileSession", "Executor", "ReplayCache", "materialize_view"]
@@ -250,111 +250,6 @@ class Executor:
         if not compute:
             return
         pos = {n: i for i, n in enumerate(compute)}
-        heavies = [n for n in compute if FAMILY.get(n.op) == "heavy"]
-        matmul_group = (
-            backend == "c"
-            and len(heavies) == 1
-            and all(FAMILY.get(n.op) in ("heavy", "elementwise") for n in compute)
-        )
-        if matmul_group:
-            terminals = self._group_terminals(candidate, compute, consumers, keep)
-            try:
-                pro_a, pro_b, _ = split_matmul_group(compute, heavies[0])
-                prologue = pro_a + pro_b
-                pro_set = set(prologue)
-                finals = [t for t in terminals if t not in pro_set]
-                if len(finals) != 1:
-                    raise UnsupportedKernel(
-                        "matmul group needs one fused output terminal"
-                    )
-                final = finals[0]
-                pos_pro = {n: i for i, n in enumerate(prologue)}
-                keys_enabled = replay is not None or compiled
-                fp_compute = fp_prologue = None
-                compute_fp_done = prologue_fp_done = False
-                group_compiled = []
-                for t in terminals:
-                    if t is final:
-                        if keys_enabled and not compute_fp_done:
-                            fp_compute = _fingerprint_group(compute, values, self)
-                            compute_fp_done = True
-                        key = fp_compute if keys_enabled else None
-                    else:
-                        if keys_enabled and not prologue_fp_done:
-                            fp_prologue = _fingerprint_group(prologue, values, self)
-                            prologue_fp_done = True
-                        key = (
-                            (fp_prologue, pos_pro[t])
-                            if fp_prologue is not None
-                            else None
-                        )
-                    if key is not None and replay is not None and key in replay.plans:
-                        replay.hits += 1
-                        cc = replay.plans[key]
-                    elif key is not None and compiled is not None and key in compiled:
-                        cc = compiled[key]
-                        if replay is not None:
-                            replay.plans[key] = cc
-                            replay.misses += 1
-                    elif t is final:
-                        cc = self.backend.compile_matmul_auto(
-                            compute,
-                            final,
-                            lambda n: self._resolve_for_kernel(n, values),
-                        )
-                        if replay is not None and key is not None:
-                            replay.plans[key] = cc
-                            replay.misses += 1
-                    else:
-                        cc = self.backend.compile_group(
-                            prologue,
-                            t,
-                            lambda n: self._resolve_for_kernel(n, values),
-                        )
-                        if replay is not None and key is not None:
-                            replay.plans[key] = cc
-                            replay.misses += 1
-                    group_compiled.append((t, cc))
-            except (UnsupportedKernel, KeyError, TypeError, ValueError):
-                pass
-            else:
-                bound_prologue = (
-                    self._bind_buffers(prologue, values)
-                    if any(t in pro_set for t, _ in group_compiled)
-                    else None
-                )
-                bound_compute = (
-                    self._bind_buffers(compute, values)
-                    if any(t not in pro_set for t, _ in group_compiled)
-                    else None
-                )
-                for terminal, cc in group_compiled:
-                    if terminal in pro_set:
-                        # Keep terminals run a prologue-only kernel: bind
-                        # and check exactly its inputs, not the whole group.
-                        self._track_store(
-                            values,
-                            terminal,
-                            self._eval_compiled(
-                                terminal, cc, bound_prologue, prologue, values
-                            ),
-                        )
-                    else:
-                        self._track_store(
-                            values,
-                            terminal,
-                            self._eval_compiled_matmul(
-                                terminal, cc, bound_compute, compute, values
-                            ),
-                        )
-                self._release_group(values, candidate, remaining, keep)
-                return
-            # Extra terminals come from `keep` (checkpoint owners) inside
-            # the fused chain. Correct but slower: interpreter per node.
-            for node in compute:
-                self._track_store(values, node, self._execute_node(node, values))
-            self._release_group(values, candidate, remaining, keep)
-            return
         pad_group = backend == "c" and len(compute) == 1 and compute[0].op is Op.PAD
         if pad_group:
             terminals = self._group_terminals(candidate, compute, consumers, keep)
@@ -403,6 +298,12 @@ class Executor:
         pos_pro = {n: i for i, n in enumerate(route.prologue)} if route else {}
         if backend == "c":
             try:
+                if isinstance(route, MatmulRoute):
+                    finals = [t for t in terminals if t not in route.pro_set]
+                    if len(finals) != 1:
+                        raise UnsupportedKernel(
+                            "matmul group needs one fused output terminal"
+                        )
                 keys_enabled = replay is not None or compiled
                 fingerprint = (
                     (lambda nodes: _fingerprint_group(nodes, values, self))
@@ -438,6 +339,10 @@ class Executor:
                     buffers = self._bind_buffers(sub, values)
                     if kind == "fused":
                         out = self._eval_compiled(terminal, cc, buffers, sub, values)
+                    elif kind == "matmul":
+                        out = self._eval_compiled_matmul(
+                            terminal, cc, buffers, sub, values
+                        )
                     else:
                         out = self._eval_compiled_reduction(
                             terminal, cc, buffers, sub, values
@@ -496,8 +401,11 @@ class Executor:
         self.stats["c_launches"] += 1
         self.stats["allocs"] += 1
         self.stats["bytes_written"] += out.nbytes
+        out_numel = 1
+        for d in kernel.out_shape:
+            out_numel *= d
         self.stats["bytes_read"] += (
-            kernel.out_numel * kernel.k * sum(b.dtype.itemsize for b in buffers)
+            out_numel * kernel.matmul.k * sum(b.dtype.itemsize for b in buffers)
         )
         return Handle(
             node=terminal, shape=terminal.shape, dtype=terminal.dtype, buffer=out

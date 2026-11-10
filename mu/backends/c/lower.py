@@ -7,7 +7,7 @@ tile/thread selection lives in `.tune`.
 import hashlib
 import os
 
-from mu.kernel_ir import UnsupportedKernel, contiguous_strides
+from mu.kernel_ir import Kernel, UnsupportedKernel, contiguous_strides
 from mu.stitch import Op
 
 from .render import _MINIMUM, _c_type, _render_op, _render_ref
@@ -91,8 +91,8 @@ def _chain_key(chain, *head):
 def _prologue_key(kernel):
     """Hashable identity of a matmul prologue (`None` when absent).
 
-    Part of the `_MATMUL_CACHE` key: same (m, n, k, strides) with different
-    prologues must not share a compiled artifact. `out_shape` here is the
+    Used by the threaded symbol suffix: same (m, n, k, strides) with different
+    prologues must not share worker/context names. `out_shape` here is the
     operand shape the prologue produces.
     """
     pro = kernel.prologue
@@ -104,8 +104,8 @@ def _prologue_key(kernel):
 def _epilogue_key(kernel):
     """Hashable identity of a matmul epilogue (`None` when absent).
 
-    Part of the `_MATMUL_CACHE` key: same (m, n, k, strides) with different
-    epilogues must not share a compiled artifact.
+    Used by the threaded symbol suffix: same (m, n, k, strides) with different
+    epilogues must not share worker/context names.
     """
     epi = kernel.epilogue
     if epi is None:
@@ -197,10 +197,169 @@ def _lower_elementwise(kernel):
 
 
 def lower(kernel):
-    """Emit C for one kernel: elementwise, or a reduction with an epilogue."""
+    """Emit C for one kernel: elementwise, reduction, or matmul schedule."""
+    if kernel.matmul is not None:
+        variant = kernel.schedule.variant
+        if variant == "generic":
+            return _lower_matmul_generic(kernel)
+        if variant == "tuned":
+            return lower_matmul(
+                _MatmulScheduleView(kernel),
+                kernel.schedule.tiles,
+                kernel.schedule.nthreads,
+            )
+        raise UnsupportedKernel(f"unknown matmul schedule {variant!r}")
     if kernel.reduce is None:
         return _lower_elementwise(kernel)
     return _lower_reduction(kernel)
+
+
+def _prologue_kernel(chain, operand, inputs):
+    """Rebuild a matmul prologue Chain as the nested Kernel the emitter reads."""
+    shape = tuple(operand.shape)
+    return Kernel(
+        out_shape=shape,
+        out_strides=tuple(contiguous_strides(shape)),
+        out_dtype=operand.dtype,
+        inputs=inputs,
+        ops=chain.ops,
+        node_dtypes=[],
+        out_ref=chain.out_ref,
+    )
+
+
+def _epilogue_kernel(chain, kernel):
+    """Rebuild a matmul epilogue Chain as the nested Kernel the emitter reads."""
+    return Kernel(
+        out_shape=kernel.out_shape,
+        out_strides=kernel.out_strides,
+        out_dtype=kernel.out_dtype,
+        inputs=kernel.inputs,
+        ops=chain.ops,
+        node_dtypes=[],
+        out_ref=chain.out_ref,
+    )
+
+
+class _MatmulScheduleView:
+    """Present a unified matmul Kernel with the fields the tuned emitter reads."""
+
+    __slots__ = (
+        "m",
+        "n",
+        "k",
+        "batch_shape",
+        "a",
+        "b",
+        "out_dtype",
+        "prologue",
+        "prologue_side",
+        "epilogue",
+        "a_param",
+        "b_param",
+    )
+
+    def __init__(self, kernel):
+        mm = kernel.matmul
+        self.m = mm.m
+        self.n = mm.n
+        self.k = mm.k
+        self.batch_shape = mm.batch_shape
+        self.a = mm.a
+        self.b = mm.b
+        self.out_dtype = kernel.out_dtype
+        self.a_param = mm.a_index
+        self.b_param = mm.b_index
+        self.prologue_side = mm.prologue_side
+        self.prologue = (
+            _prologue_kernel(
+                mm.prologue,
+                mm.a if mm.prologue_side == "a" else mm.b,
+                kernel.inputs,
+            )
+            if mm.prologue is not None
+            else None
+        )
+        self.epilogue = (
+            _epilogue_kernel(kernel.epilogue, kernel)
+            if kernel.epilogue is not None
+            else None
+        )
+
+
+def _lower_matmul_generic(kernel):
+    """Plain nested-loop matmul: the reference schedule, no tiling or threads."""
+    view = _MatmulScheduleView(kernel)
+    m, n, k = view.m, view.n, view.k
+    batch = list(view.batch_shape)
+    bvars = [f"b{t}" for t in range(len(batch))]
+    out_shape = tuple(batch) + (m, n)
+    ostr = contiguous_strides(out_shape)
+    if bvars:
+        out_sub = " + ".join(
+            [f"(b{t}*{s})" for t, s in enumerate(ostr[: len(batch)])]
+            + [f"i * {n}", "j"]
+        )
+    else:
+        out_sub = f"i * {n} + j"
+    out_c = _c_type(view.out_dtype.kind, view.out_dtype.bits)
+    acc_c = (
+        "double"
+        if view.out_dtype.kind == "float" and os.environ.get("MU_ACC") == "double"
+        else out_c
+    )
+    inputs = _kernel_inputs(view)
+    input_c_types = [_c_type(b.buffer.dtype.kind, b.buffer.dtype.bits) for b in inputs]
+    params = ", ".join(
+        [f"{out_c} *out"] + [f"{t} *in{i}" for i, t in enumerate(input_c_types)]
+    )
+    lines = [
+        "#include <stdint.h>",
+        "#include <math.h>",
+        "",
+        f"void kernel({params}) {{",
+    ]
+    depth = 0
+
+    def ind():
+        return "  " * (depth + 1)
+
+    for t, dim in enumerate(batch):
+        lines.append(f"{ind()}for (int64_t b{t} = 0; b{t} < {dim}; ++b{t}) {{")
+        depth += 1
+    lines.append(f"{ind()}for (int64_t i = 0; i < {m}; ++i) {{")
+    depth += 1
+    lines.append(f"{ind()}for (int64_t j = 0; j < {n}; ++j) {{")
+    depth += 1
+    body = ind()
+    lines.append(f"{body}{acc_c} acc = 0;")
+    lines.append(f"{body}for (int64_t kk = 0; kk < {k}; ++kk) {{")
+    kkbody = body + "  "
+    a_pre, a_val = _matmul_operand_value(view, "a", bvars + ["i", "kk"], kkbody)
+    b_pre, b_val = _matmul_operand_value(view, "b", bvars + ["kk", "j"], kkbody)
+    lines.extend(a_pre)
+    lines.extend(b_pre)
+    lines.append(f"{kkbody}acc += ({acc_c}){a_val} * ({acc_c}){b_val};")
+    lines.append(f"{body}}}")
+    if view.epilogue is not None:
+        epi = view.epilogue
+        temp_c = _c_type(epi.out_dtype.kind, epi.out_dtype.bits)
+        lines.append(f"{body}{temp_c} acc_out = ({temp_c})acc;")
+        index_exprs = _input_index_exprs(epi.inputs, epi.out_shape, bvars + ["i", "j"])
+        for t_idx, (op, left, right) in enumerate(epi.ops):
+            lines.append(
+                f"{body}{temp_c} t{t_idx} = "
+                f"{_render_op(op, left, right, epi, index_exprs, acc_name='acc_out')};"
+            )
+        last = epi.out_ref[1]
+        lines.append(f"{body}out[{out_sub}] = ({out_c})t{last};")
+    else:
+        lines.append(f"{body}out[{out_sub}] = ({out_c})acc;")
+    while depth:
+        depth -= 1
+        lines.append(f"{'  ' * (depth + 1)}}}")
+    lines.append("}")
+    return "\n".join(lines) + "\n"
 
 
 def _lower_reduction(kernel):
@@ -279,11 +438,10 @@ def _lower_reduction(kernel):
 
 
 def _thread_suffix(kernel, tiles, nthreads) -> str:
-    """Deterministic C identifier suffix per matmul variant.
+    """Deterministic C identifier suffix per threaded matmul variant.
 
-    Hash of the full cache identity (shape, strides, epilogue, tiles,
-    threads) so bundled kernels never collide and identical kernels share
-    one artifact.
+    Hash of the variant identity (shape, strides, epilogue, tiles, threads) so
+    bundled threaded kernels never collide on worker/context names.
     """
     epi = _epilogue_key(kernel)
     pro = _prologue_key(kernel)

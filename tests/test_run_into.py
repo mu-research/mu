@@ -4,7 +4,6 @@ import numpy as np
 import pytest
 
 from mu.backends.c.runtime import compile_copy, compile_group
-from mu.backends.c.tune import compile_matmul_auto
 from mu.dtype import dtypes
 from mu.executor.interpreter import Executor
 from mu.scheduler import Scheduler
@@ -56,7 +55,7 @@ def test_matmul_run_into_matches_run():
     values = _values(ex, stitch)
     compute = _compute(groups)
     resolve = lambda n: ex._resolve_for_kernel(n, values)  # noqa: E731
-    cc = compile_matmul_auto(groups[0].nodes, out.node, resolve)
+    cc = compile_group(groups[0].nodes, out.node, resolve)
     ins = ex._bind_buffers(compute, values)
 
     slot = Buffer(bytearray(4 * 4), dtypes.float32)

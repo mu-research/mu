@@ -10,7 +10,7 @@ import pytest
 
 from mu.kernel_ir import (
     UnsupportedKernel,
-    build_matmul,
+    build_kernel,
     split_matmul_group,
     split_reduction_group,
 )
@@ -66,7 +66,7 @@ def test_matmul_both_sides_rejected():
     compute = list(stitch.topo_sort())
     (node,) = [n for n in compute if n.op is Op.MATMUL]
     with pytest.raises(UnsupportedKernel):
-        build_matmul(
+        build_kernel(
             compute,
             node,
             lambda n: (_ for _ in ()).throw(AssertionError("must not resolve")),

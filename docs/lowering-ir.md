@@ -14,24 +14,25 @@ The semantic graph is already uniform: one `Op` enum, one `FAMILY` map, one
 
 | Layer | Current shape |
 |---|---|
-| Kernel descriptions (`mu/kernel_ir.py`) | `Kernel` (fused or reduce), `MatmulKernel`, `PadKernel` |
-| C emitters (`mu/backends/c/lower.py`) | `lower`, `lower_matmul`, `lower_pad`, `lower_copy` |
-| Dispatch (`mu/executor/interpreter.py`, `mu/executor/plan.py`) | one non-matmul/non-pad path; matmul and pad separate |
-| Backend methods (`mu/backends/protocol.py`) | compile/plan/build for fused+reduce, matmul, and pad |
+| Kernel descriptions (`mu/kernel_ir.py`) | `Kernel` (fused, reduce, matmul), `PadKernel` |
+| C emitters (`mu/backends/c/lower.py`) | `lower` (schedules), `lower_pad`, `lower_copy` |
+| Dispatch (`mu/executor/interpreter.py`, `mu/executor/plan.py`) | one path for fused, reduce, and matmul; pad separate |
+| Backend methods (`mu/backends/protocol.py`) | compile/plan/build for group (fused/reduce/matmul) and pad |
 
 Groups also never mix kinds: `mu/scheduler.py` states that matmul and reduction
 groups stay separate, so the intermediate between them is materialized.
 
-Stage 1 collapsed the two reduction schemas into `Kernel`; the cost below is
-what still applies to matmul and pad.
+Stage 1 collapsed the two reduction schemas; Stage 2 collapsed matmul into the
+same `Kernel`, runtime, compile/plan, and dispatch path. Only the temporary pad
+lowering remains per-kind.
 
 The cost is per group *kind*, not per op:
 
 - A new elementwise op is a `FAMILY` entry, an interpreter-table entry, and a
   `_render_op` case: a few lines plus tests.
 - A new reduction op composes on the unified `Kernel` and `lower`.
-- A new group kind (gather, fused attention) still needs a lowering; that is
-  what Stages 2-4 target.
+- A new group kind (gather, fused attention) still needs a lowering; Stages 3-4
+  target those and dynamic shapes.
 
 Production pressure grows kinds and backends, not elementwise ops. Fused
 attention, gather/scatter, top-k, mixed precision, and dynamic shapes are all
@@ -92,8 +93,15 @@ Stage 1 is also implemented (2026-11-09). Fused and reductions share one
 have one source, and 537 tests pass with launches, peak live, and losses
 unchanged.
 
-Remaining work is Stages 2-4 below: matmul and pad still carry per-kind
-lowering.
+Stage 2 is implemented (2026-11-10). Matmul is a `Matmul` stage on `Kernel`;
+the tuned tiled/threaded emitter is the default schedule and a generic
+loop-nest composite is the bit-identical reference. `CompiledKernel` runs it;
+one compile/plan path, one route, and one result key cover fused, reduce, and
+matmul. `MatmulKernel`, `build_matmul`, `CompiledMatmul`, `_MATMUL_CACHE`,
+`_matmul_cache_key`, `compile_matmul_auto`, and `plan_matmul` are deleted.
+567 tests pass; launches, peak live, and losses are unchanged.
+
+Remaining work is Stages 3-4 below: mixed-kind fusion and dynamic shapes.
 
 ## Carried-over debts and the IR contract
 
@@ -105,8 +113,9 @@ number.
 
 ### Debts
 
-Stage 1 resolved the bind-order and fused/reduce dispatch rows. The remaining
-entries are for matmul, pad, cache identity, or later stages.
+Stage 1 resolved bind order and the fused/reduce dispatch; Stage 2 resolved the
+matmul cache and dispatch rows. The remaining entries are prologue/epilogue
+placement, per-side prologues, `keep` multi-output, and symbolic shapes.
 
 | Debt | Where | Consequence | Resolution | Proof |
 |---|---|---|---|---|
@@ -114,7 +123,7 @@ entries are for matmul, pad, cache identity, or later stages.
 | Epilogue is a second pass, not register-fused | `mu/backends/c/lower.py` (matmul and reduction epilogues) | launch count drops, but the output is written, re-read, and written again; traffic is unchanged | apply the epilogue to the accumulator before the store | bytes moved or wall time |
 | Bind order had two sources | `mu/kernel_ir.py:bound_input_nodes` and `mu/backends/c/runtime.py:bound_input_nodes` | a silent mismatch bound the wrong buffers; the copies said "keep in sync" | one function owns bind order; the runtime delegates | one shared implementation and a test |
 | Planning duplicates executor dispatch | `mu/executor/plan.py` and `mu/executor/interpreter.py` | divergence caused the `PAD` incident: the planner could not model a node the executor could | one dispatch path: plan and execute derive from the same group classification | no parallel branches remain |
-| Cache identity is scattered | `mu/executor/fingerprint.py`, `mu/backends/c/tune.py:_matmul_cache_key`, `mu/backends/c/lower.py:_thread_suffix`, `mu/backends/c/runtime.py:_COPY_CACHE` | four key builders drift; the matmul dtype bug was one symptom | one key function owned by the IR | one key builder and a differential test |
+| Cache identity was scattered | `mu/executor/fingerprint.py` and `mu/backends/c/runtime.py:_COPY_CACHE` | the matmul key builders are gone; copy still has its own key | one result key plus the content hash; the copy key is the remaining case | one key builder and a differential test |
 | Both-side prologue guard is over-broad | `mu/kernel_ir.py:build_matmul` rejects any group with prologues on both sides | two independent per-side prologues are rejected even though only a node feeding both operands is unsafe | reject only a node shared by both operands; allow independent per-side chains | a test with a prologue on each side |
 | `keep` terminals force the interpreter | `mu/executor/interpreter.py` (extra terminals branch) | checkpointing can silently de-optimize a fused chain | multi-output kernels | coverage test with `keep` |
 | Symbolic shapes rejected | `mu/kernel_ir.py:_concrete_shape` | decode/KV-cache graphs fall back | symbolic-capable dims in the IR and cache key | a decode-shaped test at Stage 4 |
@@ -229,20 +238,25 @@ after their deletion; launches, peak live, and losses are unchanged on `t1`,
 
 **Gate:** the re-measured workload table. No arithmetic op was added.
 
-### Stage 2: matmul as a composite
+### Stage 2: matmul as a composite (done)
 
-**Goal:** matmul is a loop nest over the same IR.
+Status: implemented 2026-11-10.
 
-- Express matmul as loops, multiply, and reduce over the iteration IR.
-- Keep the current tiled and threaded emitter as an autotuning variant selected
-  by the scheduler; both variants must match numerically, including
-  accumulation order.
-- Remove the separate matmul dispatch branch once the composite is the default.
+**Goal:** matmul is a stage on the same execution IR, lowered by a schedule.
 
-**Acceptance:** composite and tuned variant agree bit-for-bit on the matmul
-differential tests; the tuned variant keeps its measured performance.
+- Matmul is a `Matmul` stage on `Kernel`, not a separate schema.
+- The current tiled and threaded emitter is the default schedule; a generic
+  loop-nest composite is the reference and must agree bit-for-bit.
+- Remove the separate matmul schema, runtime, cache key, and dispatch branch.
+
+**Acceptance (measured):** 567 tests pass; tuned and generic schedules agree
+bit-for-bit across the matmul matrix; the tuned 2D source is unchanged; launches,
+peak live, and losses are unchanged.
 
 **Gate:** matmul time and launches unchanged on the reference workloads.
+
+Deferred: per-side prologues (Stage 3) and epilogue-before-store (revisit with
+fused attention).
 
 ### Stage 3: mixed-kind groups and fused attention
 

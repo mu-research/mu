@@ -121,27 +121,22 @@ def test_prologue_threaded_matches_serial():
     ta2, tb2 = Tensor(a.tolist()), Tensor(b.tolist())
 
     old = os.environ.get("MU_THREADS")
-    from mu.backends.c import tune
-
     try:
         os.environ["MU_THREADS"] = "1"
-        tune._MATMUL_CACHE.clear()
         g1 = check((ta * 0.5).matmul(tb), (a * 0.5) @ b)
         os.environ["MU_THREADS"] = "4"
-        tune._MATMUL_CACHE.clear()
         g2 = check((ta2 * 0.5).matmul(tb2), (a * 0.5) @ b)
     finally:
         if old is None:
             os.environ.pop("MU_THREADS", None)
         else:
             os.environ["MU_THREADS"] = old
-        tune._MATMUL_CACHE.clear()
     assert g1.stats["c_launches"] == 1
     assert g2.stats["c_launches"] == 1
 
 
 def test_both_sides_build_rejected():
-    from mu.kernel_ir import build_matmul as bm
+    from mu.kernel_ir import build_kernel
 
     rng = np.random.default_rng(8)
     a = rng.standard_normal((2, 2))
@@ -150,7 +145,7 @@ def test_both_sides_build_rejected():
     stitch = Stitch(ta.node)
     compute = list(stitch.topo_sort())
     with pytest.raises(UnsupportedKernel):
-        bm(
+        build_kernel(
             compute,
             ta.node,
             lambda n: (_ for _ in ()).throw(AssertionError("unreachable")),
