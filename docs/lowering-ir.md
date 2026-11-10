@@ -231,18 +231,21 @@ after their deletion; launches, peak live, and losses are unchanged on `t1`,
 
 ### Stage 2: matmul as a composite
 
-**Goal:** matmul is a loop nest over the same IR.
+**Goal:** matmul is a stage on the same execution IR, lowered by a schedule.
 
-- Express matmul as loops, multiply, and reduce over the iteration IR.
-- Keep the current tiled and threaded emitter as an autotuning variant selected
-  by the scheduler; both variants must match numerically, including
-  accumulation order.
-- Remove the separate matmul dispatch branch once the composite is the default.
+- Matmul is a `Matmul` stage on `Kernel`, not a separate schema.
+- The current tiled and threaded emitter is the default schedule; a generic
+  loop-nest composite is the reference and must agree bit-for-bit.
+- Remove the separate matmul schema, runtime, cache key, and dispatch branch.
 
-**Acceptance:** composite and tuned variant agree bit-for-bit on the matmul
-differential tests; the tuned variant keeps its measured performance.
+**Acceptance:** tuned and generic schedules agree bit-for-bit on the matmul
+differential tests; the tuned schedule keeps its measured performance and
+source.
 
 **Gate:** matmul time and launches unchanged on the reference workloads.
+
+Deferred: per-side prologues (Stage 3) and epilogue-before-store (revisit with
+fused attention).
 
 ### Stage 3: mixed-kind groups and fused attention
 

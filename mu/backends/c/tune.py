@@ -6,13 +6,13 @@ import time
 
 from mu.backends.protocol import NeedsTuning
 from mu.device import CpuAllocator
-from mu.kernel_ir import build_matmul
+from mu.kernel_ir import MATMUL_DEFAULT_TILES, build_matmul
 
 from . import runtime
 from .lower import _epilogue_key, _kernel_inputs, _prologue_key, lower_matmul
 
 _MATMUL_TILE_CHOICES = ((16, 16, 16), (32, 32, 32), (64, 64, 32))
-_MATMUL_DEFAULT_TILES = (16, 16, 16)
+_MATMUL_DEFAULT_TILES = MATMUL_DEFAULT_TILES
 _MATMUL_TUNE_MIN_WORK = 1_000_000
 _MATMUL_CACHE: dict = {}
 _TILE_CHOICE_CACHE: dict = {}

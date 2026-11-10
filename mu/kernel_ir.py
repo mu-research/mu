@@ -10,6 +10,8 @@ from __future__ import annotations
 from mu.dim import resolve, resolve_shape, strides_for_shape
 from mu.stitch import FAMILY, Node, Op
 
+MATMUL_DEFAULT_TILES = (16, 16, 16)
+
 
 class UnsupportedKernel(Exception):
     """A group cannot be compiled to a kernel (yet)."""
@@ -29,6 +31,15 @@ class KernelBuffer:
     @property
     def dtype(self):
         return self.buffer.dtype
+
+
+class _DtypeOnly:
+    """Metadata-only base for a fused operand the kernel computes in place."""
+
+    __slots__ = ("dtype",)
+
+    def __init__(self, dtype):
+        self.dtype = dtype
 
 
 class Reduce:
@@ -51,18 +62,81 @@ class Chain:
         self.out_ref = out_ref
 
 
+class MatmulSchedule:
+    """How a matmul kernel is lowered.
+
+    `variant` is "tuned" (the tiled/threaded emitter, default) or "generic"
+    (plain loops, the reference). `tiles` and `nthreads` are schedule choices;
+    they do not change the result, only the generated code.
+    """
+
+    __slots__ = ("variant", "tiles", "nthreads")
+
+    def __init__(self, variant="tuned", tiles=MATMUL_DEFAULT_TILES, nthreads=1):
+        self.variant = variant
+        self.tiles = tuple(tiles)
+        self.nthreads = int(nthreads)
+
+
+class Matmul:
+    """Matmul stage: C[..., M, N] = A[..., M, K] @ B[..., K, N].
+
+    `a`/`b` are operand descriptors (shape, strides, offset, dtype). When an
+    operand is produced by a fused prologue, it has no external buffer and its
+    index is None; the prologue chain feeds the lowering instead.
+    """
+
+    __slots__ = (
+        "m",
+        "n",
+        "k",
+        "batch_shape",
+        "a",
+        "b",
+        "a_index",
+        "b_index",
+        "prologue",
+        "prologue_side",
+    )
+
+    def __init__(
+        self,
+        m,
+        n,
+        k,
+        a,
+        b,
+        batch_shape=(),
+        a_index=None,
+        b_index=None,
+        prologue=None,
+        prologue_side=None,
+    ):
+        self.m = m
+        self.n = n
+        self.k = k
+        self.batch_shape = tuple(batch_shape)
+        self.a = a
+        self.b = b
+        self.a_index = a_index
+        self.b_index = b_index
+        self.prologue = prologue
+        self.prologue_side = prologue_side
+
+
 class Kernel:
-    """One execution plan: an elementwise body with an optional reduction.
+    """One execution plan: elementwise body, reduction, or matmul.
 
-    Fused groups have `reduce=None` and `loop_shape == out_shape`. Reduction
-    groups iterate `loop_shape` (the reduction input) and fold `out_ref` into
-    `out` over `reduce.axes`; `epilogue`, when present, is a second elementwise
-    chain over the output with the reduction result as `("acc",)`.
+    Fused groups have `reduce=None` and `matmul=None`; `loop_shape ==
+    out_shape` and the body stores `out_ref`. Reduction groups iterate
+    `loop_shape` and fold `out_ref` over `reduce.axes`. Matmul groups carry a
+    `Matmul` stage and a `MatmulSchedule`; their body ops are empty.
 
-    `inputs` are `KernelBuffer`s in bind order, produced by the one bind-order
-    function; lowering and runtime binding both use that order. For fused
-    kernels `node_dtypes` drives the per-op temporaries; reduce bodies use
-    `out_dtype` for their temporaries and carry `node_dtypes` as metadata.
+    `epilogue`, when present, is an elementwise chain over the output with the
+    accumulator as `("acc",)`. `inputs` are `KernelBuffer`s in bind order,
+    produced by the one bind-order function; lowering and runtime binding both
+    use that order. For fused kernels `node_dtypes` drives the per-op
+    temporaries; reduce bodies use `out_dtype` for their temporaries.
     """
 
     __slots__ = (
@@ -75,6 +149,8 @@ class Kernel:
         "out_ref",
         "loop_shape",
         "reduce",
+        "matmul",
+        "schedule",
         "epilogue",
     )
 
@@ -89,6 +165,8 @@ class Kernel:
         out_ref,
         loop_shape=None,
         reduce=None,
+        matmul=None,
+        schedule=None,
         epilogue=None,
     ):
         self.out_shape = out_shape
@@ -98,12 +176,20 @@ class Kernel:
         self.ops = ops
         self.node_dtypes = node_dtypes
         self.out_ref = out_ref
+        if reduce is not None and matmul is not None:
+            raise ValueError("a kernel cannot be both a reduction and a matmul")
         if reduce is not None and loop_shape is None:
             raise ValueError("a reduction kernel needs loop_shape")
-        if reduce is None and epilogue is not None:
+        if matmul is not None and schedule is None:
+            raise ValueError("a matmul kernel needs a schedule")
+        if matmul is None and schedule is not None:
+            raise ValueError("a schedule requires a matmul kernel")
+        if reduce is None and matmul is None and epilogue is not None:
             raise ValueError("a fused kernel cannot have an epilogue")
         self.loop_shape = tuple(out_shape) if loop_shape is None else tuple(loop_shape)
         self.reduce = reduce
+        self.matmul = matmul
+        self.schedule = schedule
         self.epilogue = epilogue
 
 
@@ -155,6 +241,12 @@ def build_kernel(nodes, terminal, resolve_input, aliases=None, prebound=()):
     aliases = aliases or {}
     if terminal not in nodes:
         raise ValueError("terminal is not in the group")
+    if any(FAMILY.get(node.op) == "heavy" for node in nodes):
+        if aliases or prebound:
+            raise UnsupportedKernel(
+                "matmul groups do not take aliases or prebound inputs"
+            )
+        return _build_matmul_kernel(nodes, terminal, resolve_input)
     if any(FAMILY.get(node.op) == "reduction" for node in nodes):
         if aliases or prebound:
             raise UnsupportedKernel(
@@ -279,8 +371,8 @@ def _build_reduce_kernel(nodes, terminal, resolve_input):
         ):
             raise UnsupportedKernel("reduction epilogue must preserve dtype")
         epi_set = set(epis)
-        for n in epis:
-            for i in n.inputs:
+        for ep_node in epis:
+            for i in ep_node.inputs:
                 if i is red or i in epi_set:
                     continue
                 if i in in_group:
@@ -397,6 +489,180 @@ def _build_reduce_kernel(nodes, terminal, resolve_input):
         loop_shape=loop_shape,
         reduce=Reduce(axes, red.op),
         epilogue=epilogue,
+    )
+
+
+def _build_chain(chain_nodes, terminal, resolve_input, index_of, aliases=None):
+    """Build an elementwise Chain whose buffer refs index the outer inputs."""
+    chain_nodes = list(chain_nodes)
+    aliases = aliases or {}
+    if terminal not in chain_nodes:
+        raise UnsupportedKernel("matmul chain terminal is not in the chain")
+    tmp_index = {n: i for i, n in enumerate(chain_nodes)}
+
+    def ref(n):
+        if n in aliases:
+            return aliases[n]
+        if n in tmp_index:
+            return ("tmp", tmp_index[n])
+        if n.op is Op.CONST:
+            r = resolve_input(n)
+            if r[0] != "lit":
+                raise UnsupportedKernel("matmul chain constant is not a literal")
+            _, value, kind, bits = r
+            return ("lit", value, kind, bits)
+        if n in index_of:
+            return ("buf", index_of[n])
+        raise UnsupportedKernel("matmul chain reads an internal node")
+
+    ops = []
+    for n in chain_nodes:
+        if n.op is Op.DIV and {i.dtype.kind for i in n.inputs} & {"int", "bool"}:
+            raise UnsupportedKernel("integer/bool division has no defined lowering yet")
+        if len(n.inputs) == 1:
+            ops.append((n.op, ref(n.inputs[0]), None))
+        else:
+            ops.append((n.op, ref(n.inputs[0]), ref(n.inputs[1])))
+    return Chain(ops, ("tmp", tmp_index[terminal]))
+
+
+def _build_matmul_kernel(nodes, terminal, resolve_input):
+    """Build the unified Kernel for a single-MATMUL group."""
+    nodes = list(nodes)
+    heavies = [n for n in nodes if FAMILY.get(n.op) == "heavy"]
+    if len(heavies) != 1:
+        raise UnsupportedKernel("matmul groups hold exactly one MATMUL node")
+    node = heavies[0]
+    if node.dtype.kind == "bool":
+        raise UnsupportedKernel("bool matmul has no defined lowering yet")
+    in_group = set(nodes)
+    (a_node, b_node) = node.inputs
+    pro_a, pro_b, epi = split_matmul_group(nodes, node)
+    if pro_a and pro_b:
+        raise UnsupportedKernel("matmul prologue feeds both operands; stays split")
+    if any(FAMILY.get(n.op) != "elementwise" for n in pro_a + pro_b + epi):
+        raise UnsupportedKernel("matmul prologue/epilogue must be elementwise")
+
+    bound = bound_input_nodes(nodes)
+    inputs: list[KernelBuffer] = []
+    index_of: dict = {}
+    for bn in bound:
+        r = resolve_input(bn)
+        if r[0] != "buf":
+            raise UnsupportedKernel("matmul input must be a buffer")
+        _, base, shape, strides, offset = r
+        index_of[bn] = len(inputs)
+        inputs.append(
+            KernelBuffer(
+                base,
+                _concrete_shape(shape),
+                _concrete_shape(strides),
+                _concrete_dim(offset),
+            )
+        )
+
+    def operand(n):
+        if n.op is Op.CONST:
+            raise UnsupportedKernel("matmul over scalars is deferred (no alpha yet)")
+        if n in index_of:
+            return inputs[index_of[n]], index_of[n]
+        shape = _concrete_shape(n.shape)
+        return (
+            KernelBuffer(
+                _DtypeOnly(n.dtype), shape, tuple(strides_for_shape(shape)), 0
+            ),
+            None,
+        )
+
+    a, a_index = operand(a_node)
+    b, b_index = operand(b_node)
+    a_shape, b_shape = a.shape, b.shape
+    if len(a_shape) < 2 or len(b_shape) < 2:
+        raise UnsupportedKernel(f"matmul needs rank >= 2, got {a_shape} @ {b_shape}")
+    batch = tuple(a_shape[:-2])
+    if batch != tuple(b_shape[:-2]):
+        raise UnsupportedKernel(
+            f"matmul batch dims must match (no broadcast yet), got {a_shape} @ {b_shape}"
+        )
+    (m, k1), (k2, cols) = a_shape[-2:], b_shape[-2:]
+    if k1 != k2:
+        raise ValueError(f"matmul inner dims differ: {k1} vs {k2}")
+    out_shape = _concrete_shape(node.shape)
+    if batch + (m, cols) != out_shape:
+        raise ValueError(f"matmul out shape {node.shape} != {batch + (m, cols)}")
+
+    prologue = None
+    prologue_side = None
+    if pro_a or pro_b:
+        if pro_a:
+            prologue_side = "a"
+            chain_nodes, operand_node = pro_a, a_node
+        else:
+            prologue_side = "b"
+            chain_nodes, operand_node = pro_b, b_node
+        if operand_node not in chain_nodes:
+            raise UnsupportedKernel("matmul prologue does not end at its operand")
+        prologue = _build_chain(chain_nodes, operand_node, resolve_input, index_of)
+
+    epilogue = None
+    if epi:
+        if terminal is node:
+            raise UnsupportedKernel(
+                "matmul groups hold exactly one MATMUL node when an epilogue is present"
+            )
+        if terminal not in epi:
+            raise UnsupportedKernel(
+                "matmul terminal is neither the matmul nor its epilogue"
+            )
+        if _concrete_shape(terminal.shape) != out_shape:
+            raise UnsupportedKernel(
+                f"matmul epilogue must end at a {out_shape} elementwise node"
+            )
+        if (terminal.dtype.kind, terminal.dtype.bits) != (
+            node.dtype.kind,
+            node.dtype.bits,
+        ):
+            raise UnsupportedKernel("matmul epilogue must preserve dtype")
+        epis = [
+            ep_node for ep_node in epi if _reaches_in_group(in_group, terminal, ep_node)
+        ]
+        if not epis:
+            raise UnsupportedKernel("matmul epilogue is unattached")
+        epi_set = set(epis)
+        for ep_node in epis:
+            for i in ep_node.inputs:
+                if i is node or i in epi_set:
+                    continue
+                if i in in_group:
+                    raise UnsupportedKernel("matmul epilogue reads an internal node")
+        epilogue = _build_chain(
+            epis, terminal, resolve_input, index_of, aliases={node: ("acc",)}
+        )
+    elif terminal is not node:
+        raise UnsupportedKernel("matmul groups hold exactly one MATMUL node")
+
+    return Kernel(
+        out_shape=out_shape,
+        out_strides=tuple(strides_for_shape(out_shape)),
+        out_dtype=node.dtype,
+        inputs=inputs,
+        ops=[],
+        node_dtypes=[],
+        out_ref=None,
+        matmul=Matmul(
+            m,
+            cols,
+            k1,
+            a,
+            b,
+            batch_shape=batch,
+            a_index=a_index,
+            b_index=b_index,
+            prologue=prologue,
+            prologue_side=prologue_side,
+        ),
+        epilogue=epilogue,
+        schedule=MatmulSchedule(),
     )
 
 
@@ -566,11 +832,11 @@ def build_matmul(nodes, terminal, resolve_input):
         raise UnsupportedKernel(
             f"matmul batch dims must match (no broadcast yet), got {a_shape} @ {b_shape}"
         )
-    (m, k1), (k2, n) = a_shape[-2:], b_shape[-2:]
+    (m, k1), (k2, cols) = a_shape[-2:], b_shape[-2:]
     if k1 != k2:
         raise ValueError(f"matmul inner dims differ: {k1} vs {k2}")
-    if tuple(batch) + (m, n) != tuple(_concrete_shape(node.shape)):
-        raise ValueError(f"matmul out shape {node.shape} != {tuple(batch) + (m, n)}")
+    if tuple(batch) + (m, cols) != tuple(_concrete_shape(node.shape)):
+        raise ValueError(f"matmul out shape {node.shape} != {tuple(batch) + (m, cols)}")
     # One prebound prefix in bind order shared by prologue and epilogue, so
     # every buffer has exactly the slot `_bind_buffers` provides.
     prebound = [i for i in bound_input_nodes(nodes) if resolve_input(i)[0] == "buf"]
@@ -587,7 +853,7 @@ def build_matmul(nodes, terminal, resolve_input):
     if epi:
         if any(FAMILY.get(n.op) != "elementwise" for n in epi):
             raise UnsupportedKernel("matmul epilogue must be elementwise")
-        expected_out = tuple(batch) + (m, n)
+        expected_out = tuple(batch) + (m, cols)
         if terminal is node or tuple(_concrete_shape(terminal.shape)) != expected_out:
             raise UnsupportedKernel(
                 f"matmul epilogue must end at a {expected_out} elementwise node"
@@ -597,7 +863,9 @@ def build_matmul(nodes, terminal, resolve_input):
             node.dtype.bits,
         ):
             raise UnsupportedKernel("matmul epilogue must preserve dtype")
-        epis = [n for n in epi if _reaches_in_group(in_group, terminal, n)]
+        epis = [
+            ep_node for ep_node in epi if _reaches_in_group(in_group, terminal, ep_node)
+        ]
         epilogue = build_kernel(
             epis, terminal, resolve_input, aliases={node: ("acc",)}, prebound=prebound
         )
@@ -606,7 +874,7 @@ def build_matmul(nodes, terminal, resolve_input):
     pre_index = {n: i for i, n in enumerate(prebound)}
     return MatmulKernel(
         m,
-        n,
+        cols,
         k1,
         parts[node.inputs[0]],
         parts[node.inputs[1]],
