@@ -52,6 +52,20 @@ class Reduce:
         self.kind = kind
 
 
+class Write:
+    """Optional write stage in a `Kernel`: zero `out`, then store `a` at `dim`/`start`.
+
+    This is the `narrow` adjoint. The input is the first bound buffer; every
+    element outside the slice stays zero, so a reused slot cannot leak values.
+    """
+
+    __slots__ = ("dim", "start")
+
+    def __init__(self, dim, start):
+        self.dim = int(dim)
+        self.start = int(start)
+
+
 class Chain:
     """Elementwise chain over a kernel's output (the epilogue)."""
 
@@ -136,7 +150,8 @@ class Kernel:
     accumulator as `("acc",)`. `inputs` are `KernelBuffer`s in bind order,
     produced by the one bind-order function; lowering and runtime binding both
     use that order. For fused kernels `node_dtypes` drives the per-op
-    temporaries; reduce bodies use `out_dtype` for their temporaries.
+    temporaries; reduce bodies use `out_dtype` for their temporaries. A write
+    kernel has empty `ops` and a `Write` stage instead.
     """
 
     __slots__ = (
@@ -150,6 +165,7 @@ class Kernel:
         "loop_shape",
         "reduce",
         "matmul",
+        "write",
         "schedule",
         "epilogue",
     )
@@ -166,6 +182,7 @@ class Kernel:
         loop_shape=None,
         reduce=None,
         matmul=None,
+        write=None,
         schedule=None,
         epilogue=None,
     ):
@@ -178,6 +195,10 @@ class Kernel:
         self.out_ref = out_ref
         if reduce is not None and matmul is not None:
             raise ValueError("a kernel cannot be both a reduction and a matmul")
+        if write is not None and (reduce is not None or matmul is not None):
+            raise ValueError("a write kernel cannot also reduce or matmul")
+        if write is not None and epilogue is not None:
+            raise ValueError("a write kernel cannot have an epilogue")
         if reduce is not None and loop_shape is None:
             raise ValueError("a reduction kernel needs loop_shape")
         if matmul is not None and schedule is None:
@@ -189,6 +210,7 @@ class Kernel:
         self.loop_shape = tuple(out_shape) if loop_shape is None else tuple(loop_shape)
         self.reduce = reduce
         self.matmul = matmul
+        self.write = write
         self.schedule = schedule
         self.epilogue = epilogue
 
@@ -253,6 +275,12 @@ def build_kernel(nodes, terminal, resolve_input, aliases=None, prebound=()):
                 "reduction groups do not take aliases or prebound inputs"
             )
         return _build_reduce_kernel(nodes, terminal, resolve_input)
+    if any(FAMILY.get(node.op) == "write" for node in nodes):
+        if aliases or prebound:
+            raise UnsupportedKernel(
+                "write groups do not take aliases or prebound inputs"
+            )
+        return _build_write_kernel(nodes, terminal, resolve_input)
     for node in nodes:
         if FAMILY.get(node.op) != "elementwise":
             raise UnsupportedKernel(f"cannot compile {node.op}")
@@ -720,33 +748,18 @@ def split_matmul_group(nodes, node):
     return pro_a, pro_b, epi
 
 
-class PadKernel:
-    """Device-agnostic write of a strided input into a zero-filled output.
+def _build_write_kernel(nodes, terminal, resolve_input):
+    """Build the unified Kernel for a single-PAD group (the `narrow` adjoint).
 
-    This is the adjoint of `narrow`: `a` is the slice, `out_shape` is the full
-    target, and `dim`/`start` place the slice along one axis. The output is a
-    fresh contiguous buffer; every other element is zero.
+    The output is a fresh contiguous buffer: every element outside the slice
+    stays zero, so the emitter's zero pass does not rely on the allocator.
     """
-
-    __slots__ = ("a", "out_shape", "out_strides", "out_dtype", "dim", "start")
-
-    def __init__(self, a, out_shape, out_strides, out_dtype, dim, start):
-        self.a = a
-        self.out_shape = out_shape
-        self.out_strides = out_strides
-        self.out_dtype = out_dtype
-        self.dim = dim
-        self.start = start
-
-
-def build_pad(nodes, terminal, resolve_input):
-    """Build a PadKernel for a single-PAD group (the `narrow` adjoint)."""
     nodes = list(nodes)
     if len(nodes) != 1 or nodes[0].op is not Op.PAD:
-        raise UnsupportedKernel("pad groups hold exactly one PAD node")
+        raise UnsupportedKernel("write groups hold exactly one PAD node")
     node = nodes[0]
     if terminal is not node:
-        raise UnsupportedKernel("pad group terminal must be the PAD node")
+        raise UnsupportedKernel("write group terminal must be the PAD node")
     resolved = resolve_input(node.inputs[0])
     if resolved[0] != "buf":
         raise UnsupportedKernel("pad over a scalar is deferred")
@@ -772,13 +785,17 @@ def build_pad(nodes, terminal, resolve_input):
             f"pad slice [{start}, {start + a.shape[dim]}) "
             f"does not fit axis {dim} of {out_shape}"
         )
-    if (a.buffer.dtype.kind, a.buffer.dtype.bits) != (
-        node.dtype.kind,
-        node.dtype.bits,
-    ):
+    if (a.dtype.kind, a.dtype.bits) != (node.dtype.kind, node.dtype.bits):
         raise UnsupportedKernel("pad must preserve dtype")
-    return PadKernel(
-        a, out_shape, tuple(strides_for_shape(out_shape)), node.dtype, dim, start
+    return Kernel(
+        out_shape=out_shape,
+        out_strides=tuple(strides_for_shape(out_shape)),
+        out_dtype=node.dtype,
+        inputs=[a],
+        ops=[],
+        node_dtypes=[],
+        out_ref=None,
+        write=Write(dim, start),
     )
 
 

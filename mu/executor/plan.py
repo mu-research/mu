@@ -145,62 +145,41 @@ class Planner:
             if not compute:
                 continue
             try:
-                if len(compute) == 1 and compute[0].op is Op.PAD:
-                    terminals = self.ex._group_terminals(
-                        candidate, compute, consumers, keep
-                    )
-                    fp = _fingerprint_group(compute, planned, self.ex)
-                    if fp is None:
+                # Fused, reduction, matmul, and write groups share one route.
+                route = route_group(compute)
+                if route is None and not all(
+                    FAMILY.get(n.op) == "elementwise" for n in compute
+                ):
+                    continue
+                keys = GroupKeys(
+                    route,
+                    compute,
+                    lambda nodes: _fingerprint_group(nodes, planned, self.ex),
+                )
+                if not keys.ready():
+                    continue
+                terminals = self.ex._group_terminals(
+                    candidate, compute, consumers, keep
+                )
+                if isinstance(route, MatmulRoute):
+                    finals = [t for t in terminals if t not in route.pro_set]
+                    if len(finals) != 1:
                         continue
-                    for t in terminals:
-                        key = fp
-                        if replay is not None and key in replay.plans:
-                            continue
-                        if key in session.compiled or key in session.plans:
-                            continue
-                        kernel, source = self.ex.backend.plan_pad(compute, t, resolve)
-                        session.plans[key] = (
-                            "pad",
-                            {"kernel": kernel, "source": source},
-                        )
-                else:
-                    # Fused, reduction, and matmul groups share one route.
-                    route = route_group(compute)
-                    if route is None and not all(
-                        FAMILY.get(n.op) == "elementwise" for n in compute
-                    ):
+                pos = {n: i for i, n in enumerate(compute)}
+                pos_pro = {n: i for i, n in enumerate(route.prologue)} if route else {}
+                for t in terminals:
+                    sub, _kind, key = keys.terminal(t, pos, pos_pro)
+                    if key is None:
                         continue
-                    keys = GroupKeys(
-                        route,
-                        compute,
-                        lambda nodes: _fingerprint_group(nodes, planned, self.ex),
-                    )
-                    if not keys.ready():
+                    if replay is not None and key in replay.plans:
                         continue
-                    terminals = self.ex._group_terminals(
-                        candidate, compute, consumers, keep
+                    if key in session.compiled or key in session.plans:
+                        continue
+                    kernel, source = self.ex.backend.plan_group(sub, t, resolve)
+                    session.plans[key] = (
+                        "kernel",
+                        {"kernel": kernel, "source": source},
                     )
-                    if isinstance(route, MatmulRoute):
-                        finals = [t for t in terminals if t not in route.pro_set]
-                        if len(finals) != 1:
-                            continue
-                    pos = {n: i for i, n in enumerate(compute)}
-                    pos_pro = (
-                        {n: i for i, n in enumerate(route.prologue)} if route else {}
-                    )
-                    for t in terminals:
-                        sub, _kind, key = keys.terminal(t, pos, pos_pro)
-                        if key is None:
-                            continue
-                        if replay is not None and key in replay.plans:
-                            continue
-                        if key in session.compiled or key in session.plans:
-                            continue
-                        kernel, source = self.ex.backend.plan_group(sub, t, resolve)
-                        session.plans[key] = (
-                            "kernel",
-                            {"kernel": kernel, "source": source},
-                        )
                 # Views-only or exotic groups stay on the legacy path.
             except (
                 UnsupportedKernel,

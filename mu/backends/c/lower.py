@@ -151,6 +151,13 @@ def _input_index_exprs(inputs, out_shape, index_vars=None):
     return index_exprs
 
 
+def _addr(base, strides, offset, idx_vars):
+    terms = [f"({v}*{s})" for v, s in zip(idx_vars, strides)]
+    if offset:
+        terms.append(str(offset))
+    return f"{base}[{' + '.join(terms) if terms else '0'}]"
+
+
 def _lower_elementwise(kernel):
     out_c = _c_type(kernel.out_dtype.kind, kernel.out_dtype.bits)
     rank = len(kernel.out_shape)
@@ -197,7 +204,9 @@ def _lower_elementwise(kernel):
 
 
 def lower(kernel):
-    """Emit C for one kernel: elementwise, reduction, or matmul schedule."""
+    """Emit C for one kernel: elementwise, reduction, matmul, or write."""
+    if kernel.write is not None:
+        return _lower_write(kernel)
     if kernel.matmul is not None:
         variant = kernel.schedule.variant
         if variant == "generic":
@@ -499,12 +508,6 @@ def lower_matmul(kernel, tiles, nthreads=1):
     a_strides, a_off = kernel.a.strides, kernel.a.offset
     b_strides, b_off = kernel.b.strides, kernel.b.offset
 
-    def addr(base, strides, offset, idx_vars):
-        terms = [f"({v}*{s})" for v, s in zip(idx_vars, strides)]
-        if offset:
-            terms.append(str(offset))
-        return f"{base}[{' + '.join(terms) if terms else '0'}]"
-
     lines = ["#include <stdint.h>", "#include <math.h>", ""]
     aliased = kernel.a is kernel.b
     pro = kernel.prologue
@@ -546,8 +549,10 @@ def lower_matmul(kernel, tiles, nthreads=1):
         f"{ind}{B}          for (int64_t kk = k0; kk < ((k0 + {tk}) < {k} ? (k0 + {tk}) : {k}); ++kk) {{"
     )
     if pro is None and kernel.epilogue is None:
-        a_idx = addr("in0", a_strides, a_off, bvars + ["i", "kk"])
-        b_idx = addr("in0" if aliased else "in1", b_strides, b_off, bvars + ["kk", "j"])
+        a_idx = _addr("in0", a_strides, a_off, bvars + ["i", "kk"])
+        b_idx = _addr(
+            "in0" if aliased else "in1", b_strides, b_off, bvars + ["kk", "j"]
+        )
         lines.append(f"{ind}{B}            acc += ({acc_c}){a_idx} * ({acc_c}){b_idx};")
     else:
         kk_body = f"{ind}{B}          "
@@ -636,12 +641,6 @@ def _lower_matmul_threaded(kernel, tiles, nthreads):
     a_strides, a_off = kernel.a.strides, kernel.a.offset
     b_strides, b_off = kernel.b.strides, kernel.b.offset
 
-    def addr(base, strides, offset, idx_vars):
-        terms = [f"({v}*{s})" for v, s in zip(idx_vars, strides)]
-        if offset:
-            terms.append(str(offset))
-        return f"{base}[{' + '.join(terms) if terms else '0'}]"
-
     pro = kernel.prologue
     epi = kernel.epilogue
     if epi is None and pro is None:
@@ -728,8 +727,10 @@ def _lower_matmul_threaded(kernel, tiles, nthreads):
     )
     # Per-row form has no i0/i tiling on the owned row; i is the decoded row.
     if pro is None and epi is None:
-        a_idx = addr("in0", a_strides, a_off, bvars + ["i", "kk"])
-        b_idx = addr("in0" if aliased else "in1", b_strides, b_off, bvars + ["kk", "j"])
+        a_idx = _addr("in0", a_strides, a_off, bvars + ["i", "kk"])
+        b_idx = _addr(
+            "in0" if aliased else "in1", b_strides, b_off, bvars + ["kk", "j"]
+        )
         lines.append(f"{B1}          acc += ({acc_c}){a_idx} * ({acc_c}){b_idx};")
     else:
         kk_body = f"{B1}          "
@@ -809,16 +810,17 @@ def lower_copy(out_shape, in_strides, in_offset, in_dtype, out_dtype):
     return "\n".join(lines) + "\n"
 
 
-def lower_pad(kernel):
+def _lower_write(kernel):
     """Zero the full output, then write the strided input at `dim`/`start`.
 
     The output is a fresh contiguous buffer. The zero pass does not rely on
     the allocator: an arena or a reused slot must still leave untouched
     elements at zero.
     """
+    a = kernel.inputs[0]
     out_c = _c_type(kernel.out_dtype.kind, kernel.out_dtype.bits)
-    in_c = _c_type(kernel.a.buffer.dtype.kind, kernel.a.buffer.dtype.bits)
-    rank = len(kernel.a.shape)
+    in_c = _c_type(a.dtype.kind, a.dtype.bits)
+    rank = len(a.shape)
     out_numel = 1
     for d in kernel.out_shape:
         out_numel *= d
@@ -826,18 +828,18 @@ def lower_pad(kernel):
     lines.append(f"void kernel({out_c} *out, {in_c} *in0) {{")
     lines.append(f"  for (int64_t o = 0; o < {out_numel}; ++o) out[o] = 0;")
     indent = "  "
-    for j, dim in enumerate(kernel.a.shape):
+    for j, dim in enumerate(a.shape):
         lines.append(
             f"{indent * (j + 1)}for (int64_t i{j} = 0; i{j} < {dim}; ++i{j}) {{"
         )
     body = indent * (rank + 1)
     dst_terms = []
     for j, stride in enumerate(kernel.out_strides):
-        pos = f"(i{j} + {kernel.start})" if j == kernel.dim else f"i{j}"
+        pos = f"(i{j} + {kernel.write.start})" if j == kernel.write.dim else f"i{j}"
         dst_terms.append(f"({pos}*{stride})")
-    src_terms = [f"(i{j}*{s})" for j, s in enumerate(kernel.a.strides)]
-    if kernel.a.offset:
-        src_terms.append(str(kernel.a.offset))
+    src_terms = [f"(i{j}*{s})" for j, s in enumerate(a.strides)]
+    if a.offset:
+        src_terms.append(str(a.offset))
     lines.append(
         f"{body}out[{' + '.join(dst_terms) if dst_terms else '0'}] = "
         f"in0[{' + '.join(src_terms) if src_terms else '0'}];"

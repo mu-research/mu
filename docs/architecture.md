@@ -58,9 +58,9 @@ Single-file layers stay flat (`dim.py`, `dtype.py`, `storage.py`, `stitch.py`,
   schedule. Reductions absorb single-consumer producers. Matmuls absorb
   single-consumer epilogues. Groups never mix matmul and reduction; relaxing
   that is part of the [Lowering IR](#lowering-ir) migration.
-- **`mu/kernel_ir.py`** — one typed kernel description: `Kernel` covers fused,
-  reductions, and matmul; `PadKernel` is temporary. Built by `build_kernel`
-  and `build_pad`. See [Lowering IR](#lowering-ir).
+- **`mu/kernel_ir.py`** — one typed kernel description: `Kernel` covers fused
+  elementwise chains, reductions, matmul, and the `narrow` adjoint write. Built
+  by `build_kernel`. See [Lowering IR](#lowering-ir).
 - **`mu/backends/c/`** — C implementation of the backend protocol:
   `render` (C types and expressions), `lower` (IR to C), `plan` (lower without
   compiling, for bundling), `runtime` (compile/load/allocate/launch),
@@ -107,10 +107,11 @@ graph. Unsupported graphs fall back to the normal loop.
 ## Lowering IR
 
 The semantic graph is uniform (one `Op`, `FAMILY`, `Stitch`, `Scheduler`).
-Lowering has one `Kernel` for fused, reductions, and matmul, plus a temporary
-`PadKernel`. Matmul lowers through a tuned schedule (default) or a generic
-composite; only the temporary pad path is still per-kind. The remaining
-ceiling is cross-kind fusion and symbolic shapes.
+Lowering has one `Kernel` covering fused elementwise chains, reductions,
+matmul, and the `narrow` adjoint write. Matmul lowers through a tuned schedule
+(default) or a generic composite. There is no per-kind kernel description or
+per-kind compile/plan/route path left. The remaining ceiling is general
+cross-kind fusion and symbolic shapes.
 
 The target is one iteration-level IR: loop nests, index expressions, loads and
 stores, reductions, and matmul as a composite. `Stitch` stays the semantic

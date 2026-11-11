@@ -7,11 +7,10 @@ from mu.device import CpuAllocator, CpuDevice
 from mu.kernel_ir import (
     bound_input_nodes as _bound_input_nodes,
     build_kernel,
-    build_pad,
 )
 from mu.storage import Buffer, View
 
-from .lower import lower, lower_copy, lower_pad
+from .lower import lower, lower_copy
 from .render import _CTYPES
 
 _DEVICE = CpuDevice()
@@ -184,60 +183,6 @@ class CompiledCopy:
 
 
 _COPY_CACHE: dict = {}
-
-
-class CompiledPad:
-    """Runs one `lower_pad` kernel: zero-fill, then a strided write at `start`."""
-
-    def __init__(
-        self, kernel, lib, func="kernel", allocator: CpuAllocator | None = None
-    ):
-        self.kernel = kernel
-        self.lib = lib
-        self._allocator = allocator or _DEVICE.allocator
-        out_t: Any = _CTYPES[(kernel.out_dtype.kind, kernel.out_dtype.bits)]
-        in_t: Any = _CTYPES[(kernel.a.buffer.dtype.kind, kernel.a.buffer.dtype.bits)]
-        self._out_t = out_t
-        self._in_ts = [in_t]
-        self._fn = getattr(lib, func)
-        self._fn.argtypes = [ctypes.POINTER(out_t), ctypes.POINTER(in_t)]
-        self._fn.restype = None
-
-    def _out_numel(self):
-        numel = 1
-        for d in self.kernel.out_shape:
-            numel *= d
-        return numel
-
-    def run(self, buffers):
-        return _run_compiled(
-            "pad",
-            self._fn,
-            self._out_t,
-            self._in_ts,
-            buffers,
-            self._out_numel(),
-            self.kernel.out_dtype,
-            self._allocator,
-        )
-
-    def run_into(self, out_buffer, buffers):
-        """Write into `out_buffer` (a slot) instead of allocating."""
-        return _run_into(
-            "pad",
-            self._fn,
-            self._out_t,
-            self._in_ts,
-            out_buffer,
-            self._out_numel(),
-            self.kernel.out_dtype,
-            buffers,
-        )
-
-
-def compile_pad(nodes, terminal, resolve_input, allocator: CpuAllocator | None = None):
-    kernel = build_pad(list(nodes), terminal, resolve_input)
-    return CompiledPad(kernel, compile_source(lower_pad(kernel)), allocator=allocator)
 
 
 def compile_copy(view, allocator: CpuAllocator | None = None):

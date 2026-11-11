@@ -143,5 +143,57 @@ def test_build_kernel_axes_mismatch_is_value_error():
 
 def test_stitch_family_covers_ir_kinds():
     # Guard: every op the builders accept must be classified.
-    for op in (Op.ADD, Op.SUM, Op.MAX, Op.MATMUL):
+    for op in (Op.ADD, Op.SUM, Op.MAX, Op.MATMUL, Op.PAD):
         assert FAMILY.get(op) is not None
+
+
+def _pad_node(dim_idx=1, start=1, out_shape=(2, 3)):
+    from mu.tensor.autograd import _pad_grad
+
+    src = Tensor([[1.0, 2.0], [3.0, 4.0]])
+    padded = _pad_grad(src, dim_idx, start, out_shape)
+    return padded.node, src
+
+
+def test_build_kernel_builds_write_stage():
+    node, src = _pad_node()
+    k = build_kernel([node], node, _buf)
+    assert k.write is not None
+    assert (k.write.dim, k.write.start) == (1, 1)
+    assert k.reduce is None and k.matmul is None
+    assert k.out_shape == (2, 3)
+    assert k.out_ref is None and k.ops == []
+    assert len(k.inputs) == 1
+    assert k.inputs[0].shape == (2, 2)
+
+
+def test_write_stage_rejects_other_stages():
+    from mu.dim import strides_for_shape
+    from mu.kernel_ir import Kernel, Reduce
+
+    node, _src = _pad_node()
+    k = build_kernel([node], node, _buf)
+    shape = tuple(k.out_shape)
+    with pytest.raises(ValueError, match="write"):
+        Kernel(
+            out_shape=shape,
+            out_strides=strides_for_shape(shape),
+            out_dtype=k.out_dtype,
+            inputs=k.inputs,
+            ops=[],
+            node_dtypes=[],
+            out_ref=None,
+            write=k.write,
+            reduce=Reduce((0,), Op.SUM),
+        )
+
+
+def test_write_group_routes_as_write():
+    from mu.executor.routing import WriteRoute, route_group, terminal_route
+
+    node, _src = _pad_node()
+    route = route_group([node])
+    assert isinstance(route, WriteRoute)
+    sub, kind, _key = terminal_route(route, [node], node, {node: 0}, {})
+    assert kind == "write"
+    assert sub == [node]

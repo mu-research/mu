@@ -14,17 +14,17 @@ The semantic graph is already uniform: one `Op` enum, one `FAMILY` map, one
 
 | Layer | Current shape |
 |---|---|
-| Kernel descriptions (`mu/kernel_ir.py`) | `Kernel` (fused, reduce, matmul), `PadKernel` |
-| C emitters (`mu/backends/c/lower.py`) | `lower` (schedules), `lower_pad`, `lower_copy` |
-| Dispatch (`mu/executor/interpreter.py`, `mu/executor/plan.py`) | one path for fused, reduce, and matmul; pad separate |
-| Backend methods (`mu/backends/protocol.py`) | compile/plan/build for group (fused/reduce/matmul) and pad |
+| Kernel descriptions (`mu/kernel_ir.py`) | `Kernel` (fused, reduce, matmul, write) |
+| C emitters (`mu/backends/c/lower.py`) | `lower` (all stages), `lower_copy` |
+| Dispatch (`mu/executor/interpreter.py`, `mu/executor/plan.py`) | one path for fused, reduce, matmul, and write |
+| Backend methods (`mu/backends/protocol.py`) | compile/plan/build for one kernel kind |
 
 Groups also never mix kinds: `mu/scheduler.py` states that matmul and reduction
 groups stay separate, so the intermediate between them is materialized.
 
 Stage 1 collapsed the two reduction schemas; Stage 2 collapsed matmul into the
-same `Kernel`, runtime, compile/plan, and dispatch path. Only the temporary pad
-lowering remains per-kind.
+same `Kernel`, runtime, compile/plan, and dispatch path; Stage 2.5 folded the
+`narrow` adjoint write into the same `Kernel` and deleted the pad path.
 
 The cost is per group *kind*, not per op:
 
@@ -100,6 +100,11 @@ one compile/plan path, one route, and one result key cover fused, reduce, and
 matmul. `MatmulKernel`, `build_matmul`, `CompiledMatmul`, `_MATMUL_CACHE`,
 `_matmul_cache_key`, `compile_matmul_auto`, and `plan_matmul` are deleted.
 567 tests pass; launches, peak live, and losses are unchanged.
+
+Stage 2.5 is implemented (2026-11-11). `PAD` is a `Write` stage on `Kernel`;
+`PadKernel`, `build_pad`, `lower_pad`, `CompiledPad`, `compile_pad`,
+`plan_pad`, the executor pad branch, and the session `"pad"` kind are deleted.
+571 tests pass; warm times, launches, peak live, and losses are unchanged.
 
 Remaining work is Stages 3-4 below: mixed-kind fusion and dynamic shapes.
 
@@ -257,6 +262,65 @@ peak live, and losses are unchanged.
 
 Deferred: per-side prologues (Stage 3) and epilogue-before-store (revisit with
 fused attention).
+
+### Stage 2.5: fold `PAD` into `Kernel` (contract)
+
+Status: proposed 2026-11-11, implemented 2026-11-11 before this section was
+committed.
+
+**Problem.** `PAD` is the last per-kind path in lowering. It has its own
+description (`PadKernel`), builder (`build_pad`), emitter (`lower_pad`),
+compiled runner (`CompiledPad`), compile/plan helpers (`compile_pad`,
+`plan_pad`), backend protocol methods (`build_pad`, `compile_pad`,
+`plan_pad`), an executor branch (`interpreter.py`, pad group), and a session
+kind (`"pad"`). One op therefore carries six parallel code paths, and the
+executor branch duplicates the compile/bind/eval/release loop of the normal
+group path.
+
+**Evidence (measured before the change, 2026-11-11).**
+`uv run pytest -q` → 568 passed. `bench/report.py` warm: `tiny-lm`
+19.94 ms/step, 53 forward launches; `t1` 11.35 ms/step; `t2` 172.31 ms/step.
+No test names `PadKernel`, `build_pad`, `compile_pad`, `plan_pad`,
+`CompiledPad`, or `lower_pad`; the pad path is pinned only through behaviour
+(`tests/test_narrow_grad.py`, `tests/test_planning_degradation.py`).
+
+**Invariants.**
+- PAD validation stays: same rank, `dim` in range, input fits `out_shape` on
+  every other axis, slice fits at `start`, dtype preserved (today
+  `build_pad`).
+- The write zeroes the whole output before storing, so a reused slot cannot
+  leak stale values.
+- Byte accounting is unchanged: a write reads the input slice, not the output.
+- Same launches and same results on every workload.
+
+**Single sources of truth.** One kernel description (`Kernel`), one builder
+(`build_kernel`), one emitter entry (`lower`), one compiled runner
+(`CompiledKernel`), one compile/plan pair, one route, one session kind.
+
+**Deletion rule.** `PadKernel`, `build_pad`, `lower_pad`, `CompiledPad`,
+`compile_pad`, `plan_pad`, the executor pad branch, the session `"pad"` kind,
+and the three protocol methods are deleted in the same change. Nothing is
+kept behind a flag.
+
+**Metric and proof.** `pytest -q` green with the same test count (plus new
+write-kernel tests); `test_narrow_grad.py` and `test_planning_degradation.py`
+unchanged and green; `bench/report.py` warm times and forward launches within
+noise of the baseline above; `tiny-lm` backward still 0 interpreter groups
+(`tests/test_compilation_coverage.py`).
+
+**Implemented (measured 2026-11-11).** 571 tests pass (568 before, 3 new
+write-stage tests). `ruff check`, `ruff format --check`, and `mypy` are clean.
+`bench/report.py` warm: `tiny-lm` 18.46 ms/step with 53 forward launches (was
+19.94, same launches, same loss trace); `t1` 11.35 (unchanged); `t2` 164.65
+(was 172.31; noise, same 92 launches and peak). `tiny-lm` backward still reports
+0 interpreter groups. Net: `mu/` source shrinks by 137 lines (160 added, 297
+removed): `runtime.py` −55, `interpreter.py` −76, `plan.py` −21, `backend.py`
+−9, `protocol.py` −6, `session.py` −2, and `kernel_ir.py` +17 net after
+deleting `PadKernel`/`build_pad`; tests grow by 52 lines for the new write-stage
+coverage.
+
+**Non-goals.** No predicated-store IR, no masked writes, no new PAD
+semantics; zero-fill + strided store stays the lowering until Stage 3.
 
 ### Stage 3: mixed-kind groups and fused attention
 

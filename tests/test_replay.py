@@ -203,7 +203,7 @@ def test_c_run_rejects_stale_matmul_buffer():
     fresh = ex._bind_buffers(compute, values)
     stale = [Buffer.from_values([9.0] * f.numel, dtype=f.dtype) for f in fresh]
     with pytest.raises(RuntimeError, match="stale"):
-        ex._eval_compiled_matmul(out.node, compiled, stale, compute, values)
+        ex._eval_compiled(out.node, compiled, stale, compute, values)
 
 
 def test_c_run_rejects_stale_sum_buffer():
@@ -222,4 +222,4 @@ def test_c_run_rejects_stale_sum_buffer():
     )
     stale = Buffer.from_values([9.0, 9.0])
     with pytest.raises(RuntimeError, match="stale"):
-        ex._eval_compiled_reduction(out.node, compiled, [stale], compute, values)
+        ex._eval_compiled(out.node, compiled, [stale], compute, values)

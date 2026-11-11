@@ -49,6 +49,28 @@ def materialize_view(view, backend=None) -> Buffer:
     return (backend or default_backend()).compile_copy(view).run(view.base)
 
 
+def _bytes_read(kernel, out, buffers) -> int:
+    """Traffic one compiled kernel reads, per stage.
+
+    Formulas are the historical ones, kept byte-identical so recorded
+    numbers stay comparable: a write reads the input slice, a matmul reads
+    `out_numel * k` elements per operand, a reduction reads its input once,
+    and a fused group reads one output-sized pass per buffer.
+    """
+    if kernel.write is not None:
+        return sum(b.nbytes for b in buffers)
+    if kernel.matmul is not None:
+        out_numel = 1
+        for d in kernel.out_shape:
+            out_numel *= d
+        return out_numel * kernel.matmul.k * sum(b.dtype.itemsize for b in buffers)
+    if kernel.reduce is not None:
+        if len(buffers) == 1:
+            return buffers[0].nbytes
+        return sum(b.numel * b.dtype.itemsize for b in buffers)
+    return sum(out.numel * b.dtype.itemsize for b in buffers)
+
+
 class Executor:
     def __init__(self, stitch, backend=None):
         self.stitch = stitch
@@ -250,49 +272,6 @@ class Executor:
         if not compute:
             return
         pos = {n: i for i, n in enumerate(compute)}
-        pad_group = backend == "c" and len(compute) == 1 and compute[0].op is Op.PAD
-        if pad_group:
-            terminals = self._group_terminals(candidate, compute, consumers, keep)
-            try:
-                keys_enabled = replay is not None or compiled
-                fp = _fingerprint_group(compute, values, self) if keys_enabled else None
-                group_compiled = []
-                for t in terminals:
-                    key = fp
-                    if key is not None and replay is not None and key in replay.plans:
-                        replay.hits += 1
-                        cc = replay.plans[key]
-                    elif key is not None and compiled is not None and key in compiled:
-                        cc = compiled[key]
-                        if replay is not None:
-                            replay.plans[key] = cc
-                            replay.misses += 1
-                    else:
-                        cc = self.backend.compile_pad(
-                            compute,
-                            t,
-                            lambda n: self._resolve_for_kernel(n, values),
-                        )
-                        if replay is not None and key is not None:
-                            replay.plans[key] = cc
-                            replay.misses += 1
-                    group_compiled.append((t, cc))
-            except (UnsupportedKernel, KeyError, TypeError, ValueError):
-                pass
-            else:
-                bound_pad = (
-                    self._bind_buffers(compute, values) if group_compiled else None
-                )
-                for terminal, cc in group_compiled:
-                    self._track_store(
-                        values,
-                        terminal,
-                        self._eval_compiled_pad(
-                            terminal, cc, bound_pad, compute, values
-                        ),
-                    )
-                self._release_group(values, candidate, remaining, keep)
-                return
         route = route_group(compute)
         terminals = self._group_terminals(candidate, compute, consumers, keep)
         pos_pro = {n: i for i, n in enumerate(route.prologue)} if route else {}
@@ -335,19 +314,13 @@ class Executor:
             except (UnsupportedKernel, KeyError, TypeError, ValueError):
                 pass
             else:
-                for terminal, cc, sub, kind in group_entries:
+                for terminal, cc, sub, _kind in group_entries:
                     buffers = self._bind_buffers(sub, values)
-                    if kind == "fused":
-                        out = self._eval_compiled(terminal, cc, buffers, sub, values)
-                    elif kind == "matmul":
-                        out = self._eval_compiled_matmul(
-                            terminal, cc, buffers, sub, values
-                        )
-                    else:
-                        out = self._eval_compiled_reduction(
-                            terminal, cc, buffers, sub, values
-                        )
-                    self._track_store(values, terminal, out)
+                    self._track_store(
+                        values,
+                        terminal,
+                        self._eval_compiled(terminal, cc, buffers, sub, values),
+                    )
                 self._release_group(values, candidate, remaining, keep)
                 return
         if route is None and all(FAMILY.get(n.op) == "elementwise" for n in compute):
@@ -387,56 +360,7 @@ class Executor:
         self.stats["c_launches"] += 1
         self.stats["allocs"] += 1
         self.stats["bytes_written"] += out.nbytes
-        self.stats["bytes_read"] += sum(out.numel * b.dtype.itemsize for b in buffers)
-        return Handle(
-            node=terminal, shape=terminal.shape, dtype=terminal.dtype, buffer=out
-        )
-
-    def _eval_compiled_matmul(self, terminal, compiled, buffers, compute, values):
-        self._assert_fresh_binding(compute, values, buffers)
-        kernel = compiled.kernel
-        out = compiled.run(buffers)
-        self._record_call(terminal, compiled, compute, buffers)
-        self.stats["launches"] += 1
-        self.stats["c_launches"] += 1
-        self.stats["allocs"] += 1
-        self.stats["bytes_written"] += out.nbytes
-        out_numel = 1
-        for d in kernel.out_shape:
-            out_numel *= d
-        self.stats["bytes_read"] += (
-            out_numel * kernel.matmul.k * sum(b.dtype.itemsize for b in buffers)
-        )
-        return Handle(
-            node=terminal, shape=terminal.shape, dtype=terminal.dtype, buffer=out
-        )
-
-    def _eval_compiled_reduction(self, terminal, compiled, buffers, compute, values):
-        self._assert_fresh_binding(compute, values, buffers)
-        out = compiled.run(buffers)
-        self._record_call(terminal, compiled, compute, buffers)
-        self.stats["launches"] += 1
-        self.stats["c_launches"] += 1
-        self.stats["allocs"] += 1
-        self.stats["bytes_written"] += out.nbytes
-        if len(buffers) == 1:
-            self.stats["bytes_read"] += buffers[0].nbytes
-        else:
-            self.stats["bytes_read"] += sum(b.numel * b.dtype.itemsize for b in buffers)
-        return Handle(
-            node=terminal, shape=terminal.shape, dtype=terminal.dtype, buffer=out
-        )
-
-    def _eval_compiled_pad(self, terminal, compiled, buffers, compute, values):
-        self._assert_fresh_binding(compute, values, buffers)
-        out = compiled.run(buffers)
-        self._record_call(terminal, compiled, compute, buffers)
-        self.stats["launches"] += 1
-        self.stats["c_launches"] += 1
-        self.stats["allocs"] += 1
-        self.stats["bytes_written"] += out.nbytes
-        # Reads touch only the input slice, not the full output.
-        self.stats["bytes_read"] += sum(b.nbytes for b in buffers)
+        self.stats["bytes_read"] += _bytes_read(compiled.kernel, out, buffers)
         return Handle(
             node=terminal, shape=terminal.shape, dtype=terminal.dtype, buffer=out
         )
