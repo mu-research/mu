@@ -20,9 +20,12 @@ deciding whether to use it.
 
 ## Models and operations
 
-- No convolution, embeddings, dropout, or attention masks.
-- `MultiHeadAttention` is unmasked self-attention with no positional encoding.
-- No cross-entropy, L1, or other losses; only `MSELoss`.
+- No convolution or dropout. Embeddings, positional encoding, and additive or
+  causal attention masks exist; bool/padding/window masks and fused attention
+  are not yet supported.
+- `MultiHeadAttention` accepts an optional additive mask, including the causal
+  `-inf` mask; positional encoding is separate in `TransformerLM`.
+- Losses cover MSE and cross-entropy; no L1 or other losses.
 - Only SGD: no Adam, momentum, weight decay, or schedulers.
 - No data loading, batching, or dataset utilities.
 - No model persistence: no `save`/`load`, no checkpoints on disk.

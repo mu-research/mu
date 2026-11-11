@@ -113,11 +113,13 @@ matmul, and the `narrow` adjoint write. Matmul lowers through a tuned schedule
 per-kind compile/plan/route path left. The remaining ceiling is general
 cross-kind fusion and symbolic shapes.
 
-The target is one iteration-level IR: loop nests, index expressions, loads and
-stores, reductions, and matmul as a composite. `Stitch` stays the semantic
-graph; new capability composes on the IR instead of adding a per-kind slice.
-See the [Lowering IR roadmap](lowering-ir.md) for the decision, stages, and
-gates.
+The target is a general fused-region / iteration-level IR: loop nests, index
+expressions, loads and stores, reductions, and matmul as a composite. It is a
+general IR, not a typed stage per pattern; specializations such as attention
+are schedules or registered lowerings behind it, with the composed path as the
+fallback. `Stitch` stays the semantic graph; new capability composes on the IR
+instead of adding a per-kind slice. See the
+[Lowering IR roadmap](lowering-ir.md) for the decision, stages, and gates.
 
 ## Seams
 

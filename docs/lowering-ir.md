@@ -58,9 +58,13 @@ measured rather than assumed.
 
 ## Decision
 
-One lowering target: an **iteration-level IR** with loop nests, index
-expressions, loads and stores, reductions, and matmul as a composite of those.
+One lowering target: a **general fused-region / iteration-level IR** with loop
+nests, index expressions, loads and stores, reductions, and matmul as a
+composite of those.
 
+- The target is a general IR, not a typed compiler stage per pattern.
+  Specializations such as attention are schedules or registered lowerings
+  behind it, with the composed path as the fallback.
 - `Stitch` and `FAMILY` remain the semantic graph and the scheduler input.
 - The interpreter remains the correctness oracle; every lowering is
   differential-tested against it.
@@ -68,6 +72,9 @@ expressions, loads and stores, reductions, and matmul as a composite of those.
   per-kind `build_*` / `lower_*` / `compile_*` triple.
 - A tuned matmul emitter may remain as an autotuning variant of the composite,
   provided its numerics match.
+- The fused-region layer is general by structure, not by declaration. Prove it
+  with a second consumer before calling it general. Existing typed stages
+  migrate only when measured; a new typed macro stage is a regression.
 
 ## Current state
 
@@ -106,7 +113,8 @@ Stage 2.5 is implemented (2026-11-11). `PAD` is a `Write` stage on `Kernel`;
 `plan_pad`, the executor pad branch, and the session `"pad"` kind are deleted.
 571 tests pass; warm times, launches, peak live, and losses are unchanged.
 
-Remaining work is Stages 3-4 below: mixed-kind fusion and dynamic shapes.
+Remaining work is Stages 3-4 below: fused attention with a composed fallback,
+and dynamic shapes.
 
 ## Carried-over debts and the IR contract
 
@@ -177,10 +185,13 @@ workload changes the trade:
 
 - prologue and epilogue chains are elementwise only;
 - epilogues preserve shape and dtype;
-- one stage per group until Stage 3;
+- one stage per group for the existing `Kernel` stages; Stage 3 adds a general
+  fused-region layer for multi-stage patterns (attention first), without
+  replacing those stages;
 - float32 reductions accumulate in `double`;
 - bool and integer edge cases fall back to the interpreter;
-- fusion is single-consumer and legality-only, with no general cost model.
+- fusion is single-consumer and legality-only, with no general cost model; Stage
+  3 may add one measured short-S threshold.
 
 ### Contract acceptance
 
@@ -260,8 +271,8 @@ peak live, and losses are unchanged.
 
 **Gate:** matmul time and launches unchanged on the reference workloads.
 
-Deferred: per-side prologues (Stage 3) and epilogue-before-store (revisit with
-fused attention).
+Deferred: per-side prologues and epilogue-before-store; revisit only if a
+fused pattern needs them.
 
 ### Stage 2.5: fold `PAD` into `Kernel` (contract)
 
@@ -322,21 +333,34 @@ coverage.
 **Non-goals.** No predicated-store IR, no masked writes, no new PAD
 semantics; zero-fill + strided store stays the lowering until Stage 3.
 
-### Stage 3: mixed-kind groups and fused attention
+### Stage 3: general fused-region IR with a composed fallback
 
-**Goal:** the first runtime win from a uniform IR.
+**Goal:** the first runtime win from a general fused region while keeping the
+composed path.
 
-- Allow the scheduler to form groups that mix matmul and reduction.
-- Implement fused attention (score, mask, softmax, value) as one group at long
-  sequence length, without materializing the score matrix.
+- Keep composed attention as the correctness reference, the fallback for
+  unsupported patterns, and the training path until a fused backward lands.
+- Add a general fused-region IR: loops, indices, loads/stores, reductions, and
+  matmul stages. Attention is the first region builder; there is no typed
+  `Attention` stage.
+- Build fused LayerNorm as a second consumer through the same region IR, so
+  generality is proven rather than declared. Keep the existing `Kernel` stages
+  until migration is measured.
+- Lower the recognized region to one kernel at long sequence length, without
+  materializing the score matrix.
+- Dispatch to the fused path only when the pattern is supported and, after
+  measurement, profitable.
 
-**Acceptance:** fused attention matches recompute bit-for-bit on short
-sequences and within tolerance on long ones; causality still holds; gradients
-match the interpreted reference.
+**Acceptance:** the fused forward matches composed attention on short
+sequences and within tolerance on long ones; causality still holds; the fused
+backward matches the composed reference and gradcheck and uses the same IR as
+forward; fused LayerNorm lowers through the same IR; unsupported patterns
+still fall back. A forward-only checkpoint is not Stage 3 completion.
 
-**Gate:** peak live bytes for attention at seq 1024 and seq 4096, measured
-against the composed path (scores alone are 256 MiB and 4 GiB at batch 8,
-8 heads, float32). This is the memory number that justifies the stage.
+**Gate:** peak live bytes for attention at seq 1024 and seq 4096, forward and
+training, measured against the composed path (scores alone are 256 MiB and
+4 GiB at batch 8, 8 heads, float32). Stage 3 completes only when the fused
+backward gate passes; this is the memory number that justifies the stage.
 
 ### Stage 4: symbolic and dynamic shapes
 

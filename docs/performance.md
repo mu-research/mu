@@ -32,6 +32,17 @@ Two consequences:
 
 All modes use fixed seeds. `REF_BATCH` overrides the default batch size.
 
+## Stage 3 target workload (planned)
+
+`stage3-lm-train` is the end-to-end benchmark for the fused-region work. It is
+a char-level decoder-only transformer LM on Shakespeare, trained from scratch
+with SGD. The exact batch, sequence length, model width, heads, feed-forward
+width, block count, and step budget are fixed in Stage 3.0 and recorded here
+before any numbers are claimed.
+
+Recorded metrics: tokens/sec, time-to-target loss, peak live bytes, peak RSS,
+and compile/load time. TinyStories is deferred until a tokenizer exists.
+
 ## Reproduce
 
 From the repository root:
