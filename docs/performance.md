@@ -40,6 +40,10 @@ with SGD. The exact batch, sequence length, model width, heads, feed-forward
 width, block count, and step budget are fixed in Stage 3.0 and recorded here
 before any numbers are claimed.
 
+The synthetic attention baseline and the fused probe are recorded under
+[Stage 3.0](#stage-30-attention-baseline-and-fused-probe). The end-to-end LM
+benchmark is still planned.
+
 Recorded metrics: tokens/sec, time-to-target loss, peak live bytes, peak RSS,
 and compile/load time. TinyStories is deferred until a tokenizer exists.
 
@@ -62,6 +66,19 @@ With `uv`, use `uv run python bench/compare.py ...`.
 - `MU_TUNE=1` opts into a timed matmul tile search. It is off by default and is
   not on the first-use path; default tiles are 16x16x16, which the search also
   selects on the reference shapes.
+
+Stage 3.0 attention baseline and fused probe:
+
+```sh
+python bench/stage3.py                       # forward, S=64..1024
+python bench/stage3.py --mode train          # forward+backward graph
+python bench/fused_probe.py --check          # fused core vs composed core
+python bench/fused_probe.py --seq 256 512 1024
+python bench/fused_probe.py --threads 1      # serial comparison
+```
+
+Both write one JSON line per point and print the fitted law. `stage3.py` runs
+one process per sequence length so peak live accounting starts clean.
 
 ## Recorded numbers
 
@@ -110,6 +127,90 @@ planner could not model abandoned planning for the whole graph, and the
 resulting legacy path hit a binder bug in 28 reduction groups. Both are fixed,
 and the suite now pins the zero-interpreter result for `tiny-lm` and a
 transformer block. No arithmetic op was missing.
+
+## Stage 3.0: attention baseline and fused probe
+
+Measured 2026-11-11 on the environment above. Workload: self-attention over
+`(B, H, S, D) = (8, 8, S, 64)`, zeros input. `bench/stage3.py` runs one process
+per sequence length; `bench/compare.py attention` records groups, launches,
+peak live bytes, and warm time (median of three runs).
+
+Composed path, forward graph (9 groups: 5 attention core + 4 projections):
+
+| S | groups | launches | peak live | live S×S buffers | warm |
+|---|---|---|---|---|---|
+| 64 | 9 | 9 | 4.00 MiB | 4.00 | 12.4 ms |
+| 128 | 9 | 9 | 10.03 MiB | 2.51 | 27.4 ms |
+| 256 | 9 | 9 | 36.06 MiB | 2.25 | 67.2 ms |
+| 512 | 9 | 9 | 136.12 MiB | 2.13 | 179.9 ms |
+| 1024 | 9 | 9 | 528.25 MiB | 2.06 | 552.1 ms |
+
+Composed path, forward + backward graph (34 groups):
+
+| S | groups | launches | peak live | live S×S buffers | warm |
+|---|---|---|---|---|---|
+| 128 | 34 | 34 | 40.06 MiB | 10.02 | 69.2 ms |
+| 256 | 34 | 34 | 136.13 MiB | 8.51 | 177.3 ms |
+| 512 | 34 | 34 | 496.25 MiB | 7.75 | 523.5 ms |
+| 1024 | 34 | 34 | 1888.50 MiB | 7.38 | 2047.2 ms |
+
+Least-squares fit of `y = a*S^2 + c`:
+
+| Graph | `a` | `c` | live S×S buffers | predicted S=2048 | predicted S=4096 |
+|---|---|---|---|---|---|
+| forward | 525.9 B/S² | 2.78 MiB | 2.05 | 2.06 GiB | 8.22 GiB |
+| training | 1872.2 B/S² | 18.60 MiB | 7.31 | 7.33 GiB | 29.27 GiB |
+
+Linearity in the other factor, forward at `S=512` (peak live):
+
+| `B*H` | 1 | 4 | 16 | 64 |
+|---|---|---|---|---|
+| peak | 2.13 MiB | 8.51 MiB | 34.03 MiB | 136.12 MiB |
+| live S×S | 2.13 | 2.13 | 2.13 | 2.13 |
+
+The 2048 and 4096 rows are predictions from the fit, not measurements. They
+are falsified if a measured point exceeds them by more than 20%; they are not
+used as evidence until measured.
+
+## Fused probe
+
+Bench-only prototype (`bench/fused_probe.py`): one C kernel computing
+`QK -> online softmax -> PV`, with no mask, no backward, and no projections.
+It allocates q, k, v, and out and keeps one row accumulator in registers, so no
+S×S tensor exists. Validated against the composed core at `B=2, H=2, S=8, D=8`:
+max absolute difference 1.2e-7.
+
+Comparison is core-to-core, same host and matching thread count. "fused MiB"
+is allocated bytes (q, k, v, out); "composed MiB" is executor peak live.
+
+Threaded (10 cores):
+
+| S | composed ms | composed MiB | fused ms | fused MiB | time | memory |
+|---|---|---|---|---|---|---|
+| 256 | 27.59 | 32.06 | 15.80 | 16.00 | 1.75x | 2.00x |
+| 512 | 99.21 | 128.12 | 60.68 | 32.00 | 1.64x | 4.00x |
+| 1024 | 382.13 | 512.25 | 224.09 | 64.00 | 1.71x | 8.00x |
+
+Serial (1 thread):
+
+| S | composed ms | fused ms | time | memory |
+|---|---|---|---|---|
+| 256 | 37.69 | 68.71 | 0.55x | 2.00x |
+| 512 | 160.19 | 285.93 | 0.56x | 4.00x |
+| 1024 | 642.75 | 1154.46 | 0.56x | 8.00x |
+
+Reading: the memory advantage grows with S as expected (2x, 4x, 8x while S
+doubles), because the composed path holds about two S×S tensors and the fused
+kernel holds none. The time advantage is conditional: threaded, the prototype
+is about 1.7x faster; serial, the naive row loop is about 1.8x slower because
+it rereads all of k and v per query row (about 34 GiB of traffic at S=1024).
+A fused attention kernel therefore has to block query rows and key columns so
+k/v tiles stay in cache, and thread over row blocks. Fusion is not
+automatically faster.
+
+Not claimed: the LM benchmark (`stage3-lm-train`), backward for the fused path,
+masked attention, or any GPU result. The fused prototype is not the Stage 3
+implementation.
 
 ## Reading the numbers
 
