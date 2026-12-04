@@ -185,22 +185,19 @@ class CompiledCopy:
         return out_buffer
 
 
-_COPY_CACHE: dict = {}
-
-
 def compile_copy(view, allocator: CpuAllocator | None = None):
-    """Compiled contiguous copy of `view` (cached by shape/strides/dtypes)."""
+    """Compiled contiguous copy of `view`.
+
+    No private cache: `compile_source` already keys the compiled library by the
+    emitted source, so the artifact identity has one source. The wrapper is
+    rebuilt per call, which costs a few attribute sets and keeps `allocator`
+    honest.
+    """
     if not isinstance(view, View):
         raise TypeError(f"compile_copy needs a View, got {type(view).__name__}")
     in_shape = tuple(view.shape)
     in_strides = tuple(view.strides)
     offset = view.offset
     in_dtype = view.base.dtype
-    key = (in_shape, in_strides, offset, in_dtype.kind, in_dtype.bits)
-    hit = _COPY_CACHE.get(key)
-    if hit is not None:
-        return hit
     source = lower_copy(in_shape, in_strides, offset, in_dtype, in_dtype)
-    cc = CompiledCopy(in_shape, in_dtype, in_dtype, compile_source(source), allocator)
-    _COPY_CACHE[key] = cc
-    return cc
+    return CompiledCopy(in_shape, in_dtype, in_dtype, compile_source(source), allocator)

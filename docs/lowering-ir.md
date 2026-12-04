@@ -127,7 +127,8 @@ number.
 ### Debts
 
 Stage 1 resolved bind order and the fused/reduce dispatch; Stage 2 resolved the
-matmul cache and dispatch rows. The remaining entries are prologue/epilogue
+matmul cache and dispatch rows; Stage 3.0 deleted the copy memo, so the content
+hash is the only artifact key. The remaining entries are prologue/epilogue
 placement, per-side prologues, `keep` multi-output, and symbolic shapes.
 
 | Debt | Where | Consequence | Resolution | Proof |
@@ -136,7 +137,7 @@ placement, per-side prologues, `keep` multi-output, and symbolic shapes.
 | Epilogue is a second pass, not register-fused | `mu/backends/c/lower.py` (matmul and reduction epilogues) | launch count drops, but the output is written, re-read, and written again; traffic is unchanged | apply the epilogue to the accumulator before the store | bytes moved or wall time |
 | Bind order had two sources | `mu/kernel_ir.py:bound_input_nodes` and `mu/backends/c/runtime.py:bound_input_nodes` | a silent mismatch bound the wrong buffers; the copies said "keep in sync" | one function owns bind order; the runtime delegates | one shared implementation and a test |
 | Planning duplicates executor dispatch | `mu/executor/plan.py` and `mu/executor/interpreter.py` | divergence caused the `PAD` incident: the planner could not model a node the executor could | one dispatch path: plan and execute derive from the same group classification | no parallel branches remain |
-| Cache identity was scattered | `mu/executor/fingerprint.py` and `mu/backends/c/runtime.py:_COPY_CACHE` | the matmul key builders are gone; copy still has its own key | one result key plus the content hash; the copy key is the remaining case | one key builder and a differential test |
+| Cache identity was scattered | `mu/executor/fingerprint.py` and `mu/backends/c/runtime.py:_COPY_CACHE` | the matmul key builders are gone and the copy memo is deleted; the content hash is the only artifact key | one result key plus the content hash | `tests/test_session.py` compares planned and compiled sources |
 | Both-side prologue guard is over-broad | `mu/kernel_ir.py:build_matmul` rejects any group with prologues on both sides | two independent per-side prologues are rejected even though only a node feeding both operands is unsafe | reject only a node shared by both operands; allow independent per-side chains | a test with a prologue on each side |
 | `keep` terminals force the interpreter | `mu/executor/interpreter.py` (extra terminals branch) | checkpointing can silently de-optimize a fused chain | multi-output kernels | coverage test with `keep` |
 | Symbolic shapes rejected | `mu/kernel_ir.py:_concrete_shape` | decode/KV-cache graphs fall back | symbolic-capable dims in the IR and cache key | a decode-shaped test at Stage 4 |

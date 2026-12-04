@@ -141,6 +141,19 @@ Do not merge these; they are boundaries, not copies:
   diagnostics can monkeypatch them (see `bench/cold_breakdown.py`).
 - **Plan and compile themselves.** Planning without buffers is a real mode.
 
+## Deviations from staged decision-making
+
+These are not duplicate code. They are places where a decision is made later
+than the information allows, or a rule blocks a legal fusion. Dispositions are
+recorded so they are not rediscovered.
+
+| Deviation | Disposition |
+|---|---|
+| Planner re-derives view address math (`executor/plan.py` vs `executor/interpreter.py` vs `storage.py`) | Fix after Stage 3A, as item 4 below. Dispatch duplication is already gone; only the address rules remain. |
+| Copy compile had a private cache key (`_COPY_CACHE`) | Fixed 2026-12-04: deleted. `compile_source` hashes the emitted source, so the artifact identity has one source. |
+| Scheduler rule gaps | `x @ w + b` does fuse (epilogue experiment, launches 338 to 287). The softmax `max` to `sub`/`exp` join is blocked by "groups never mix matmul and reduction"; that is a Stage 3 capability, not a scheduler tweak. |
+| Elementwise/reduction kernels are not threaded | Deferred optimization, not a principle violation. Revisit after 3A and before the Stage 3 threshold, as its own measured change with a size threshold. |
+
 ## Order of work
 
 Each step is its own change with its own gate, smallest first:
