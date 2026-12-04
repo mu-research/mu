@@ -182,31 +182,40 @@ max absolute difference 1.2e-7.
 
 Comparison is core-to-core, same host and matching thread count. "fused MiB"
 is allocated bytes (q, k, v, out); "composed MiB" is executor peak live.
+"matmul" times only the two composed matmuls (QK and PV); "tail" is the
+composed softmax chain, which mu runs in serial elementwise/reduction kernels.
 
-Threaded (10 cores):
+Threaded (10 cores), fused blocked at 32 query rows:
 
-| S | composed ms | composed MiB | fused ms | fused MiB | time | memory |
-|---|---|---|---|---|---|---|
-| 256 | 27.59 | 32.06 | 15.80 | 16.00 | 1.75x | 2.00x |
-| 512 | 99.21 | 128.12 | 60.68 | 32.00 | 1.64x | 4.00x |
-| 1024 | 382.13 | 512.25 | 224.09 | 64.00 | 1.71x | 8.00x |
+| S | composed ms | composed MiB | matmul ms | tail ms | fused ms | fused MiB | speed | memory |
+|---|---|---|---|---|---|---|---|---|
+| 256 | 24.97 | 32.06 | 14.12 | 10.84 | 17.37 | 16.00 | 1.44x | 2.00x |
+| 512 | 98.44 | 128.12 | 50.82 | 47.62 | 63.30 | 32.00 | 1.56x | 4.00x |
+| 1024 | 386.64 | 512.25 | 195.53 | 191.11 | 240.88 | 64.00 | 1.61x | 8.00x |
 
 Serial (1 thread):
 
-| S | composed ms | fused ms | time | memory |
-|---|---|---|---|---|
-| 256 | 37.69 | 68.71 | 0.55x | 2.00x |
-| 512 | 160.19 | 285.93 | 0.56x | 4.00x |
-| 1024 | 642.75 | 1154.46 | 0.56x | 8.00x |
+| S | composed ms | composed MiB | matmul ms | tail ms | fused ms | speed | memory |
+|---|---|---|---|---|---|---|---|
+| 256 | 47.15 | 32.06 | 30.53 | 16.61 | 71.62 | 0.66x | 2.00x |
+| 512 | 162.95 | 128.12 | 116.77 | 46.18 | 282.54 | 0.58x | 4.00x |
+| 1024 | 634.54 | 512.25 | 457.98 | 176.56 | 1140.78 | 0.56x | 8.00x |
 
 Reading: the memory advantage grows with S as expected (2x, 4x, 8x while S
 doubles), because the composed path holds about two S×S tensors and the fused
 kernel holds none. The time advantage is conditional: threaded, the prototype
-is about 1.7x faster; serial, the naive row loop is about 1.8x slower because
-it rereads all of k and v per query row (about 34 GiB of traffic at S=1024).
-A fused attention kernel therefore has to block query rows and key columns so
-k/v tiles stay in cache, and thread over row blocks. Fusion is not
-automatically faster.
+is 1.44-1.61x faster; serial, it is 1.5-1.8x slower.
+
+Blocking was tested directly (`--block 1/8/16/32/64` at S=1024): time changes by
+under 7%, inside the noise. So the serial deficit is **not** k/v traffic; the
+fused kernel is compute-bound, and its scalar dot plus online-softmax work is
+less efficient per element than mu's tiled matmul. Blocking alone does not fix
+it; vectorized tiling would.
+
+The composed tail is 28-49% of composed time and runs in serial kernels, because
+mu threads matmul only. Threading the elementwise/reduction kernels would close
+much of the threaded gap, so the time comparison is not settled until that is
+measured. Fusion's case at this size is memory, not time.
 
 Not claimed: the LM benchmark (`stage3-lm-train`), backward for the fused path,
 masked attention, or any GPU result. The fused prototype is not the Stage 3
