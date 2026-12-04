@@ -1,19 +1,19 @@
 """Planning: lower a group without compiling, for session bundling."""
 
-from mu.kernel_ir import build_kernel
+from mu.backends.protocol import NeedsTuning
 
-from . import tune
-from .lower import lower
+from .group import lower_group
 
 
 def plan_group(nodes, terminal, resolve_input):
     """Lower one group without compiling.
 
     Returns (kernel, source) so a session can bundle many groups into one
-    shared library before compiling once. Raises UnsupportedKernel exactly
-    where compile_group would.
+    shared library before compiling once. Raises `UnsupportedKernel` exactly
+    where compiling would, and `NeedsTuning` when a matmul needs the timed tile
+    search (which needs real buffers).
     """
-    kernel = build_kernel(list(nodes), terminal, resolve_input)
-    if kernel.matmul is not None:
-        return tune.plan_matmul_kernel(kernel)
-    return kernel, lower(kernel)
+    kernel, source = lower_group(nodes, terminal, resolve_input)
+    if source is None:
+        raise NeedsTuning("matmul needs the timed tile search")
+    return kernel, source

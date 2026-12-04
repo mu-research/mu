@@ -5,9 +5,7 @@ diagnostic monkeypatching — e.g. `bench/cold_breakdown.py` timing
 `runtime.compile_group` — still reaches the implementation.
 """
 
-from mu.kernel_ir import build_kernel
-
-from . import plan, runtime, tune
+from . import plan, runtime
 
 
 class CBackend:
@@ -23,10 +21,9 @@ class CBackend:
         return runtime.compile_copy(view)
 
     def compile_group(self, nodes, terminal, resolve_input, allocator=None):
-        kernel = build_kernel(list(nodes), terminal, resolve_input)
-        if kernel.matmul is not None:
-            return tune.compile_matmul_kernel(kernel, allocator=allocator)
-        return runtime.compile_kernel(kernel, allocator=allocator)
+        return runtime.compile_group(
+            nodes, terminal, resolve_input, allocator=allocator
+        )
 
     def plan_group(self, nodes, terminal, resolve_input):
         return plan.plan_group(nodes, terminal, resolve_input)

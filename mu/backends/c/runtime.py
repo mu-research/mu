@@ -4,12 +4,10 @@ import ctypes
 from typing import Any
 
 from mu.device import CpuAllocator, CpuDevice
-from mu.kernel_ir import (
-    bound_input_nodes as _bound_input_nodes,
-    build_kernel,
-)
+from mu.kernel_ir import bound_input_nodes as _bound_input_nodes
 from mu.storage import Buffer, View
 
+from .group import lower_group
 from .lower import lower, lower_copy
 from .render import _CTYPES
 
@@ -126,8 +124,13 @@ def compile_kernel(kernel, allocator: CpuAllocator | None = None):
 def compile_group(
     nodes, terminal, resolve_input, allocator: CpuAllocator | None = None
 ):
-    """Compile a fused, reduction, or matmul group through one kernel class."""
-    return compile_kernel(build_kernel(list(nodes), terminal, resolve_input), allocator)
+    """Compile a fused, reduction, matmul, or write group through one kernel."""
+    kernel, source = lower_group(nodes, terminal, resolve_input)
+    if source is None:
+        from . import tune
+
+        return tune.compile_matmul_kernel(kernel, allocator=allocator)
+    return CompiledKernel(kernel, compile_source(source), allocator=allocator)
 
 
 class CompiledCopy:

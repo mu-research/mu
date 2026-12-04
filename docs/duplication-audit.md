@@ -29,7 +29,7 @@ they are duplicates, not a separation.
 | Site | Copies | Verdict | Action |
 |---|---|---|---|
 | Fusion classification | `scheduler.py`, `executor/routing.py`, `kernel_ir.split_*` | Separation, one restated rule | Share the both-side guard |
-| Plan vs compile | `backends/c/plan.py`, `backends/c/runtime.py`, `backends/c/tune.py` | Required split, duplicated bodies | One `lower_group` + `compile` |
+| Plan vs compile | `backends/c/plan.py`, `backends/c/runtime.py`, `backends/c/tune.py` | Required split, duplicated bodies | Done: one `lower_group` |
 | View address math | `storage.py`, `executor/interpreter.py`, `executor/plan.py` | Partly duplicated | One evaluator, buffer factory |
 | Slot allocation | `executor/slots.py` (`assign_slots`, `assign_from_calls`) | Shared algorithm | One allocator, order parameter |
 | Compiled runners | `CompiledKernel`, `CompiledPad` | Real duplication | Done: `PAD` folded |
@@ -60,16 +60,20 @@ and green; no change to scheduled group counts.
 
 Planning must lower **before** execution (no buffers exist yet) so a
 [compile session](../mu/executor/session.py) can bundle many groups into one
-translation unit. That split is required. The duplication is the body:
+translation unit. That split is required. The duplication was the body:
 
 - `mu/backends/c/plan.py` `plan_group`: `build_kernel` + `lower`.
 - `mu/backends/c/runtime.py` `compile_group`: the same two steps, then
   `compile_source`.
-- `mu/backends/c/tune.py` `plan_matmul_kernel` / `compile_matmul_kernel`: the
-  same pattern for the tuned schedule.
+- `mu/backends/c/tune.py`: the matmul lower/compile pair restated the same
+  pattern for the tuned schedule.
 
-**Action.** One `lower_group(...) -> (kernel, source)`, plus `compile_source`.
-Planning returns the pair; compiling compiles it.
+Those now share `group.lower_group`, which builds and lowers once and returns
+`(kernel, source)`. `plan_group` returns the pair or raises `NeedsTuning`;
+`compile_group` compiles it, retrying through `tune.compile_matmul_kernel` only
+when the timed tile search needs real buffers. The tuned pair shares
+`_apply_schedule` and `lower_matmul_kernel`.
+
 **Gate.** `tests/test_session.py` (including its monkeypatch of
 `c_plan.plan_group`), `bench/cold_breakdown.py` monkeypatching
 `runtime.compile_group`, and unchanged compile counts.
@@ -143,7 +147,8 @@ Each step is its own change with its own gate, smallest first:
 
 1. ~~Share the both-side prologue guard (one function, three callers).~~ Done:
    the rule lives in `split_matmul_group`; callers surface it.
-2. Collapse `plan_*`/`compile_*` into `lower_group` plus `compile_source`.
+2. ~~Collapse `plan_*`/`compile_*` into `lower_group` plus `compile_source`.~~
+   Done: `group.lower_group` is the one build-and-lower entry.
 3. Share the slot allocator; keep both entry points.
 4. Unify the view evaluator with a buffer factory.
 

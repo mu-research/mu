@@ -73,7 +73,7 @@ def _matmul_thread_count(kernel) -> int:
 
 
 def _compile_scheduled(kernel, tiles, nthreads, allocator=None):
-    kernel.schedule = MatmulSchedule("tuned", tiles, nthreads)
+    _apply_schedule(kernel, tiles, nthreads)
     return runtime.CompiledKernel(
         kernel, runtime.compile_source(lower(kernel)), allocator=allocator
     )
@@ -128,6 +128,10 @@ def _tune_tiles(kernel):
     return tiles
 
 
+def _apply_schedule(kernel, tiles, nthreads):
+    kernel.schedule = MatmulSchedule("tuned", tiles, nthreads)
+
+
 def compile_matmul_kernel(kernel, allocator: CpuAllocator | None = None):
     """Choose the schedule, lower, and compile one unified matmul kernel."""
     nthreads = _matmul_thread_count(kernel)
@@ -138,11 +142,15 @@ def compile_matmul_kernel(kernel, allocator: CpuAllocator | None = None):
     return _compile_scheduled(kernel, tiles, nthreads, allocator)
 
 
-def plan_matmul_kernel(kernel):
-    """Choose the schedule and lower one matmul kernel without compiling."""
+def lower_matmul_kernel(kernel):
+    """Choose the schedule and lower one matmul kernel without compiling.
+
+    Raises `NeedsTuning` when a timed tile search is required; that path needs
+    real buffers and is retried by `compile_matmul_kernel`.
+    """
     nthreads = _matmul_thread_count(kernel)
     tiles = _choose_tiles(kernel)
-    kernel.schedule = MatmulSchedule("tuned", tiles, nthreads)
+    _apply_schedule(kernel, tiles, nthreads)
     return kernel, lower(kernel)
 
 
