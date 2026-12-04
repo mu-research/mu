@@ -566,8 +566,6 @@ def _build_matmul_kernel(nodes, terminal, resolve_input):
     in_group = set(nodes)
     (a_node, b_node) = node.inputs
     pro_a, pro_b, epi = split_matmul_group(nodes, node)
-    if pro_a and pro_b:
-        raise UnsupportedKernel("matmul prologue feeds both operands; stays split")
     if any(FAMILY.get(n.op) != "elementwise" for n in pro_a + pro_b + epi):
         raise UnsupportedKernel("matmul prologue/epilogue must be elementwise")
 
@@ -719,8 +717,10 @@ def split_matmul_group(nodes, node):
 
     Consumers of the matmul are epilogue nodes; nodes feeding exactly one
     operand are that side's prologue. A node feeding both operands, or
-    feeding neither side, is rejected by the builder (stays split, as
-    today). Shared with the executor so both sides agree.
+    feeding neither side, is rejected; so is any group with a prologue on
+    **both** sides. This is the one place the both-side rule lives:
+    `build_kernel` and `route_group` surface it instead of restating it.
+    Shared with the executor so both sides agree.
     """
     in_group = set(nodes)
     (a_node, b_node) = node.inputs
@@ -745,6 +745,8 @@ def split_matmul_group(nodes, node):
                 pro_b.append(n)
             else:
                 raise UnsupportedKernel("matmul group has an unattached node")
+    if pro_a and pro_b:
+        raise UnsupportedKernel("matmul prologue feeds both operands; stays split")
     return pro_a, pro_b, epi
 
 

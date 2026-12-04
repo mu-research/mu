@@ -73,6 +73,20 @@ def test_matmul_both_sides_rejected():
         )
 
 
+def test_split_matmul_group_owns_both_side_rule():
+    # One predicate: independent prologues on each side stay split, and the
+    # split is where the rule lives rather than in build_kernel or route.
+    from mu.executor.routing import route_group
+
+    a = Tensor([[1.0, 2.0], [3.0, 4.0]])
+    b = Tensor([[1.0, 0.0], [0.0, 1.0]])
+    compute = Stitch(((a * 2.0).matmul(b + 1.0)).node).topo_sort()
+    (node,) = [n for n in compute if n.op is Op.MATMUL]
+    with pytest.raises(UnsupportedKernel, match="both operands"):
+        split_matmul_group(compute, node)
+    assert route_group([n for n in compute if n.op is not Op.MATMUL] + [node]) is None
+
+
 def test_reduction_prologue_and_epilogue():
     a = Tensor([[1.0, 2.0], [3.0, 4.0]])
     compute = _group_of((a * 2.0).sum() / 4.0)

@@ -44,14 +44,13 @@ Three readers describe one scheduled group:
 - `mu/kernel_ir.py` (`split_matmul_group`, `split_reduction_group`) decides
   sub-group membership when building the kernel.
 
-These answer different questions, so all three stay. The duplication is that
-one legality rule is restated: a matmul with a prologue on **both** operands
-must stay split. `split_matmul_group` detects the unsafe case where one node
-feeds both operands; `build_kernel` raises `UnsupportedKernel` and
-`route_group` returns `None`, and both restate a **broader** rule that rejects
-any both-side group. That broader rule is the debt recorded in
-[the lowering roadmap](lowering-ir.md) as "both-side prologue guard is
-over-broad".
+These answer different questions, so all three stay. The duplication was that
+one legality rule was restated: a matmul with a prologue on **both** operands
+must stay split. It now lives in `split_matmul_group` only; `build_kernel`
+raises `UnsupportedKernel` and `route_group` returns `None` through it. The
+rule is still **broader** than the shared-node case, which is the debt recorded
+in [the lowering roadmap](lowering-ir.md) as "both-side prologue guard is
+over-broad"; relaxing it is a separate change.
 
 **Action.** Let the other two call the shared rule instead of re-deriving it.
 **Gate.** `tests/test_group_split.py`, `tests/test_stage1_routing.py` unchanged
@@ -142,7 +141,8 @@ Do not merge these; they are boundaries, not copies:
 
 Each step is its own change with its own gate, smallest first:
 
-1. Share the both-side prologue guard (one function, three callers).
+1. ~~Share the both-side prologue guard (one function, three callers).~~ Done:
+   the rule lives in `split_matmul_group`; callers surface it.
 2. Collapse `plan_*`/`compile_*` into `lower_group` plus `compile_source`.
 3. Share the slot allocator; keep both entry points.
 4. Unify the view evaluator with a buffer factory.

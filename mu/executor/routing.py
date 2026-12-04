@@ -46,10 +46,11 @@ def route_group(compute):
     """Classify one scheduled group: MatmulRoute, ReductionRoute, WriteRoute, or None.
 
     Matmul groups hold exactly one heavy node and only elementwise nodes
-    besides it; a both-side or unattached prologue returns None so the caller
-    falls back. Reduction groups hold exactly one reduction and only
-    elementwise nodes besides it. Write groups hold exactly one write node and
-    nothing else; anything else is a fused group.
+    besides it; a both-side or unattached prologue raises `UnsupportedKernel`
+    from the split rule, so the caller falls back. Reduction groups hold
+    exactly one reduction and only elementwise nodes besides it. Write groups
+    hold exactly one write node and nothing else; anything else is a fused
+    group.
     """
     heavies = [n for n in compute if FAMILY.get(n.op) == "heavy"]
     if heavies:
@@ -60,8 +61,6 @@ def route_group(compute):
         try:
             pro_a, pro_b, _ = split_matmul_group(compute, heavies[0])
         except UnsupportedKernel:
-            return None
-        if pro_a and pro_b:
             return None
         return MatmulRoute(heavies[0], pro_a + pro_b)
 
