@@ -35,10 +35,26 @@ All modes use fixed seeds. `REF_BATCH` overrides the default batch size.
 ## Stage 3 target workload (planned)
 
 `stage3-lm-train` is the end-to-end benchmark for the fused-region work. It is
-a char-level decoder-only transformer LM on Shakespeare, trained from scratch
-with SGD. The exact batch, sequence length, model width, heads, feed-forward
-width, block count, and step budget are fixed in Stage 3.0 and recorded here
-before any numbers are claimed.
+a char-level decoder-only transformer LM on a public-domain Shakespeare sample,
+trained from scratch with SGD. Configuration is fixed here before any number is
+claimed:
+
+| Knob | Value |
+|---|---|
+| batch | 8 |
+| sequence length | 256 |
+| d_model | 128 |
+| heads | 4 |
+| d_ff | 512 |
+| blocks | 2 |
+| vocab | 96 (character level) |
+| steps | 100 |
+| optimizer | SGD, lr 0.05 |
+
+Recorded metrics: tokens/sec, time to loss < 2.0, peak live bytes, peak RSS,
+and compile/load time. The corpus and the fixed train/validation split are
+vendored with the benchmark when it lands; TinyStories is deferred until a
+tokenizer exists.
 
 The synthetic attention baseline and the fused probe are recorded under
 [Stage 3.0](#stage-30-attention-baseline-and-fused-probe). The end-to-end LM

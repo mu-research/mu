@@ -16,6 +16,8 @@ autograd, and a compiled C backend with zero runtime dependencies.
 - [Architecture](architecture.md) — graph, scheduler, kernel IR, C backend,
   device seam.
 - [Lowering IR roadmap](lowering-ir.md) — target IR, staged migration, gates.
+- [Fused-region IR contract](region-ir.md) — Stage 3 descriptor, legality, and
+  gates.
 - [Duplication audit](duplication-audit.md) — where one decision is implemented
   more than once, which copies are deliberate, and the collapse order.
 - [Performance](performance.md) — workloads, commands, measured numbers, and

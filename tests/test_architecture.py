@@ -16,6 +16,7 @@ LAYERS: dict[str, tuple[str, ...]] = {
     "dtype": (),
     "storage": ("dim", "dtype"),
     "stitch": ("dim", "dtype"),
+    "regions": (),
     "tensor": ("dim", "dtype", "storage", "stitch", "executor", "scheduler"),
     "scheduler": ("stitch", "dim"),
     "kernel_ir": ("stitch", "dim"),

@@ -33,6 +33,7 @@ direction.
 ```text
 dim              leaf
 dtype            leaf
+regions          leaf
 storage          -> dim, dtype
 stitch           -> dim, dtype
 scheduler        -> stitch, dim

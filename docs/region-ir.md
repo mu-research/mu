@@ -1,0 +1,159 @@
+# Fused-region IR contract
+
+Status: **proposed 2026-12-04. Stage 3.0. No region is built or lowered yet.**
+This page is the public contract for the lowering layer that
+[the roadmap](lowering-ir.md) calls Stage 3. It follows
+[the contract template](design-contract-template.md).
+
+## Problem
+
+Attention materializes an `S x S` score and probability tensor per batch item
+and head, because each stage is its own kernel. Measured on `(B, H, S, D) =
+(8, 8, S, 64)`:
+
+| Graph | live S×S buffers | peak @S=1024 | predicted @S=4096 |
+|---|---|---|---|
+| forward | 2.05 | 528 MiB | 8.22 GiB |
+| forward + backward | 7.31 | 1.84 GiB | 29.27 GiB |
+
+The current `Kernel` holds one stage (fused, reduce, matmul, or write) and the
+scheduler never mixes matmul and reduction, so `matmul -> softmax -> matmul`
+cannot be expressed at all. This is a capability ceiling, not just a cost.
+
+## Decision
+
+Add a **general fused-region IR**: loops, index expressions, loads and stores,
+reductions, matmul stages, tile and thread axes, and intermediates. It is a
+lowering layer, not a typed stage per pattern.
+
+- Attention is the first **region builder**; there is no typed `Attention`
+  stage.
+- Fused LayerNorm is the second builder, so generality is proven rather than
+  declared.
+- The existing `Kernel` stages stay. They migrate to regions only if a measured
+  workload justifies it.
+- The composed attention path stays as the correctness oracle, the fallback for
+  unsupported patterns, and the training path until 3B lands.
+- Selection goes through one predicate, `should_fuse_region(desc, backend)`.
+  There is no `if S > N` scattered through the scheduler, route, or emitter.
+
+## Evidence
+
+From [Performance](performance.md#stage-30-attention-baseline-and-fused-probe),
+all measured on the development host:
+
+- Composed peak is `k·B·H·S²·4 + c` with `k = 2.05` forward and `7.31`
+  training, linear in `B·H` and quadratic in `S`.
+- A bench-only fused kernel matches the composed core to 1.2e-7, is 1.44-1.61x
+  faster threaded at S=256-1024, and uses 2x/4x/8x less memory.
+- Serial, the same fused kernel is 1.5-1.8x slower. Blocking query rows by
+  1-64 changes time by under 7%, so the deficit is compute efficiency, not k/v
+  traffic.
+- The composed softmax tail is 28-49% of composed time and runs in serial
+  elementwise/reduction kernels, because mu threads matmul only.
+
+## Assumptions and falsifiers
+
+- Assumption: the attention core is recognizable as one single-consumer chain
+  from `QK` through softmax to `PV`.
+  Falsified by: a shared score tensor, a different normalization, or a branch
+  that must be materialized.
+- Assumption: a tiled fused kernel removes the S×S term for every supported
+  layout and mask.
+  Falsified by: a measured peak that still grows as `S²`, or a required
+  materialized intermediate in the supported matrix.
+- Assumption: the fused backward can recompute probabilities from per-row
+  statistics without exceeding the composed memory.
+  Falsified by: saved state growing with `S²`, or a training peak at or above
+  the composed path.
+- Assumption: the composed path stays reachable and correct for every
+  unsupported input.
+  Falsified by: an unsupported mask or layout failing instead of falling back.
+- Assumption: the CPU result generalizes to a GPU backend.
+  Falsified by: a GPU measurement where fused does not win; the CPU numbers are
+  not used as a GPU claim.
+
+## Invariants
+
+- The semantic graph (`Op`, `FAMILY`, `Stitch`, `Scheduler`) and public
+  `Tensor` semantics do not change.
+- Shape, broadcast, stride, and dtype logic stays in `dim`, `dtype`, `storage`,
+  and `ShapeInference`; the descriptor reuses them.
+- One bind order, one cache identity, one dispatch path remain single-sourced.
+- The composed path remains the oracle and fallback; unsupported attention
+  graphs never fail silently.
+- No new dependencies, no GPU work, no dynamic shapes in Stage 3.
+- A fused kernel is a schedule of the region IR, not a second IR.
+
+## Single sources of truth
+
+- **Region legality**: one predicate decides whether a group is a region
+  candidate; scheduler, route, and planner call it.
+- **Fusion policy**: one `should_fuse_region(desc, backend)`; no duplicated
+  thresholds.
+- **Mask semantics**: one `MaskSpec` normalizer (`none`, `additive`, `causal`);
+  `Tensor.softmax` stays the composed definition.
+- **Numeric policy**: the descriptor carries storage, accumulation, and
+  softmax-stat dtypes; the emitter does not guess.
+- **Lowering**: one region entry inside the existing `lower()`; no per-pattern
+  emitter entry point.
+
+## Deletion rule
+
+- Do not delete the composed attention path, even after a fused backward lands;
+  it is the oracle and fallback.
+- Delete temporary routes, caches, or session kinds in the same change that
+  makes the unified path pass the A/B checks.
+- Do not add a typed macro stage when a region builder can express the pattern.
+- A region lowerer that only fits attention is a special case with extra steps;
+  it must also lower fused LayerNorm, or it is deleted.
+
+## Metric and proof
+
+Stage 3.0 records the baseline and fixes the contracts; it changes no behavior.
+
+- Region spec, descriptor, legality predicate, and policy are tested.
+- `stage3-lm-train` is defined before any number is claimed.
+- The suite stays green.
+
+Stages 3A and 3B are gated as recorded in
+[the roadmap](lowering-ir.md#stage-3-general-fused-region-ir-with-a-composed-fallback):
+peak live below the composed path at `S=1024` and `S=4096` with no S×S
+intermediate, launches down, short sequences not regressed, and a fused
+backward that matches the composed reference and gradcheck.
+
+## Stages
+
+1. **3.0** — baseline, region spec, descriptor, legality, policy, benchmark
+   definition. No behavior change.
+2. **3A** — region IR plus one lowering path; attention and fused LayerNorm as
+   builders; forward only.
+3. **3B** — fused backward through the same IR; required for completion.
+4. **3C** — threshold from the measured crossover; cleanup.
+
+## Non-goals
+
+- Replacing the existing `Kernel` stages in Stage 3.
+- A general compiler beyond the tested region scope.
+- Bool/padding/window masks, cross-attention, GQA, dropout, RoPE, KV cache, or
+  GPU.
+- Dynamic or symbolic shapes (Stage 4).
+- Removing the interpreter fallback.
+
+## Accepted tradeoffs
+
+- The region IR starts with two consumers and one backend. It is general by
+  structure, not a full replacement.
+- Two paths mean the composed path must stay tested and reachable; a silent
+  fallback is a regression.
+- Forward-only 3A does not reduce training memory; the training gate waits for
+  3B.
+- A short-sequence threshold is expected, because the fused kernel is
+  compute-bound on CPU and its overhead does not amortize at small S.
+
+## References
+
+- [Lowering IR roadmap](lowering-ir.md)
+- [Architecture](architecture.md)
+- [Performance](performance.md)
+- [Limitations](limitations.md)

@@ -336,6 +336,9 @@ semantics; zero-fill + strided store stays the lowering until Stage 3.
 
 ### Stage 3: general fused-region IR with a composed fallback
 
+The public contract — descriptor, mask surface, legality matrix, selection
+policy, and gates — is [the fused-region IR contract](region-ir.md).
+
 **Goal:** the first runtime win from a general fused region while keeping the
 composed path.
 
