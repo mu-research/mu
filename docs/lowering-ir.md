@@ -1,8 +1,8 @@
 # Lowering IR roadmap
 
-Status: **decision recorded 2026-11-08. The backend still lowers per group
-kind; the stages below are the migration.** Each stage is gated on a named
-workload and a measured number, in that order.
+Status: **decision recorded 2026-11-08. Stages 0-2.5 are implemented; Stages
+3-4 remain.** Each stage is gated on a named workload and a measured number,
+in that order.
 
 This page records the target lowering design, why it is the right target for a
 production framework, and the order the current per-kind lowering is replaced.

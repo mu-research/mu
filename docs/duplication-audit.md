@@ -46,9 +46,12 @@ Three readers describe one scheduled group:
 
 These answer different questions, so all three stay. The duplication is that
 one legality rule is restated: a matmul with a prologue on **both** operands
-must stay split. It appears in `build_kernel` (which raises `UnsupportedKernel`),
-in `route_group` (which returns `None`), and in `split_matmul_group` (which
-raises). Only `split_matmul_group` makes the decision; the other two restate it.
+must stay split. `split_matmul_group` detects the unsafe case where one node
+feeds both operands; `build_kernel` raises `UnsupportedKernel` and
+`route_group` returns `None`, and both restate a **broader** rule that rejects
+any both-side group. That broader rule is the debt recorded in
+[the lowering roadmap](lowering-ir.md) as "both-side prologue guard is
+over-broad".
 
 **Action.** Let the other two call the shared rule instead of re-deriving it.
 **Gate.** `tests/test_group_split.py`, `tests/test_stage1_routing.py` unchanged
@@ -60,9 +63,9 @@ Planning must lower **before** execution (no buffers exist yet) so a
 [compile session](../mu/executor/session.py) can bundle many groups into one
 translation unit. That split is required. The duplication is the body:
 
-- `mu/backends/c/plan.py` `plan_group` / `plan_pad`: `build_kernel` + `lower`.
-- `mu/backends/c/runtime.py` `compile_group` / `compile_pad`: the same two
-  steps, then `compile_source`.
+- `mu/backends/c/plan.py` `plan_group`: `build_kernel` + `lower`.
+- `mu/backends/c/runtime.py` `compile_group`: the same two steps, then
+  `compile_source`.
 - `mu/backends/c/tune.py` `plan_matmul_kernel` / `compile_matmul_kernel`: the
   same pattern for the tuned schedule.
 
