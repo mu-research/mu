@@ -152,6 +152,9 @@ class Kernel:
     use that order. For fused kernels `node_dtypes` drives the per-op
     temporaries; reduce bodies use `out_dtype` for their temporaries. A write
     kernel has empty `ops` and a `Write` stage instead.
+
+    `acc_dtype`, when set, is the accumulator dtype for the reduce or matmul
+    stage; None leaves the backend policy for that stage.
     """
 
     __slots__ = (
@@ -168,6 +171,7 @@ class Kernel:
         "write",
         "schedule",
         "epilogue",
+        "acc_dtype",
     )
 
     def __init__(
@@ -185,6 +189,7 @@ class Kernel:
         write=None,
         schedule=None,
         epilogue=None,
+        acc_dtype=None,
     ):
         self.out_shape = out_shape
         self.out_strides = out_strides
@@ -207,12 +212,15 @@ class Kernel:
             raise ValueError("a schedule requires a matmul kernel")
         if reduce is None and matmul is None and epilogue is not None:
             raise ValueError("a fused kernel cannot have an epilogue")
+        if acc_dtype is not None and reduce is None and matmul is None:
+            raise ValueError("acc_dtype requires a reduce or matmul stage")
         self.loop_shape = tuple(out_shape) if loop_shape is None else tuple(loop_shape)
         self.reduce = reduce
         self.matmul = matmul
         self.write = write
         self.schedule = schedule
         self.epilogue = epilogue
+        self.acc_dtype = acc_dtype
 
 
 def _concrete_shape(shape):

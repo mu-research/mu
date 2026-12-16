@@ -115,6 +115,22 @@ with 23 forward launches and a 917,504 B forward peak live.
 `tiny-lm-train` (10 SGD steps, `COLD=1`) measured 3.42 s cold and 0.188 s warm
 on the same host, with 53 forward launches and 165,888 B forward peak live.
 
+### Epilogue before store (2026-12-16)
+
+The C emitter now applies a matmul or reduction epilogue to the register
+accumulator and stores once, instead of a second loop that read `out` back.
+Min of 7 warm runs, `MU_TUNE` off, same host:
+
+| Workload (f32) | Before | After | Change |
+|---|---|---|---|
+| `(a @ b) * 2 + 1`, a 256×512, b 512×512 | 3.07 ms | **1.72 ms** | 1.78× |
+| `row.sum(dim=1) / 3.0`, 2048×2048 to 2048 | 4.37 ms | **3.28 ms** | 1.33× |
+
+Reference workloads are unchanged within noise: `tiny-lm` 17.49 ms/step and 53
+forward launches, `t1` 23, `t2` 92; forward peak live and losses identical.
+The emitted C is golden-pinned in `tests/test_matmul_nd.py`; no out-read is
+asserted in `tests/test_epilogue_store.py`.
+
 These are measurements from the development host, not assertions checked by
 CI. They move with the compiler, kernel cache state, thermal state, and host.
 

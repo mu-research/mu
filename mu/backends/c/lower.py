@@ -13,6 +13,23 @@ from mu.stitch import Op
 from .render import _MINIMUM, _c_type, _render_op, _render_ref
 
 
+def _acc_c(kernel, stage):
+    """C accumulator type for a reduce or matmul stage.
+
+    An explicit `kernel.acc_dtype` wins (a target's numeric policy). Otherwise
+    the CPU defaults apply: float32 reductions accumulate in double, matmul
+    accumulates in the output type, and MU_ACC=double restores double matmul
+    accumulation for bisection.
+    """
+    if kernel.acc_dtype is not None:
+        return _c_type(kernel.acc_dtype.kind, kernel.acc_dtype.bits)
+    out_c = _c_type(kernel.out_dtype.kind, kernel.out_dtype.bits)
+    double = kernel.out_dtype.kind == "float" and (
+        stage == "reduce" or os.environ.get("MU_ACC") == "double"
+    )
+    return "double" if double else out_c
+
+
 def _ref_key(ref):
     """Hashable form of a Kernel ref, for cache keys spanning prologues."""
     if ref is None:
@@ -158,6 +175,41 @@ def _addr(base, strides, offset, idx_vars):
     return f"{base}[{' + '.join(terms) if terms else '0'}]"
 
 
+def _epilogue_chain_lines(
+    chain, inputs, out_shape, out_dtype, kind, index_exprs, indent, acc_name
+):
+    """C lines applying an epilogue chain to a scalar accumulator.
+
+    Returns `(lines, result_expr)`: the lines declare the chain accumulator and
+    its temps; the result is the final temp's C name. Validates that every
+    buffer the chain reads broadcasts to `out_shape`. Epilogues preserve the
+    stage's output dtype, so `out_dtype` is the kernel's.
+    """
+    temp_c = _c_type(out_dtype.kind, out_dtype.bits)
+    used = {
+        ref[1]
+        for _, left, right in chain.ops
+        for ref in (left, right)
+        if ref is not None and ref[0] == "buf"
+    }
+    for idx in used:
+        b = inputs[idx]
+        if not _broadcasts_to(b.shape, out_shape):
+            raise UnsupportedKernel(
+                f"{kind} epilogue input shape {b.shape} does not broadcast to {out_shape}"
+            )
+    lines = [f"{indent}{temp_c} epi_acc = ({temp_c}){acc_name};"]
+    for t_idx, (op, left, right) in enumerate(chain.ops):
+        lines.append(
+            f"{indent}{temp_c} t{t_idx} = "
+            f"{_render_op(op, left, right, chain, index_exprs, acc_name='epi_acc')};"
+        )
+    last = chain.out_ref[1] if chain.out_ref[0] == "tmp" else None
+    if last is None:
+        raise UnsupportedKernel(f"{kind} epilogue must end in a computed temp")
+    return lines, f"t{last}"
+
+
 def _lower_elementwise(kernel):
     out_c = _c_type(kernel.out_dtype.kind, kernel.out_dtype.bits)
     rank = len(kernel.out_shape)
@@ -264,6 +316,7 @@ class _MatmulScheduleView:
         "prologue",
         "prologue_side",
         "epilogue",
+        "acc_dtype",
         "a_param",
         "b_param",
     )
@@ -277,6 +330,7 @@ class _MatmulScheduleView:
         self.a = mm.a
         self.b = mm.b
         self.out_dtype = kernel.out_dtype
+        self.acc_dtype = kernel.acc_dtype
         self.a_param = mm.a_index
         self.b_param = mm.b_index
         self.prologue_side = mm.prologue_side
@@ -312,11 +366,7 @@ def _lower_matmul_generic(kernel):
     else:
         out_sub = f"i * {n} + j"
     out_c = _c_type(view.out_dtype.kind, view.out_dtype.bits)
-    acc_c = (
-        "double"
-        if view.out_dtype.kind == "float" and os.environ.get("MU_ACC") == "double"
-        else out_c
-    )
+    acc_c = _acc_c(kernel, "matmul")
     inputs = _kernel_inputs(view)
     input_c_types = [_c_type(b.buffer.dtype.kind, b.buffer.dtype.bits) for b in inputs]
     params = ", ".join(
@@ -372,18 +422,19 @@ def _lower_matmul_generic(kernel):
 
 
 def _lower_reduction(kernel):
-    """Emit the reduction form: init, fold over `loop_shape`, optional epilogue.
+    """Emit the reduction form: per-output accumulators with the epilogue inline.
 
-    Reproduces the pre-unification sum/max emitters exactly, so switching the
-    live path is bit-identical in output and source.
+    Output (kept) axes are the outer loops and reduced axes are inner. Each
+    output cell accumulates in a register of `_acc_c(kernel, "reduce")`, and
+    its epilogue chain applies to that accumulator before the single store, so
+    no second pass rereads the output.
     """
     rank = len(kernel.loop_shape)
     out_c = _c_type(kernel.out_dtype.kind, kernel.out_dtype.bits)
-    acc_c = "double" if kernel.out_dtype.kind == "float" else out_c
-    out_numel = 1
-    for d in kernel.out_shape:
-        out_numel *= d
-    kept = [i for i in range(rank) if i not in set(kernel.reduce.axes)]
+    acc_c = _acc_c(kernel, "reduce")
+    reduce_axes = set(kernel.reduce.axes)
+    kept = [i for i in range(rank) if i not in reduce_axes]
+    reduced = [i for i in range(rank) if i in reduce_axes]
     kind_name = kernel.reduce.kind.name.lower()
 
     lines = ["#include <stdint.h>", "#include <math.h>", ""]
@@ -394,8 +445,15 @@ def _lower_reduction(kernel):
         [f"{out_c} *out"] + [f"{t} *in{i}" for i, t in enumerate(input_c_types)]
     )
     lines.append(f"void kernel({params}) {{")
+    indent = "  "
+    for pos, ax in enumerate(kept):
+        dim = kernel.loop_shape[ax]
+        lines.append(
+            f"{indent * (pos + 1)}for (int64_t i{ax} = 0; i{ax} < {dim}; ++i{ax}) {{"
+        )
+    body = indent * (len(kept) + 1)
     if kernel.reduce.kind is Op.SUM:
-        lines.append(f"  for (int64_t o = 0; o < {out_numel}; ++o) out[o] = 0;")
+        lines.append(f"{body}{acc_c} acc = 0;")
     else:
         try:
             lowest = _MINIMUM[(kernel.out_dtype.kind, kernel.out_dtype.bits)]
@@ -403,45 +461,51 @@ def _lower_reduction(kernel):
             raise UnsupportedKernel(
                 f"max has no minimum for dtype {kernel.out_dtype}"
             ) from None
-        lines.append(f"  for (int64_t o = 0; o < {out_numel}; ++o) out[o] = {lowest};")
-    indent = "  "
-    for j, dim in enumerate(kernel.loop_shape):
+        lines.append(f"{body}{acc_c} acc = {lowest};")
+    for pos, ax in enumerate(reduced):
+        dim = kernel.loop_shape[ax]
         lines.append(
-            f"{indent * (j + 1)}for (int64_t i{j} = 0; i{j} < {dim}; ++i{j}) {{"
+            f"{body}{indent * pos}for (int64_t i{ax} = 0; i{ax} < {dim}; ++i{ax}) {{"
         )
-    body = indent * (rank + 1)
-    out_terms = [f"(i{ax}*{st})" for ax, st in zip(kept, kernel.out_strides)]
-    out_idx = " + ".join(out_terms) if out_terms else "0"
+    inner = body + indent * len(reduced)
     index_exprs = _input_index_exprs(kernel.inputs, kernel.loop_shape)
-    temp_c = _c_type(kernel.out_dtype.kind, kernel.out_dtype.bits)
+    temp_c = out_c
     for j, (op, left, right) in enumerate(kernel.ops):
         lines.append(
-            f"{body}{temp_c} t{j} = {_render_op(op, left, right, kernel, index_exprs)};"
+            f"{inner}{temp_c} t{j} = {_render_op(op, left, right, kernel, index_exprs)};"
         )
     value = _render_ref(kernel.out_ref, kernel, index_exprs)
     folded = f"({value})" if kernel.ops else value
     if kernel.reduce.kind is Op.SUM:
-        lines.append(f"{body}out[{out_idx}] += ({acc_c}){folded};")
+        lines.append(f"{inner}acc += ({acc_c}){folded};")
     else:
-        lines.append(f"{body}{acc_c} v = ({acc_c}){folded};")
-        lines.append(
-            f"{body}if (v > ({acc_c})out[{out_idx}]) out[{out_idx}] = ({out_c})v;"
-        )
-    for j in reversed(range(rank)):
-        lines.append(f"{indent * (j + 1)}}}")
+        lines.append(f"{inner}{acc_c} v = ({acc_c}){folded};")
+        lines.append(f"{inner}if (v > acc) acc = v;")
+    for pos in reversed(range(len(reduced))):
+        lines.append(f"{body}{indent * pos}}}")
+    out_terms = [f"(i{ax}*{st})" for ax, st in zip(kept, kernel.out_strides)]
+    out_idx = " + ".join(out_terms) if out_terms else "0"
     if kernel.epilogue is not None:
-        lines.extend(
-            _epilogue_lines(
-                kernel.epilogue,
-                kernel.inputs,
-                kernel.out_shape,
-                kernel.out_strides,
-                kernel.out_dtype,
-                out_c,
-                kind_name,
-                indent,
-            )
+        epi = kernel.epilogue
+        epi_index = _input_index_exprs(
+            kernel.inputs, kernel.out_shape, [f"i{ax}" for ax in kept]
         )
+        epi_lines, result = _epilogue_chain_lines(
+            epi,
+            kernel.inputs,
+            kernel.out_shape,
+            kernel.out_dtype,
+            kind_name,
+            epi_index,
+            body,
+            "acc",
+        )
+        lines.extend(epi_lines)
+        lines.append(f"{body}out[{out_idx}] = ({out_c}){result};")
+    else:
+        lines.append(f"{body}out[{out_idx}] = ({out_c})acc;")
+    for pos in reversed(range(len(kept))):
+        lines.append(f"{indent * (pos + 1)}}}")
     lines.append("}")
     return "\n".join(lines) + "\n"
 
@@ -495,14 +559,7 @@ def lower_matmul(kernel, tiles, nthreads=1):
         out_sub = f"i * {n} + j"
         B = ""
     out_c = _c_type(kernel.out_dtype.kind, kernel.out_dtype.bits)
-    # Float32 matmul accumulates in float32 (was double). Double halved the
-    # SIMD width and doubled register pressure on CPU. MU_ACC=double
-    # restores the old accumulation for bisection.
-    acc_c = (
-        "double"
-        if kernel.out_dtype.kind == "float" and os.environ.get("MU_ACC") == "double"
-        else out_c
-    )
+    acc_c = _acc_c(kernel, "matmul")
     a_c = _c_type(kernel.a.buffer.dtype.kind, kernel.a.buffer.dtype.bits)
     b_c = _c_type(kernel.b.buffer.dtype.kind, kernel.b.buffer.dtype.bits)
     a_strides, a_off = kernel.a.strides, kernel.a.offset
@@ -511,7 +568,8 @@ def lower_matmul(kernel, tiles, nthreads=1):
     lines = ["#include <stdint.h>", "#include <math.h>", ""]
     aliased = kernel.a is kernel.b
     pro = kernel.prologue
-    if kernel.epilogue is None and pro is None:
+    epi = kernel.epilogue
+    if epi is None and pro is None:
         params = (
             f"{out_c} *restrict out, {a_c} *restrict in0"
             if aliased
@@ -530,76 +588,69 @@ def lower_matmul(kernel, tiles, nthreads=1):
     ind = "  "
     for t, d in enumerate(batch):
         lines.append(f"{ind}{'  ' * t}for (int64_t b{t} = 0; b{t} < {d}; ++b{t}) {{")
-    lines.append(f"{ind}{B}for (int64_t i = 0; i < {m}; ++i) {{")
-    lines.append(f"{ind}{B}  for (int64_t j = 0; j < {n}; ++j) {{")
-    lines.append(f"{ind}{B}    out[{out_sub}] = 0;")
-    lines.append(f"{ind}{B}  }}")
-    lines.append(f"{ind}{B}}}")
     lines.append(f"{ind}{B}for (int64_t i0 = 0; i0 < {m}; i0 += {tm}) {{")
     lines.append(f"{ind}{B}  for (int64_t j0 = 0; j0 < {n}; j0 += {tn}) {{")
-    lines.append(f"{ind}{B}    for (int64_t k0 = 0; k0 < {k}; k0 += {tk}) {{")
+    t_body = f"{ind}{B}    "
+    lines.append(f"{t_body}{acc_c} tile[{tm * tn}];")
+    lines.append(f"{t_body}for (int64_t t = 0; t < {tm * tn}; ++t) tile[t] = 0;")
+    lines.append(f"{t_body}for (int64_t k0 = 0; k0 < {k}; k0 += {tk}) {{")
     lines.append(
-        f"{ind}{B}      for (int64_t i = i0; i < ((i0 + {tm}) < {m} ? (i0 + {tm}) : {m}); ++i) {{"
+        f"{t_body}  for (int64_t i = i0; i < ((i0 + {tm}) < {m} ? (i0 + {tm}) : {m}); ++i) {{"
     )
     lines.append(
-        f"{ind}{B}        for (int64_t j = j0; j < ((j0 + {tn}) < {n} ? (j0 + {tn}) : {n}); ++j) {{"
+        f"{t_body}    for (int64_t j = j0; j < ((j0 + {tn}) < {n} ? (j0 + {tn}) : {n}); ++j) {{"
     )
-    lines.append(f"{ind}{B}          {acc_c} acc = out[{out_sub}];")
+    kk_body = f"{t_body}      "
     lines.append(
-        f"{ind}{B}          for (int64_t kk = k0; kk < ((k0 + {tk}) < {k} ? (k0 + {tk}) : {k}); ++kk) {{"
+        f"{kk_body}for (int64_t kk = k0; kk < ((k0 + {tk}) < {k} ? (k0 + {tk}) : {k}); ++kk) {{"
     )
-    if pro is None and kernel.epilogue is None:
+    eff_body = f"{kk_body}  "
+    slot = f"tile[(i - i0) * {tn} + (j - j0)]"
+    if pro is None and epi is None:
         a_idx = _addr("in0", a_strides, a_off, bvars + ["i", "kk"])
         b_idx = _addr(
             "in0" if aliased else "in1", b_strides, b_off, bvars + ["kk", "j"]
         )
-        lines.append(f"{ind}{B}            acc += ({acc_c}){a_idx} * ({acc_c}){b_idx};")
+        lines.append(f"{eff_body}{slot} += ({acc_c}){a_idx} * ({acc_c}){b_idx};")
     else:
-        kk_body = f"{ind}{B}          "
-        a_pre, a_val = _matmul_operand_value(kernel, "a", bvars + ["i", "kk"], kk_body)
-        b_pre, b_val = _matmul_operand_value(kernel, "b", bvars + ["kk", "j"], kk_body)
+        a_pre, a_val = _matmul_operand_value(kernel, "a", bvars + ["i", "kk"], eff_body)
+        b_pre, b_val = _matmul_operand_value(kernel, "b", bvars + ["kk", "j"], eff_body)
         lines.extend(a_pre)
         lines.extend(b_pre)
-        lines.append(f"{ind}{B}            acc += ({acc_c}){a_val} * ({acc_c}){b_val};")
-    lines.append(f"{ind}{B}          }}")
-    lines.append(f"{ind}{B}          out[{out_sub}] = ({out_c})acc;")
-    lines.append(f"{ind}{B}        }}")
-    lines.append(f"{ind}{B}      }}")
-    lines.append(f"{ind}{B}    }}")
+        lines.append(f"{eff_body}{slot} += ({acc_c}){a_val} * ({acc_c}){b_val};")
+    lines.append(f"{kk_body}}}")
+    lines.append(f"{t_body}    }}")
+    lines.append(f"{t_body}  }}")
+    lines.append(f"{t_body}}}")
+    # Epilogue and the single store, after all k tiles of the block.
+    lines.append(
+        f"{t_body}for (int64_t i = i0; i < ((i0 + {tm}) < {m} ? (i0 + {tm}) : {m}); ++i) {{"
+    )
+    lines.append(
+        f"{t_body}  for (int64_t j = j0; j < ((j0 + {tn}) < {n} ? (j0 + {tn}) : {n}); ++j) {{"
+    )
+    store_body = f"{t_body}    "
+    lines.append(f"{store_body}{acc_c} acc = {slot};")
+    if epi is not None:
+        epi_index = _input_index_exprs(epi.inputs, out_shape_full, bvars + ["i", "j"])
+        epi_lines, result = _epilogue_chain_lines(
+            epi,
+            epi.inputs,
+            out_shape_full,
+            kernel.out_dtype,
+            "matmul",
+            epi_index,
+            store_body,
+            "acc",
+        )
+        lines.extend(epi_lines)
+        lines.append(f"{store_body}out[{out_sub}] = ({out_c}){result};")
+    else:
+        lines.append(f"{store_body}out[{out_sub}] = ({out_c})acc;")
+    lines.append(f"{t_body}  }}")
+    lines.append(f"{t_body}}}")
     lines.append(f"{ind}{B}  }}")
     lines.append(f"{ind}{B}}}")
-    if kernel.epilogue is not None:
-        epi = kernel.epilogue
-        temp_c = _c_type(epi.out_dtype.kind, epi.out_dtype.bits)
-        # Only buffers the epilogue actually reads need to broadcast to the
-        # output; prebound (a, b) may be shape-incompatible and simply unused.
-        used = {
-            ref[1]
-            for _, left, right in epi.ops
-            for ref in (left, right)
-            if ref is not None and ref[0] == "buf"
-        }
-        for idx in used:
-            b = epi.inputs[idx]
-            if not _broadcasts_to(b.shape, out_shape_full):
-                raise UnsupportedKernel(
-                    f"epilogue input shape {b.shape} does not broadcast to {out_shape_full}"
-                )
-        index_exprs = _input_index_exprs(epi.inputs, out_shape_full, bvars + ["i", "j"])
-        lines.append(f"{ind}{B}for (int64_t i = 0; i < {m}; ++i) {{")
-        lines.append(f"{ind}{B}  for (int64_t j = 0; j < {n}; ++j) {{")
-        lines.append(f"{ind}{B}    {temp_c} acc = out[{out_sub}];")
-        for t_idx, (op, left, right) in enumerate(epi.ops):
-            lines.append(
-                f"{ind}{B}    {temp_c} t{t_idx} = "
-                f"{_render_op(op, left, right, epi, index_exprs)};"
-            )
-        last = epi.out_ref[1] if epi.out_ref[0] == "tmp" else None
-        if last is None:
-            raise UnsupportedKernel("matmul epilogue must end in a computed temp")
-        lines.append(f"{ind}{B}    out[{out_sub}] = ({out_c})t{last};")
-        lines.append(f"{ind}{B}  }}")
-        lines.append(f"{ind}{B}}}")
     for t in reversed(range(len(batch))):
         lines.append(f"{ind}{'  ' * t}}}")
     lines.append("}")
@@ -631,11 +682,7 @@ def _lower_matmul_threaded(kernel, tiles, nthreads):
     else:
         out_sub = f"i * {n} + j"
     out_c = _c_type(kernel.out_dtype.kind, kernel.out_dtype.bits)
-    acc_c = (
-        "double"
-        if kernel.out_dtype.kind == "float" and os.environ.get("MU_ACC") == "double"
-        else out_c
-    )
+    acc_c = _acc_c(kernel, "matmul")
     a_c = _c_type(kernel.a.buffer.dtype.kind, kernel.a.buffer.dtype.bits)
     b_c = _c_type(kernel.b.buffer.dtype.kind, kernel.b.buffer.dtype.bits)
     a_strides, a_off = kernel.a.strides, kernel.a.offset
@@ -654,19 +701,6 @@ def _lower_matmul_threaded(kernel, tiles, nthreads):
         ]
         param_names = ["out"] + [f"in{i}" for i in range(len(fused_c_types))]
         param_types = [out_c] + fused_c_types
-    if epi is not None:
-        used = {
-            ref[1]
-            for _, left, right in epi.ops
-            for ref in (left, right)
-            if ref is not None and ref[0] == "buf"
-        }
-        for idx in used:
-            b = epi.inputs[idx]
-            if not _broadcasts_to(b.shape, out_shape_full):
-                raise UnsupportedKernel(
-                    f"epilogue input shape {b.shape} does not broadcast to {out_shape_full}"
-                )
     suffix = _thread_suffix(kernel, (tm, tn, tk), nthreads)
     ctx_name = f"mu_mt_ctx_{suffix}"
     worker_name = f"mu_mt_worker_{suffix}"
@@ -715,50 +749,57 @@ def _lower_matmul_threaded(kernel, tiles, nthreads):
     lines.append("  for (int64_t r = r0; r < r1; ++r) {")
     B1 = "    "
     lines.extend(decode_lines(B1 + "  "))
-    lines.append(f"{B1}  for (int64_t j = 0; j < {n}; ++j) out[{out_sub}] = 0;")
     lines.append(f"{B1}  for (int64_t j0 = 0; j0 < {n}; j0 += {tn}) {{")
+    lines.append(f"{B1}    {acc_c} tile[{tn}];")
+    lines.append(f"{B1}    for (int64_t t = 0; t < {tn}; ++t) tile[t] = 0;")
     lines.append(f"{B1}    for (int64_t k0 = 0; k0 < {k}; k0 += {tk}) {{")
     lines.append(
         f"{B1}      for (int64_t j = j0; j < ((j0 + {tn}) < {n} ? (j0 + {tn}) : {n}); ++j) {{"
     )
-    lines.append(f"{B1}        {acc_c} acc = out[{out_sub}];")
     lines.append(
         f"{B1}        for (int64_t kk = k0; kk < ((k0 + {tk}) < {k} ? (k0 + {tk}) : {k}); ++kk) {{"
     )
     # Per-row form has no i0/i tiling on the owned row; i is the decoded row.
+    kk_body = f"{B1}          "
+    slot = "tile[j - j0]"
     if pro is None and epi is None:
         a_idx = _addr("in0", a_strides, a_off, bvars + ["i", "kk"])
         b_idx = _addr(
             "in0" if aliased else "in1", b_strides, b_off, bvars + ["kk", "j"]
         )
-        lines.append(f"{B1}          acc += ({acc_c}){a_idx} * ({acc_c}){b_idx};")
+        lines.append(f"{kk_body}{slot} += ({acc_c}){a_idx} * ({acc_c}){b_idx};")
     else:
-        kk_body = f"{B1}          "
         a_pre, a_val = _matmul_operand_value(kernel, "a", bvars + ["i", "kk"], kk_body)
         b_pre, b_val = _matmul_operand_value(kernel, "b", bvars + ["kk", "j"], kk_body)
         lines.extend(a_pre)
         lines.extend(b_pre)
-        lines.append(f"{B1}          acc += ({acc_c}){a_val} * ({acc_c}){b_val};")
+        lines.append(f"{kk_body}{slot} += ({acc_c}){a_val} * ({acc_c}){b_val};")
     lines.append(f"{B1}        }}")
-    lines.append(f"{B1}        out[{out_sub}] = ({out_c})acc;")
     lines.append(f"{B1}      }}")
     lines.append(f"{B1}    }}")
-    lines.append(f"{B1}  }}")
+    lines.append(
+        f"{B1}    for (int64_t j = j0; j < ((j0 + {tn}) < {n} ? (j0 + {tn}) : {n}); ++j) {{"
+    )
+    body = f"{B1}      "
+    lines.append(f"{body}{acc_c} acc = {slot};")
     if epi is not None:
-        temp_c = _c_type(epi.out_dtype.kind, epi.out_dtype.bits)
-        index_exprs = _input_index_exprs(epi.inputs, out_shape_full, bvars + ["i", "j"])
-        lines.append(f"{B1}  for (int64_t j = 0; j < {n}; ++j) {{")
-        lines.append(f"{B1}    {temp_c} acc = out[{out_sub}];")
-        for t_idx, (op, left, right) in enumerate(epi.ops):
-            lines.append(
-                f"{B1}    {temp_c} t{t_idx} = "
-                f"{_render_op(op, left, right, epi, index_exprs)};"
-            )
-        last = epi.out_ref[1] if epi.out_ref[0] == "tmp" else None
-        if last is None:
-            raise UnsupportedKernel("matmul epilogue must end in a computed temp")
-        lines.append(f"{B1}    out[{out_sub}] = ({out_c})t{last};")
-        lines.append(f"{B1}  }}")
+        epi_index = _input_index_exprs(epi.inputs, out_shape_full, bvars + ["i", "j"])
+        epi_lines, result = _epilogue_chain_lines(
+            epi,
+            epi.inputs,
+            out_shape_full,
+            kernel.out_dtype,
+            "matmul",
+            epi_index,
+            body,
+            "acc",
+        )
+        lines.extend(epi_lines)
+        lines.append(f"{body}out[{out_sub}] = ({out_c}){result};")
+    else:
+        lines.append(f"{body}out[{out_sub}] = ({out_c})acc;")
+    lines.append(f"{B1}    }}")
+    lines.append(f"{B1}  }}")
     lines.append("  }")
     lines.append("}")
     lines.append("")
@@ -864,54 +905,3 @@ def _kernel_inputs(kernel):
     if kernel.a is kernel.b:
         return [kernel.a]
     return [kernel.a, kernel.b]
-
-
-def _epilogue_lines(
-    chain, inputs, out_shape, out_strides, out_dtype, out_c, kind, indent
-):
-    """C lines for an epilogue pass over the output.
-
-    `chain` exposes `ops` and `out_ref`; buffer refs index `inputs`. Loop
-    variables are `e*` so they never collide with the accumulation nest's
-    `i*`. `kind` (`"sum"`/`"max"`) appears only in the error message.
-    """
-    temp_c = _c_type(out_dtype.kind, out_dtype.bits)
-    out_rank = len(out_shape)
-    evars = [f"e{j}" for j in range(out_rank)]
-    # Only buffers the epilogue actually reads are addressed at output
-    # positions (prebound prologue inputs ride along for the
-    # accumulation nest and are exempt, as in lower_matmul).
-    used = {
-        ref[1]
-        for _, left, right in chain.ops
-        for ref in (left, right)
-        if ref is not None and ref[0] == "buf"
-    }
-    lines = []
-    for idx in used:
-        b = inputs[idx]
-        if not _broadcasts_to(b.shape, out_shape):
-            raise UnsupportedKernel(
-                f"{kind} epilogue input shape {b.shape} does not broadcast to {out_shape}"
-            )
-    for j, dim in enumerate(out_shape):
-        lines.append(
-            f"{indent * (j + 1)}for (int64_t e{j} = 0; e{j} < {dim}; ++e{j}) {{"
-        )
-    ebody = indent * (out_rank + 1)
-    e_terms = [f"(e{j}*{s})" for j, s in enumerate(out_strides)]
-    e_idx = " + ".join(e_terms) if e_terms else "0"
-    index_exprs = _input_index_exprs(inputs, out_shape, evars)
-    lines.append(f"{ebody}{temp_c} acc = out[{e_idx}];")
-    for t_idx, (op, left, right) in enumerate(chain.ops):
-        lines.append(
-            f"{ebody}{temp_c} t{t_idx} = "
-            f"{_render_op(op, left, right, chain, index_exprs)};"
-        )
-    elast = chain.out_ref[1] if chain.out_ref[0] == "tmp" else None
-    if elast is None:
-        raise UnsupportedKernel(f"{kind} epilogue must end in a computed temp")
-    lines.append(f"{ebody}out[{e_idx}] = ({out_c})t{elast};")
-    for j in reversed(range(out_rank)):
-        lines.append(f"{indent * (j + 1)}}}")
-    return lines

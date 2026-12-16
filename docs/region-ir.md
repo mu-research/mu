@@ -26,9 +26,19 @@ Add a **general fused-region IR**: loops, index expressions, loads and stores,
 reductions, matmul stages, tile and thread axes, and intermediates. It is a
 lowering layer, not a typed stage per pattern.
 
-- Attention is the first **region builder**; there is no typed `Attention`
-  stage.
-- Fused LayerNorm is the second builder, so generality is proven rather than
+The IR is target-neutral but GPU-ready in shape: loop axes carry serial or
+parallel annotations (and tile factors), and buffers carry an address space
+(`global` or `scratchpad`). Nothing CPU-specific is baked in. The CPU backend
+treats every buffer as `global` and every annotated axis as serial; a GPU
+backend maps the same annotations to grid/threadgroup/simdgroup and shared
+memory. Numeric policy is explicit too: `Kernel.acc_dtype` and the region
+descriptor's `dtype`, `acc_dtype`, and `stat_dtype` select storage,
+accumulation, and softmax-stat dtypes, so a backend never inherits a hardcoded
+accumulator (for example `double`, which Metal does not have).
+
+- Attention and fused LayerNorm are the first two
+  **region builders**; there is no typed `Attention` stage. LayerNorm lands
+  first as the cheaper validation, so generality is proven rather than
   declared.
 - The existing `Kernel` stages stay. They migrate to regions only if a measured
   workload justifies it.

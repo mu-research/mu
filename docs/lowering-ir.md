@@ -128,13 +128,15 @@ number.
 
 Stage 1 resolved bind order and the fused/reduce dispatch; Stage 2 resolved the
 matmul cache and dispatch rows; Stage 3.0 deleted the copy memo, so the content
-hash is the only artifact key. The remaining entries are prologue/epilogue
-placement, per-side prologues, `keep` multi-output, and symbolic shapes.
+hash is the only artifact key; 2026-12-16 applied epilogues to the accumulator
+before the single store (`tests/test_epilogue_store.py`). The remaining entries
+are prologue placement, per-side prologues, `keep` multi-output, and symbolic
+shapes.
 
 | Debt | Where | Consequence | Resolution | Proof |
 |---|---|---|---|---|
 | Matmul prologue recomputed per output element | `mu/backends/c/lower.py` (`_matmul_operand_value` inside the `kk` loop) | a prologue on A runs once per output column (N times per element); on B, M times. Cheap for `x + b`, expensive for `sqrt`/`exp` | prologue placement becomes a scheduling decision: recompute vs materialize | before/after on a prologue-heavy workload |
-| Epilogue is a second pass, not register-fused | `mu/backends/c/lower.py` (matmul and reduction epilogues) | launch count drops, but the output is written, re-read, and written again; traffic is unchanged | apply the epilogue to the accumulator before the store | bytes moved or wall time |
+| Epilogue was a second pass, not register-fused | `mu/backends/c/lower.py` (matmul and reduction epilogues) | the output was written, re-read, and written again | resolved 2026-12-16: epilogue applies to the register accumulator before the single store; no `out` read in the emitted C | matmul+epilogue 3.07 → 1.72 ms; reduce+epilogue 4.37 → 3.28 ms (`MU_TUNE` off, min of 7) |
 | Bind order had two sources | `mu/kernel_ir.py:bound_input_nodes` and `mu/backends/c/runtime.py:bound_input_nodes` | a silent mismatch bound the wrong buffers; the copies said "keep in sync" | one function owns bind order; the runtime delegates | one shared implementation and a test |
 | Planning duplicates executor dispatch | `mu/executor/plan.py` and `mu/executor/interpreter.py` | divergence caused the `PAD` incident: the planner could not model a node the executor could | one dispatch path: plan and execute derive from the same group classification | no parallel branches remain |
 | Cache identity was scattered | `mu/executor/fingerprint.py` and `mu/backends/c/runtime.py:_COPY_CACHE` | the matmul key builders are gone and the copy memo is deleted; the content hash is the only artifact key | one result key plus the content hash | `tests/test_session.py` compares planned and compiled sources |
@@ -151,7 +153,10 @@ result.
 1. **Node set and granularity.** The execution IR holds elementwise ops,
    reductions, matmul, and the iteration primitives (loop nest, index
    expression, load, store). Semantic ops stay high-level until the scheduling
-   stage; the IR is not lowered to raw loops up front.
+   stage; the IR is not lowered to raw loops up front. Loop axes may be marked
+   serial or parallel and buffers carry an address space (`global` or
+   `scratchpad`); the CPU backend ignores the distinction, a GPU backend maps
+   it to threadgroups and shared memory.
 2. **One bind order.** A single function produces the external inputs in
    binding order. `kernel_ir` and `runtime` both call it; no mirrored copy.
 3. **One cache identity.** A single function produces the structural key used
@@ -163,6 +168,7 @@ result.
    default must not silently choose the expensive one.
 5. **Epilogue applies before the store.** No write/re-read/write pass. The
    accumulator feeds the chain, and the chain result is stored once.
+   Implemented 2026-12-16 (`tests/test_epilogue_store.py`).
 6. **Multi-output.** A group can produce more than one retained value, so
    `keep` terminals do not force the interpreter.
 7. **Symbolic-capable dims.** The IR and cache key accept symbolic dimensions
@@ -189,7 +195,9 @@ workload changes the trade:
 - one stage per group for the existing `Kernel` stages; Stage 3 adds a general
   fused-region layer for multi-stage patterns (attention first), without
   replacing those stages;
-- float32 reductions accumulate in `double`;
+- float32 reductions accumulate in `double` by default on CPU; `Kernel.acc_dtype`
+  overrides the accumulator per stage, and matmul accumulates in the output
+  dtype unless overridden or `MU_ACC=double`;
 - bool and integer edge cases fall back to the interpreter;
 - fusion is single-consumer and legality-only, with no general cost model; Stage
   3 may add one measured short-S threshold.
@@ -344,12 +352,14 @@ composed path.
 
 - Keep composed attention as the correctness reference, the fallback for
   unsupported patterns, and the training path until a fused backward lands.
-- Add a general fused-region IR: loops, indices, loads/stores, reductions, and
-  matmul stages. Attention is the first region builder; there is no typed
-  `Attention` stage.
-- Build fused LayerNorm as a second consumer through the same region IR, so
-  generality is proven rather than declared. Keep the existing `Kernel` stages
-  until migration is measured.
+- Add a general fused-region IR: loops, indices, loads/stores, reductions,
+  matmul stages, tile/thread axes, serial/parallel loop annotations, and buffer
+  address spaces (global/scratchpad). Attention and fused LayerNorm are the
+  first two region builders (LayerNorm lands first as the cheaper validation);
+  there is no typed `Attention` stage.
+- Build fused LayerNorm through the same region IR, so generality is proven
+  rather than declared. Keep the existing `Kernel` stages until migration is
+  measured.
 - Lower the recognized region to one kernel at long sequence length, without
   materializing the score matrix.
 - Dispatch to the fused path only when the pattern is supported and, after

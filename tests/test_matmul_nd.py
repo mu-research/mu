@@ -118,7 +118,7 @@ def _canonical_kernel(extra=None):
 
 
 def test_matmul_2d_source_byte_identical():
-    """Rank-2 must emit exactly the old C; the disk cache keys on source."""
+    """Rank-2 must emit exactly the pinned C; the disk cache keys on source."""
     from mu.backends.c.lower import lower
 
     assert lower(_canonical_kernel()) == _PLAIN_2D_SOURCE
@@ -129,22 +129,23 @@ _PLAIN_2D_SOURCE = """#include <stdint.h>
 #include <math.h>
 
 void kernel(float *restrict out, float *restrict in0, float *restrict in1) {
-  for (int64_t i = 0; i < 2; ++i) {
-    for (int64_t j = 0; j < 2; ++j) {
-      out[i * 2 + j] = 0;
-    }
-  }
   for (int64_t i0 = 0; i0 < 2; i0 += 16) {
     for (int64_t j0 = 0; j0 < 2; j0 += 16) {
+      float tile[256];
+      for (int64_t t = 0; t < 256; ++t) tile[t] = 0;
       for (int64_t k0 = 0; k0 < 2; k0 += 16) {
         for (int64_t i = i0; i < ((i0 + 16) < 2 ? (i0 + 16) : 2); ++i) {
           for (int64_t j = j0; j < ((j0 + 16) < 2 ? (j0 + 16) : 2); ++j) {
-            float acc = out[i * 2 + j];
             for (int64_t kk = k0; kk < ((k0 + 16) < 2 ? (k0 + 16) : 2); ++kk) {
-              acc += (float)in0[(i*2) + (kk*1)] * (float)in1[(kk*2) + (j*1)];
+              tile[(i - i0) * 16 + (j - j0)] += (float)in0[(i*2) + (kk*1)] * (float)in1[(kk*2) + (j*1)];
             }
-            out[i * 2 + j] = (float)acc;
           }
+        }
+      }
+      for (int64_t i = i0; i < ((i0 + 16) < 2 ? (i0 + 16) : 2); ++i) {
+        for (int64_t j = j0; j < ((j0 + 16) < 2 ? (j0 + 16) : 2); ++j) {
+          float acc = tile[(i - i0) * 16 + (j - j0)];
+          out[i * 2 + j] = (float)acc;
         }
       }
     }
@@ -156,31 +157,27 @@ _EPILOGUE_2D_SOURCE = """#include <stdint.h>
 #include <math.h>
 
 void kernel(float *restrict out, float *restrict in0, float *restrict in1) {
-  for (int64_t i = 0; i < 2; ++i) {
-    for (int64_t j = 0; j < 2; ++j) {
-      out[i * 2 + j] = 0;
-    }
-  }
   for (int64_t i0 = 0; i0 < 2; i0 += 16) {
     for (int64_t j0 = 0; j0 < 2; j0 += 16) {
+      float tile[256];
+      for (int64_t t = 0; t < 256; ++t) tile[t] = 0;
       for (int64_t k0 = 0; k0 < 2; k0 += 16) {
         for (int64_t i = i0; i < ((i0 + 16) < 2 ? (i0 + 16) : 2); ++i) {
           for (int64_t j = j0; j < ((j0 + 16) < 2 ? (j0 + 16) : 2); ++j) {
-            float acc = out[i * 2 + j];
             for (int64_t kk = k0; kk < ((k0 + 16) < 2 ? (k0 + 16) : 2); ++kk) {
-              acc += (float)in0[(i*2) + (kk*1)] * (float)in1[(kk*2) + (j*1)];
+              tile[(i - i0) * 16 + (j - j0)] += (float)in0[(i*2) + (kk*1)] * (float)in1[(kk*2) + (j*1)];
             }
-            out[i * 2 + j] = (float)acc;
           }
         }
       }
-    }
-  }
-  for (int64_t i = 0; i < 2; ++i) {
-    for (int64_t j = 0; j < 2; ++j) {
-      float acc = out[i * 2 + j];
-      float t0 = (acc * 2.0);
-      out[i * 2 + j] = (float)t0;
+      for (int64_t i = i0; i < ((i0 + 16) < 2 ? (i0 + 16) : 2); ++i) {
+        for (int64_t j = j0; j < ((j0 + 16) < 2 ? (j0 + 16) : 2); ++j) {
+          float acc = tile[(i - i0) * 16 + (j - j0)];
+          float epi_acc = (float)acc;
+          float t0 = (epi_acc * 2.0);
+          out[i * 2 + j] = (float)t0;
+        }
+      }
     }
   }
 }

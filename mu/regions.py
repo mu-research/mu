@@ -57,7 +57,10 @@ class MaskSpec:
 class AttentionRegion:
     """A self-attention chain described for region selection.
 
-    Shapes are concrete in Stage 3.0; symbolic dims arrive with Stage 4.
+    Shapes are concrete in Stage 3.0; symbolic dims arrive with Stage 4. The
+    numeric policy is explicit: storage (`dtype`), accumulation (`acc_dtype`,
+    for QK and PV), and softmax statistics (`stat_dtype`) are descriptor
+    fields, never guessed by an emitter.
     """
 
     batch: int
@@ -65,6 +68,8 @@ class AttentionRegion:
     seq: int
     head_dim: int
     dtype: str = "float32"
+    acc_dtype: str = "float32"
+    stat_dtype: str = "float32"
     mask: MaskSpec = field(default_factory=MaskSpec)
 
     def __post_init__(self) -> None:
@@ -75,10 +80,15 @@ class AttentionRegion:
             ("head_dim", self.head_dim),
         ):
             _positive(name, value)
-        if self.dtype not in SUPPORTED_DTYPES:
-            raise ValueError(
-                f"region dtype must be one of {SUPPORTED_DTYPES}, got {self.dtype!r}"
-            )
+        for field_name, dtype in (
+            ("dtype", self.dtype),
+            ("acc_dtype", self.acc_dtype),
+            ("stat_dtype", self.stat_dtype),
+        ):
+            if dtype not in SUPPORTED_DTYPES:
+                raise ValueError(
+                    f"{field_name} must be one of {SUPPORTED_DTYPES}, got {dtype!r}"
+                )
 
     @property
     def score_bytes(self) -> int:
