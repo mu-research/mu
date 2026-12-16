@@ -58,9 +58,13 @@ measured rather than assumed.
 
 ## Decision
 
-One lowering target: a **general fused-region / iteration-level IR** with loop
-nests, index expressions, loads and stores, reductions, and matmul as a
-composite of those.
+One lowering target: a **general fused-region / iteration-level IR**, tile-first:
+loop axes carry a kind (`serial`, `parallel`, `reduction`) and an optional tile
+factor, and buffers carry an address space (`global`, `scratchpad`). Inside
+those loops the region holds index expressions, loads and stores, elementwise
+ops, reductions, and matmul stages as composites of those. A scalar CPU loop
+nest is the degenerate schedule (one global space, no tiling); a GPU backend
+maps the same annotations to threadgroups, shared memory, and matrix units.
 
 - The target is a general IR, not a typed compiler stage per pattern.
   Specializations such as attention are schedules or registered lowerings

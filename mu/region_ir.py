@@ -1,0 +1,290 @@
+"""Region IR: a tile-first fused-region program (Stage 3A, slice 1).
+
+A `Region` is one kernel described as an ordered loop nest over target-neutral
+buffers, loads/stores, elementwise ops, and reductions. Loop axes carry a kind
+(`serial`, `parallel`, `reduction`) and an optional tile factor; buffers carry
+an address space (`global`, `scratchpad`). No thread, pointer, or hardware
+intrinsic types appear here.
+
+The CPU lowering treats every buffer as `global` and every axis as serial; the
+annotations exist so a GPU lowering can map the same program to threadgroups,
+shared memory, and matrix units. `Matmul` is a composite stage reserved for the
+attention builder; it is defined but not lowered yet.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+from mu.stitch import Op
+
+__all__ = [
+    "AXIS_KINDS",
+    "BUFFER_SPACES",
+    "ELEM_OPS",
+    "UNARY_ELEM_OPS",
+    "REDUCE_KINDS",
+    "Axis",
+    "Buffer",
+    "Index",
+    "Const",
+    "Load",
+    "Ref",
+    "Elem",
+    "Let",
+    "For",
+    "Reduce",
+    "Store",
+    "Matmul",
+    "Region",
+]
+
+AXIS_KINDS = ("serial", "parallel", "reduction")
+BUFFER_SPACES = ("global", "scratchpad")
+ELEM_OPS = frozenset(
+    {
+        Op.ADD,
+        Op.SUB,
+        Op.MUL,
+        Op.DIV,
+        Op.EXP,
+        Op.LOG,
+        Op.SQRT,
+        Op.TANH,
+        Op.EQ,
+    }
+)
+UNARY_ELEM_OPS = frozenset({Op.EXP, Op.LOG, Op.SQRT, Op.TANH})
+REDUCE_KINDS = (Op.SUM, Op.MAX)
+
+
+def _positive(name: str, value: int) -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{name} must be a positive int, got {value!r}")
+
+
+def _non_negative(name: str, value: int) -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{name} must be a non-negative int, got {value!r}")
+
+
+def _dtype(obj: object, name: str = "dtype") -> None:
+    if not (hasattr(obj, "kind") and hasattr(obj, "bits")):
+        raise TypeError(f"{name} must be a DType-like object, got {obj!r}")
+
+
+def _name(obj: object, what: str) -> None:
+    if not isinstance(obj, str) or not obj:
+        raise ValueError(f"{what} needs a non-empty string name, got {obj!r}")
+
+
+@dataclass(frozen=True)
+class Axis:
+    """A loop axis: extent, execution kind, optional tile factor."""
+
+    name: str
+    extent: int
+    kind: str = "serial"
+    tile: int | None = None
+
+    def __post_init__(self) -> None:
+        _name(self.name, "axis")
+        _positive("axis extent", self.extent)
+        if self.kind not in AXIS_KINDS:
+            raise ValueError(
+                f"axis kind must be one of {AXIS_KINDS}, got {self.kind!r}"
+            )
+        if self.tile is not None:
+            _positive("axis tile", self.tile)
+
+
+@dataclass(frozen=True)
+class Buffer:
+    """A region-visible buffer: dtype plus layout, and global or scratchpad."""
+
+    name: str
+    shape: tuple[int, ...]
+    strides: tuple[int, ...]
+    dtype: Any
+    space: str = "global"
+    offset: int = 0
+
+    def __post_init__(self) -> None:
+        _name(self.name, "buffer")
+        if len(self.shape) != len(self.strides):
+            raise ValueError("buffer shape and strides ranks differ")
+        for dim in self.shape:
+            _non_negative("buffer dim", dim)
+        for stride in self.strides:
+            if isinstance(stride, bool) or not isinstance(stride, int):
+                raise ValueError(f"buffer stride must be an int, got {stride!r}")
+        _dtype(self.dtype)
+        if self.space not in BUFFER_SPACES:
+            raise ValueError(
+                f"buffer space must be one of {BUFFER_SPACES}, got {self.space!r}"
+            )
+        _non_negative("buffer offset", self.offset)
+
+    @property
+    def numel(self) -> int:
+        out = 1
+        for dim in self.shape:
+            out *= dim
+        return out
+
+
+@dataclass(frozen=True)
+class Index:
+    """Affine address: `offset + sum(axis * stride)` over loop axes."""
+
+    terms: tuple[tuple[str, int], ...] = ()
+    offset: int = 0
+
+    def __post_init__(self) -> None:
+        for axis, stride in self.terms:
+            _name(axis, "index axis")
+            if isinstance(stride, bool) or not isinstance(stride, int):
+                raise ValueError(f"index stride must be an int, got {stride!r}")
+        if isinstance(self.offset, bool) or not isinstance(self.offset, int):
+            raise ValueError(f"index offset must be an int, got {self.offset!r}")
+
+
+@dataclass(frozen=True)
+class Const:
+    value: float | int
+    dtype: Any
+
+    def __post_init__(self) -> None:
+        if isinstance(self.value, bool) or not isinstance(self.value, (int, float)):
+            raise TypeError(f"Const value must be int or float, got {self.value!r}")
+        _dtype(self.dtype)
+
+
+@dataclass(frozen=True)
+class Load:
+    buffer: Buffer
+    index: Index
+
+
+@dataclass(frozen=True)
+class Ref:
+    """Reference to a `Let` or `Reduce` result in scope."""
+
+    name: str
+
+    def __post_init__(self) -> None:
+        _name(self.name, "ref")
+
+
+@dataclass(frozen=True)
+class Elem:
+    op: Op
+    args: tuple[Const | Load | Ref | Elem, ...]
+    dtype: Any
+
+    def __post_init__(self) -> None:
+        if self.op not in ELEM_OPS:
+            raise ValueError(f"unsupported elementwise op {self.op!r}")
+        arity = 1 if self.op in UNARY_ELEM_OPS else 2
+        if len(self.args) != arity:
+            raise ValueError(f"{self.op.name} needs {arity} args, got {len(self.args)}")
+        _dtype(self.dtype)
+
+
+@dataclass(frozen=True)
+class Let:
+    name: str
+    value: Const | Load | Ref | Elem
+
+    def __post_init__(self) -> None:
+        _name(self.name, "let")
+
+
+@dataclass(frozen=True)
+class For:
+    axis: Axis
+    body: tuple[Stmt, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.axis.kind == "reduction":
+            raise ValueError("reduction axes belong to Reduce, not For")
+
+
+@dataclass(frozen=True)
+class Reduce:
+    """A reduction over `axis` folding `of` into a region-scope result `name`."""
+
+    name: str
+    kind: Op
+    axis: Axis
+    of: Const | Load | Ref | Elem
+    dtype: Any
+    acc_dtype: Any
+
+    def __post_init__(self) -> None:
+        _name(self.name, "reduce result")
+        if self.kind not in REDUCE_KINDS:
+            raise ValueError(
+                f"reduce kind must be one of {REDUCE_KINDS}, got {self.kind!r}"
+            )
+        if self.axis.kind != "reduction":
+            raise ValueError(
+                f"reduce axis must have kind 'reduction', got {self.axis.kind!r}"
+            )
+        _dtype(self.dtype)
+        _dtype(self.acc_dtype, "acc_dtype")
+
+
+@dataclass(frozen=True)
+class Store:
+    buffer: Buffer
+    index: Index
+    value: Const | Load | Ref | Elem
+
+
+@dataclass(frozen=True)
+class Matmul:
+    """Composite matmul stage: c[m,n] += a[m,k] @ b[k,n] (lowered in slice 3)."""
+
+    a: Buffer
+    b: Buffer
+    c: Buffer
+    m: int
+    n: int
+    k: int
+    acc_dtype: Any
+
+    def __post_init__(self) -> None:
+        for name, value in (("m", self.m), ("n", self.n), ("k", self.k)):
+            _positive(name, value)
+        _dtype(self.acc_dtype, "acc_dtype")
+
+
+Stmt = Let | For | Reduce | Store | Matmul
+
+
+@dataclass(frozen=True)
+class Region:
+    """One fused-region kernel: global buffers, scratchpads, and a body."""
+
+    name: str
+    buffers: tuple[Buffer, ...] = ()
+    scratch: tuple[Buffer, ...] = ()
+    body: tuple[Stmt, ...] = ()
+
+    def __post_init__(self) -> None:
+        _name(self.name, "region")
+        seen: set[str] = set()
+        for buf in self.buffers:
+            if buf.space != "global":
+                raise ValueError(f"region buffer {buf.name!r} must be global")
+            if buf.name in seen:
+                raise ValueError(f"duplicate buffer name {buf.name!r}")
+            seen.add(buf.name)
+        for buf in self.scratch:
+            if buf.space != "scratchpad":
+                raise ValueError(f"region scratch {buf.name!r} must be scratchpad")
+            if buf.name in seen:
+                raise ValueError(f"duplicate buffer name {buf.name!r}")
+            seen.add(buf.name)

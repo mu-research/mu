@@ -47,6 +47,26 @@ accumulator (for example `double`, which Metal does not have).
 - Selection goes through one predicate, `should_fuse_region(desc, backend)`.
   There is no `if S > N` scattered through the scheduler, route, or emitter.
 
+### IR node set
+
+The region IR is deliberately small and target-neutral:
+
+| Node | Fields | Notes |
+|---|---|---|
+| `Region` | ordered loop nest and statements | no attention- or pattern-specific fields |
+| `Loop(axis)` | extent, kind (`serial` / `parallel` / `reduction`), tile factor | tile-first: tiling is a loop property, not an emitter constant |
+| `Buffer` | dtype, shape, strides, offset, space (`global` / `scratchpad`) | scratchpad is region-scoped; registers stay implicit temps |
+| `IndexExpr` | affine sum of `axis * stride` plus offset | zero stride expresses broadcast; no backend addresses |
+| `Load`, `Store` | buffer, index expression, value | the only memory operations |
+| `Elem` | op, args, dtype | the elementwise ops `stitch.Op` already defines |
+| `Reduce` | kind (`sum` / `max`), axes, `acc_dtype` | accumulator dtype is explicit, never inherited |
+| `Matmul` | `m, n, k`, operand refs, `acc_dtype` | kept a composite until scheduling; lowered by a schedule, not expanded into scalar ops in the IR |
+
+`MaskSpec` and the attention descriptor feed **builders**; they never appear as
+IR nodes. The CPU backend treats every buffer as `global` and every kind as
+serial; a GPU backend maps `parallel`/`tile` to threadgroups and `scratchpad` to
+shared memory. No thread, pointer, or hardware intrinsic types appear in the IR.
+
 ## Evidence
 
 From [Performance](performance.md#stage-30-attention-baseline-and-fused-probe),

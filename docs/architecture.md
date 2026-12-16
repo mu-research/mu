@@ -36,9 +36,10 @@ dtype            leaf
 regions          leaf
 storage          -> dim, dtype
 stitch           -> dim, dtype
+region_ir        -> stitch
 scheduler        -> stitch, dim
 kernel_ir        -> stitch, dim
-backends         -> kernel_ir, storage, stitch, device
+backends         -> kernel_ir, region_ir, storage, stitch, device
 executor         -> stitch, storage, kernel_ir, backends, scheduler, dim
 device           -> storage
 tensor           -> dim, dtype, storage, stitch, scheduler, executor, backends
