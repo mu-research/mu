@@ -1,6 +1,7 @@
 """Region IR slice 1: node validation and the CPU C lowering (differential)."""
 
 import ctypes
+import platform
 
 import pytest
 
@@ -385,3 +386,20 @@ def test_let_in_loop_is_scoped():
     )
     with pytest.raises(ValueError, match="not in scope"):
         lower_region(region)
+
+
+def test_threaded_region_runs_all_parallel_iterations(monkeypatch):
+    monkeypatch.setenv("MU_THREADS", "2")
+    x = _plain("x", 8)
+    out = _plain("out", 8)
+    body = (
+        For(
+            Axis("t", 8, kind="parallel"),
+            (Store(out, Index((("t", 1),)), Load(x, Index((("t", 1),)))),),
+        ),
+    )
+    region = Region("copy", buffers=(out, x), body=body)
+    got, src = _run(region, x=[float(i) for i in range(8)])
+    assert got["out"] == [float(i) for i in range(8)]
+    if platform.system() == "Darwin":
+        assert "dispatch_apply_f(8," in src

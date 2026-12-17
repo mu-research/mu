@@ -285,7 +285,7 @@ def lower_region(region: Region) -> str:
     for b in region.buffers:
         lines.append(f"  c.{b.name} = {b.name};")
     lines.append(
-        f"  dispatch_apply_f({nthreads}, dispatch_get_global_queue(0, 0), &c, {worker_name});"
+        f"  dispatch_apply_f({axis.extent}, dispatch_get_global_queue(0, 0), &c, {worker_name});"
     )
     lines.append("}")
     return "\n".join(lines) + "\n"
