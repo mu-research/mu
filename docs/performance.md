@@ -256,29 +256,30 @@ implementation.
 ### Wired attention region (Stage 3A, 2026-12-17)
 
 The attention region is wired through the scheduler matcher, `should_fuse_region`,
-the executor, and `CompiledKernel`. Composed = policy disabled; region = default
-policy (threshold S >= 256, tiles 32). `(B, H, D) = (8, 8, 64)`:
+the executor, and `CompiledKernel`; the region C schedule threads its top-level
+`parallel` axis across GCD threads on macOS. Composed = policy disabled;
+region = default policy (threshold S >= 256, tiles 32). `(B, H, D) = (8, 8, 64)`,
+warm min of 3 runs:
 
-| S | composed groups/launches | region groups/launches | composed peak | region peak | composed time | region time |
-|---|---|---|---|---|---|---|
-| 256 | 5 / 5 | 1 / 1 | 32.06 MiB | 4.00 MiB | 25.1 ms | 120.7 ms |
-| 512 | 5 / 5 | 1 / 1 | 128.12 MiB | 8.00 MiB | 80.1 ms | 491.0 ms |
-| 1024 | 5 / 5 | 1 / 1 | 512.25 MiB | 16.00 MiB | 1128 ms | 2496 ms |
+| S | composed groups/launches | region groups/launches | composed peak | region peak | composed time | region time | speed |
+|---|---|---|---|---|---|---|---|
+| 256 | 5 / 5 | 1 / 1 | 32.06 MiB | 4.00 MiB | 20.0 ms | 4.6 ms | 4.39x |
+| 512 | 5 / 5 | 1 / 1 | 128.12 MiB | 8.00 MiB | 80.2 ms | 16.0 ms | 5.02x |
+| 1024 | 5 / 5 | 1 / 1 | 512.25 MiB | 16.00 MiB | 330.9 ms | 55.7 ms | 5.94x |
 
-The region path wins memory and launches. `region peak` is executor-tracked;
-the contiguous copy of the permuted `k` view (`B*H*S*D*4` = 4/8/16 MiB) is
-allocated by `compile_copy` and not counted, so true region peak is about
-8/16/32 MiB, still 4x/8x/16x below composed.
+The region path wins memory, launches, and time. `region peak` is
+executor-tracked; the contiguous copy of the permuted `k` view
+(`B*H*S*D*4` = 4/8/16 MiB) is allocated by `compile_copy` and not counted, so
+true region peak is about 8/16/32 MiB, still 4x/8x/16x below composed.
 
-Time regresses: the region C schedule is scalar (no tiling, threading, or
-vectorization), while the composed path uses the tuned matmul emitter. The
-time gate is not met yet; the next step is a tiled/threaded region schedule
-and the elementwise/reduction threading deferred earlier.
+The region schedule is still scalar inside each worker (no tiling of the
+matmul stage, no vectorization); the speedup comes from threading the head axis
+and from not materializing S x S. Threading `parallel` loops is macOS-only
+(GCD), like the tuned matmul; other platforms run the region serially.
 
-Other limits recorded for this slice: capture/replay refuses region calls (the
+Limits recorded for this slice: capture/replay refuses region calls (the
 executor raises `UnsupportedKernel` so `CompiledStep` falls back); `seq` must be
-divisible by the tile size; the threshold 256 is provisional until the region
-schedule is measured.
+divisible by the tile size.
 
 ## Reading the numbers
 

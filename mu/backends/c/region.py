@@ -1,11 +1,15 @@
-"""C lowering for the region IR (Stage 3A, slice 1).
+"""C lowering for the region IR (Stage 3A).
 
-Walks the region's loop nest and emits one C function. The CPU schedule is the
-degenerate one: every buffer maps to a global pointer or a local scratchpad
-array, every axis runs serially, and tile factors are ignored. The annotations
-stay in the IR for a later GPU schedule.
+Walks the region's loop nest and emits C. Every buffer maps to a global pointer
+or a local scratchpad array. A single top-level `parallel` loop is dispatched
+across GCD threads on macOS (each worker owns one iteration and its own local
+scratch); every other axis runs serially and tile factors are ignored. The
+annotations stay in the IR for a later GPU schedule.
 """
 
+import hashlib
+import os
+import sys
 from typing import Any
 
 from mu.kernel_ir import UnsupportedKernel
@@ -65,6 +69,15 @@ def _literal(value: float | int, dtype: Any) -> str:
     return f"({_c_cast(dtype)})({text})"
 
 
+def _thread_count(extent: int) -> int:
+    default = min(max(1, os.cpu_count() or 1), 16)
+    try:
+        want = int(os.environ.get("MU_THREADS", str(default)))
+    except ValueError:
+        want = 1
+    return max(1, min(extent, want))
+
+
 def lower_region(region: Region) -> str:
     """Emit C for one region. Names must be unique across buffers, axes, temps."""
     if not isinstance(region, Region):
@@ -75,15 +88,10 @@ def lower_region(region: Region) -> str:
         raise ValueError(
             "names starting with 'mu_' are reserved for lowering temporaries"
         )
-    taken: set[str] = set(buffer_names)
-    lines = ["#include <stdint.h>", "#include <math.h>", ""]
-
-    params = ", ".join(f"{_c_cast(b.dtype)} *restrict {b.name}" for b in region.buffers)
-    lines.append(f"void kernel({params or 'void'}) {{")
     for b in region.scratch:
         if b.numel <= 0:
             raise UnsupportedKernel(f"scratchpad {b.name!r} needs a positive size")
-        lines.append(f"  {_c_cast(b.dtype)} {b.name}[{b.numel}];")
+    taken: set[str] = set(buffer_names)
 
     def take(name: str, what: str) -> None:
         if name.startswith("mu_"):
@@ -125,24 +133,24 @@ def lower_region(region: Region) -> str:
             return f"({rendered[0]} {_INFIX[value.op]} {rendered[1]})"
         raise TypeError(f"unsupported region value {type(value).__name__}")
 
-    def emit(stmts, depth: int, env: dict[str, Any], axes: set[str]) -> None:
+    def emit(out: list[str], stmts, depth: int, env: dict[str, Any], axes: set[str]):
         pad = "  " * depth
         for st in stmts:
             if isinstance(st, Let):
                 take(st.name, "let")
-                lines.append(
+                out.append(
                     f"{pad}{_c_cast(dtype_of(st.value, env))} {st.name} = "
                     f"{expr(st.value, env, axes)};"
                 )
                 env[st.name] = dtype_of(st.value, env)
             elif isinstance(st, For):
                 take(st.axis.name, "axis")
-                lines.append(
+                out.append(
                     f"{pad}for (int64_t {st.axis.name} = 0; "
                     f"{st.axis.name} < {st.axis.extent}; ++{st.axis.name}) {{"
                 )
-                emit(st.body, depth + 1, dict(env), axes | {st.axis.name})
-                lines.append(f"{pad}}}")
+                emit(out, st.body, depth + 1, dict(env), axes | {st.axis.name})
+                out.append(f"{pad}}}")
             elif isinstance(st, Reduce):
                 take(st.name, "reduce")
                 take(st.axis.name, "axis")
@@ -160,28 +168,28 @@ def lower_region(region: Region) -> str:
                 inner = "  " * (depth + 1)
                 inner_scope = axes | {st.axis.name}
                 of = expr(st.of, env, inner_scope)
-                lines.append(f"{pad}{acc_c} {st.name}_acc = {init};")
-                lines.append(
+                out.append(f"{pad}{acc_c} {st.name}_acc = {init};")
+                out.append(
                     f"{pad}for (int64_t {st.axis.name} = 0; "
                     f"{st.axis.name} < {st.axis.extent}; ++{st.axis.name}) {{"
                 )
                 if st.kind is Op.SUM:
-                    lines.append(f"{inner}{st.name}_acc += ({acc_c})({of});")
+                    out.append(f"{inner}{st.name}_acc += ({acc_c})({of});")
                 else:
-                    lines.append(f"{inner}{acc_c} {st.name}_v = ({acc_c})({of});")
-                    lines.append(
+                    out.append(f"{inner}{acc_c} {st.name}_v = ({acc_c})({of});")
+                    out.append(
                         f"{inner}if ({st.name}_v > {st.name}_acc) "
                         f"{st.name}_acc = {st.name}_v;"
                     )
-                lines.append(f"{pad}}}")
-                lines.append(f"{pad}{out_c} {st.name} = ({out_c}){st.name}_acc;")
+                out.append(f"{pad}}}")
+                out.append(f"{pad}{out_c} {st.name} = ({out_c}){st.name}_acc;")
                 env[st.name] = st.dtype
             elif isinstance(st, Store):
                 if st.buffer.name not in buffer_names:
                     raise ValueError(f"store to undeclared buffer {st.buffer.name!r}")
                 buf = buffer_by_name[st.buffer.name]
                 value = expr(st.value, env, axes)
-                lines.append(
+                out.append(
                     f"{pad}{st.buffer.name}[{_index_expr(st.index, axes)}] = "
                     f"({_c_cast(buf.dtype)})({value});"
                 )
@@ -202,29 +210,82 @@ def lower_region(region: Region) -> str:
                 inner = "  " * (depth + 1)
                 inner2 = "  " * (depth + 2)
                 inner3 = "  " * (depth + 3)
-                lines.append(
+                out.append(
                     f"{pad}for (int64_t mu_mm_i = 0; mu_mm_i < {st.m}; ++mu_mm_i) {{"
                 )
-                lines.append(
+                out.append(
                     f"{inner}for (int64_t mu_mm_j = 0; mu_mm_j < {st.n}; ++mu_mm_j) {{"
                 )
-                lines.append(f"{inner2}{acc_c} mu_mm_acc = 0;")
-                lines.append(
+                out.append(f"{inner2}{acc_c} mu_mm_acc = 0;")
+                out.append(
                     f"{inner2}for (int64_t mu_mm_k = 0; mu_mm_k < {st.k}; ++mu_mm_k) {{"
                 )
                 a_expr = f"{st.a.name}[({a_base}) + mu_mm_i*{a0} + mu_mm_k*{a1}]"
                 b_expr = f"{st.b.name}[({b_base}) + mu_mm_k*{b0} + mu_mm_j*{b1}]"
-                lines.append(
+                out.append(
                     f"{inner3}mu_mm_acc += ({acc_c})({a_expr}) * ({acc_c})({b_expr});"
                 )
-                lines.append(f"{inner2}}}")
+                out.append(f"{inner2}}}")
                 c_expr = f"{st.c.name}[({c_base}) + mu_mm_i*{c0} + mu_mm_j*{c1}]"
-                lines.append(f"{inner2}{c_expr} += ({c_c})mu_mm_acc;")
-                lines.append(f"{inner}}}")
-                lines.append(f"{pad}}}")
+                out.append(f"{inner2}{c_expr} += ({c_c})mu_mm_acc;")
+                out.append(f"{inner}}}")
+                out.append(f"{pad}}}")
             else:
                 raise TypeError(f"unsupported region statement {type(st).__name__}")
 
-    emit(region.body, 1, {}, set())
+    def scratch_decls(indent: str) -> list[str]:
+        return [
+            f"{indent}{_c_cast(b.dtype)} {b.name}[{b.numel}];" for b in region.scratch
+        ]
+
+    lines = ["#include <stdint.h>", "#include <math.h>", ""]
+    params = ", ".join(f"{_c_cast(b.dtype)} *restrict {b.name}" for b in region.buffers)
+    thread_axis = None
+    nthreads = 1
+    if (
+        sys.platform == "darwin"
+        and len(region.body) == 1
+        and isinstance(region.body[0], For)
+        and region.body[0].axis.kind == "parallel"
+    ):
+        nthreads = _thread_count(region.body[0].axis.extent)
+        if nthreads > 1:
+            thread_axis = region.body[0]
+    if thread_axis is None:
+        lines.append(f"void kernel({params or 'void'}) {{")
+        lines.extend(scratch_decls("  "))
+        emit(lines, region.body, 1, {}, set())
+        lines.append("}")
+        return "\n".join(lines) + "\n"
+
+    suffix = hashlib.sha256(repr(region).encode()).hexdigest()[:12]
+    ctx_name = f"mu_region_ctx_{suffix}"
+    worker_name = f"mu_region_worker_{suffix}"
+    axis = thread_axis.axis
+    take(axis.name, "axis")
+    body_lines: list[str] = []
+    emit(body_lines, thread_axis.body, 1, {}, {axis.name})
+    lines.append("#include <dispatch/dispatch.h>")
+    lines.append("typedef struct {")
+    for b in region.buffers:
+        lines.append(f"  {_c_cast(b.dtype)} *{b.name};")
+    lines.append(f"}} {ctx_name};")
+    lines.append("")
+    lines.append(f"static void {worker_name}(void *p, size_t mu_t) {{")
+    lines.append(f"  {ctx_name} *c = ({ctx_name} *)p;")
+    lines.append(f"  int64_t {axis.name} = (int64_t)mu_t;")
+    for b in region.buffers:
+        lines.append(f"  {_c_cast(b.dtype)} *{b.name} = c->{b.name};")
+    lines.extend(scratch_decls("  "))
+    lines.extend(body_lines)
+    lines.append("}")
+    lines.append("")
+    lines.append(f"void kernel({params}) {{")
+    lines.append(f"  {ctx_name} c;")
+    for b in region.buffers:
+        lines.append(f"  c.{b.name} = {b.name};")
+    lines.append(
+        f"  dispatch_apply_f({nthreads}, dispatch_get_global_queue(0, 0), &c, {worker_name});"
+    )
     lines.append("}")
     return "\n".join(lines) + "\n"

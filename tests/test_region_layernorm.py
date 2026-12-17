@@ -53,7 +53,6 @@ def test_region_layernorm_matches_numpy():
         np.asarray(got["out"]).reshape(rows, cols), want, rtol=1e-4, atol=1e-5
     )
     assert src.count("void kernel(") == 1
-    assert "dispatch" not in src
 
 
 def test_region_layernorm_affine_matches_numpy():

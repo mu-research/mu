@@ -211,8 +211,6 @@ def test_tiled_copy_with_scratchpad():
     got, src = _run(region, x=[float(i) for i in range(1, 9)])
     assert got["out"] == [float(2 * i) for i in range(1, 9)]
     assert "float tile[4];" in src
-    assert "dispatch" not in src
-    assert "for (int64_t t = 0; t < 2; ++t)" in src
 
 
 # --- lowering: reductions and let/ref -------------------------------------
