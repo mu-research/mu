@@ -114,7 +114,6 @@ class Executor:
         # `capture`). Counted here because `stats` is pinned exactly by tests.
         self._view_copies = 0
         self._input_bases = set()
-        self._region_calls = False
 
     def run(self, keep=frozenset()):
         self._backend = "interp"
@@ -151,8 +150,6 @@ class Executor:
             self.run_candidates(candidates, backend="c", keep=keep)
         finally:
             self._capture_recorder = None
-        if self._region_calls:
-            raise UnsupportedKernel("fused region calls cannot be captured yet")
         if not recorder:
             raise UnsupportedKernel("graph produced no compiled calls")
         if self.stats["launches"] != self.stats["c_launches"]:
@@ -361,6 +358,20 @@ class Executor:
             )
         )
 
+    def _producer_node(self, node, values):
+        """The node that produced a region input's base buffer (through views)."""
+        cur = node
+        while FAMILY.get(cur.op) == "view":
+            (inp,) = cur.inputs
+            if inp not in values:
+                break
+            cur_base = self._unwrap_tensor(values[cur])[0]
+            inp_base = self._unwrap_tensor(values[inp])[0]
+            if cur_base is not inp_base:
+                break
+            cur = inp
+        return cur
+
     def _region_input(self, node, values):
         """A contiguous Buffer for one region boundary node."""
         value = values[node]
@@ -372,16 +383,25 @@ class Executor:
             and concrete(offset) == 0
         ):
             return base
-        return self.backend.compile_copy(View(base, shape, strides, offset)).run(base)
+        cc = self.backend.compile_copy(View(base, shape, strides, offset))
+        copied = cc.run(base)
+        if self._capture_recorder is not None:
+            src_node = self._producer_node(node, values)
+            self._capture_recorder.append(
+                (CopyCall(cc), node, (src_node,), node.dtype, (base.dtype,))
+            )
+        return copied
 
     def _execute_region(self, match, candidate, values, remaining, keep):
         q = self._region_input(match.q_node, values)
         k = self._region_input(match.k_node, values)
         v = self._region_input(match.v_node, values)
         inputs = [q, k, v]
+        input_nodes = [match.q_node, match.k_node, match.v_node]
         mask_spec = _regions.MaskSpec()
         if match.mask_node is not None:
             inputs.append(self._region_input(match.mask_node, values))
+            input_nodes.append(match.mask_node)
             mask_spec = _regions.MaskSpec("additive", (match.seq, match.seq))
         tile = _regions.ATTENTION_TILE
         region = attention_region(
@@ -396,7 +416,16 @@ class Executor:
         )
         compiled = self.backend.compile_region(region)
         out = compiled.run(inputs)
-        self._region_calls = True
+        if self._capture_recorder is not None:
+            self._capture_recorder.append(
+                (
+                    compiled,
+                    match.out_node,
+                    tuple(input_nodes),
+                    match.out_node.dtype,
+                    tuple(buf.dtype for buf in inputs),
+                )
+            )
         self.stats["launches"] += 1
         self.stats["c_launches"] += 1
         self.stats["allocs"] += 1

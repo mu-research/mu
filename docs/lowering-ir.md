@@ -125,7 +125,8 @@ the composed path stays the fallback. Measured on `(B, H, S, D) = (8, 8, S, 64)`
 warm min of 3: launches 5 -> 1, tracked peak live 32.06 -> 4.00 MiB and time
 20.0 -> 4.6 ms at S=256; 512.25 -> 16.00 MiB and 330.9 -> 55.7 ms at S=1024
 (top-level parallel axis threaded with GCD on macOS; the inner matmul is still
-scalar). Capture/replay refuses region calls for now. 644 tests pass.
+scalar). Capture/replay records region calls and their view copies. 645 tests
+pass.
 
 Remaining work is Stages 3A-4: tiled/vectorized region matmul and fused
 backward, then dynamic shapes.

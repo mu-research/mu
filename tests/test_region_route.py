@@ -3,11 +3,9 @@
 import math
 
 import numpy as np
-import pytest
 
 from mu import regions
 from mu.executor.interpreter import Executor
-from mu.kernel_ir import UnsupportedKernel
 from mu.nn import MultiHeadAttention
 from mu.scheduler import Scheduler
 from mu.stitch import Op, Stitch
@@ -115,9 +113,48 @@ def test_keep_boundary_inside_chain_disables_region():
     assert not any(getattr(g, "region", None) is not None for g in groups)
 
 
-def test_region_capture_refuses_instead_of_recording_wrong_calls():
-    out, _ = _core()
+def test_region_capture_and_replay_matches_normal():
+    out, (q, k, v) = _core()
     stitch = Stitch(out.node)
     groups = Scheduler(stitch).schedule()
-    with pytest.raises(UnsupportedKernel, match="region"):
-        Executor(stitch).capture(groups)
+    ex = Executor(stitch)
+    program = ex.capture(groups)
+    bindings = {
+        program.input_slots[node]: node.value
+        for node in program.input_slots
+        if node.op is Op.INPUT
+    }
+    program.replay(bindings)
+    got = np.asarray(program.value(out.node).to_list(), dtype=np.float64).reshape(
+        out.shape
+    )
+    assert np.allclose(got, _ref(q, k, v), rtol=1e-4, atol=1e-5)
+    normal, _, _ = _run(out)
+    assert np.allclose(got, normal, rtol=1e-6, atol=1e-6)
+
+
+def test_region_capture_rebinds_new_inputs():
+    out, (q, k, v) = _core()
+    stitch = Stitch(out.node)
+    groups = Scheduler(stitch).schedule()
+    program = Executor(stitch).capture(groups)
+    input_nodes = [n for n in stitch.topo_sort() if n.op is Op.INPUT]
+    assert len(input_nodes) == 3
+
+    def bind(q_np, k_np, v_np):
+        fresh = [Tensor(x.tolist()) for x in (q_np, k_np, v_np)]
+        return {
+            program.input_slots[old]: new.buffer for old, new in zip(input_nodes, fresh)
+        }
+
+    program.replay(bind(q, k, v))
+    first = np.asarray(program.value(out.node).to_list(), dtype=np.float64)
+    assert np.allclose(first.reshape(out.shape), _ref(q, k, v), rtol=1e-4, atol=1e-5)
+
+    out2, (q2, k2, v2) = _core(seed=9)
+    program.replay(bind(q2, k2, v2))
+    second = np.asarray(program.value(out.node).to_list(), dtype=np.float64)
+    assert not np.allclose(first, second)
+    assert np.allclose(
+        second.reshape(out.shape), _ref(q2, k2, v2), rtol=1e-4, atol=1e-5
+    )
