@@ -13,9 +13,11 @@ from dataclasses import dataclass, field
 __all__ = [
     "ATTENTION_MIN_SEQ",
     "ATTENTION_TILE",
+    "LAYERNORM_MIN_ELEMS",
     "MASK_KINDS",
     "SUPPORTED_DTYPES",
     "AttentionRegion",
+    "LayerNormRegion",
     "MaskSpec",
     "attention_legal",
     "should_fuse_region",
@@ -99,6 +101,31 @@ class AttentionRegion:
         return self.batch * self.heads * self.seq * self.seq * itemsize
 
 
+@dataclass(frozen=True)
+class LayerNormRegion:
+    """A row-wise LayerNorm chain described for region selection."""
+
+    rows: int
+    cols: int
+    eps: float = 1e-5
+    dtype: str = "float32"
+    acc_dtype: str = "float32"
+
+    def __post_init__(self) -> None:
+        _positive("rows", self.rows)
+        _positive("cols", self.cols)
+        if isinstance(self.eps, bool) or not isinstance(self.eps, (int, float)):
+            raise ValueError(f"eps must be a number, got {self.eps!r}")
+        for field_name, dtype in (
+            ("dtype", self.dtype),
+            ("acc_dtype", self.acc_dtype),
+        ):
+            if dtype not in SUPPORTED_DTYPES:
+                raise ValueError(
+                    f"{field_name} must be one of {SUPPORTED_DTYPES}, got {dtype!r}"
+                )
+
+
 def attention_legal(
     desc: AttentionRegion, *, single_consumer: bool, keep: bool
 ) -> bool:
@@ -118,10 +145,11 @@ def attention_legal(
 
 ATTENTION_TILE = 32
 ATTENTION_MIN_SEQ = 256
+LAYERNORM_MIN_ELEMS = 4096
 
 
 def should_fuse_region(
-    desc: AttentionRegion,
+    desc: AttentionRegion | LayerNormRegion,
     *,
     single_consumer: bool,
     keep: bool,
@@ -134,6 +162,12 @@ def should_fuse_region(
     (S=256, 1.44x threaded, 2x less memory); below it the composed path is
     selected. No caller compares shapes itself.
     """
+    if isinstance(desc, LayerNormRegion):
+        if backend != "c" or not single_consumer or keep:
+            return False
+        if desc.dtype not in SUPPORTED_DTYPES:
+            return False
+        return desc.rows * desc.cols >= LAYERNORM_MIN_ELEMS
     if not attention_legal(desc, single_consumer=single_consumer, keep=keep):
         return False
     if backend != "c":

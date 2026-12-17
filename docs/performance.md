@@ -281,6 +281,20 @@ axis extent, so only part of the heads ran. Fixed 2026-12-17 and re-measured.
 Limits: `seq` must be divisible by the tile size; the threshold 256 is
 provisional until the region schedule is tuned.
 
+### Wired LayerNorm region (Stage 3A, 2026-12-17)
+
+Fused LayerNorm is wired through the scheduler matcher and executor route
+(policy threshold: `rows * cols >= 4096`). Composed = policy disabled; region =
+default policy; affine weight/bias at defaults; warm min of 3 runs:
+
+| shape | composed groups/launches | region groups/launches | composed peak | region peak | composed time | region time | speed |
+|---|---|---|---|---|---|---|---|
+| 512 x 32 | 4 / 4 | 1 / 1 | 0.13 MiB | 0.06 MiB | 0.28 ms | 0.21 ms | 1.29x |
+| 1024 x 64 | 4 / 4 | 1 / 1 | 0.50 MiB | 0.25 MiB | 2.06 ms | 1.20 ms | 1.72x |
+
+Caller-owned inputs (x, weight, bias) are excluded from both peak numbers, as
+in the other tables.
+
 ## Reading the numbers
 
 

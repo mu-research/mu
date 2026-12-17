@@ -12,7 +12,13 @@ from mu import regions
 from mu.regions import AttentionRegion, MaskSpec
 from mu.stitch import FAMILY, Op
 
-__all__ = ["AttentionMatch", "match_attention"]
+__all__ = [
+    "AttentionMatch",
+    "LayerNormMatch",
+    "match_attention",
+    "match_layernorm",
+    "match_regions",
+]
 
 
 @dataclass(frozen=True)
@@ -28,6 +34,18 @@ class AttentionMatch:
     seq: int
     head_dim: int
     scale: float
+
+
+@dataclass(frozen=True)
+class LayerNormMatch:
+    nodes: tuple
+    out_node: object
+    x_node: object
+    weight_node: object | None
+    bias_node: object | None
+    rows: int
+    cols: int
+    eps: float
 
 
 def _is_view(node) -> bool:
@@ -203,3 +221,190 @@ def match_attention(nodes, keep=frozenset()):
         matches.append(m)
         used.update(m.nodes)
     return matches
+
+
+def _const_float(node):
+    if node.op is not Op.CONST:
+        return None
+    value = node.value
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value)
+
+
+def _match_layernorm(final, cons_map, topo, keep, used):
+    weight_node = bias_node = None
+    norm = final
+    if final.op is Op.ADD:
+        a, b = final.inputs
+        if a.op is Op.MUL and b.op is not Op.MUL:
+            mul, bias_node = a, b
+        elif b.op is Op.MUL and a.op is not Op.MUL:
+            mul, bias_node = b, a
+        else:
+            return None
+        m0, m1 = mul.inputs
+        if m0.op is Op.DIV and m1.op is not Op.DIV:
+            norm, weight_node = m0, m1
+        elif m1.op is Op.DIV and m0.op is not Op.DIV:
+            norm, weight_node = m1, m0
+        else:
+            return None
+    if norm.op is not Op.DIV:
+        return None
+    centered = norm.inputs[0]
+    if centered.op is not Op.SUB:
+        return None
+    sqrt = _through_views(norm.inputs[1])
+    if sqrt.op is not Op.SQRT:
+        return None
+    add = sqrt.inputs[0]
+    if add.op is not Op.ADD:
+        return None
+    a0, a1 = add.inputs
+    eps_val = _const_float(a0)
+    if eps_val is not None:
+        var_div = a1
+    else:
+        eps_val = _const_float(a1)
+        var_div = a0
+        if eps_val is None:
+            return None
+    if var_div.op is not Op.DIV:
+        return None
+    v0, v1 = var_div.inputs
+    cnt2 = _const_float(v1)
+    if cnt2 is not None:
+        var_sum = v0
+    else:
+        cnt2 = _const_float(v0)
+        var_sum = v1
+        if cnt2 is None:
+            return None
+    if var_sum.op is not Op.SUM:
+        return None
+    var_mul = var_sum.inputs[0]
+    if (
+        var_mul.op is not Op.MUL
+        or var_mul.inputs[0] is not centered
+        or var_mul.inputs[1] is not centered
+    ):
+        return None
+    c0, c1 = centered.inputs
+    mean_div = _through_views(c1)
+    if mean_div.op is Op.DIV and _through_views(c0).op is not Op.DIV:
+        x_node = c0
+    elif _through_views(c0).op is Op.DIV and _through_views(c1).op is not Op.DIV:
+        mean_div = _through_views(c0)
+        x_node = c1
+    else:
+        return None
+    if mean_div.op is not Op.DIV:
+        return None
+    n0, n1 = mean_div.inputs
+    cnt1 = _const_float(n1)
+    if cnt1 is not None:
+        mean_sum = n0
+    else:
+        cnt1 = _const_float(n0)
+        mean_sum = n1
+        if cnt1 is None:
+            return None
+    if mean_sum.op is not Op.SUM:
+        return None
+    if _through_views(mean_sum.inputs[0]) is not x_node:
+        return None
+    x_shape = tuple(x_node.shape)
+    if not x_shape or any(
+        isinstance(d, bool) or not isinstance(d, int) or d <= 0 for d in x_shape
+    ):
+        return None
+    axes = tuple(mean_sum.arg)
+    if not axes or axes != tuple(range(len(x_shape) - len(axes), len(x_shape))):
+        return None
+    if tuple(var_sum.arg) != axes:
+        return None
+    cols = 1
+    for d in x_shape[len(x_shape) - len(axes) :]:
+        cols *= d
+    rows = 1
+    for d in x_shape[: len(x_shape) - len(axes)]:
+        rows *= d
+    if float(cnt1) != float(cols) or float(cnt2) != float(cols):
+        return None
+    if weight_node is not None:
+        if bias_node is None:
+            return None
+        if tuple(weight_node.shape) != (cols,) or tuple(bias_node.shape) != (cols,):
+            return None
+    boundaries = {x_node}
+    if weight_node is not None:
+        boundaries.add(weight_node)
+        boundaries.add(bias_node)
+    group = set()
+    stack = [final]
+    while stack:
+        n = stack.pop()
+        if n in group or n in boundaries or n.op in (Op.INPUT, Op.CONST):
+            continue
+        group.add(n)
+        for inp in n.inputs:
+            if inp not in boundaries:
+                stack.append(inp)
+    for n in group:
+        if not _f32(n):
+            return None
+        if n in used:
+            return None
+        if n in keep and n is not final:
+            return None
+        if n is not final:
+            for consumer in cons_map.get(n, ()):
+                if consumer not in group:
+                    return None
+    for boundary in boundaries:
+        if not _f32(boundary):
+            return None
+    desc = regions.LayerNormRegion(rows=rows, cols=cols, eps=eps_val, dtype="float32")
+    if not regions.should_fuse_region(
+        desc, single_consumer=True, keep=False, backend="c"
+    ):
+        return None
+    ordered = tuple(n for n in topo if n in group)
+    return LayerNormMatch(
+        nodes=ordered,
+        out_node=final,
+        x_node=x_node,
+        weight_node=weight_node,
+        bias_node=bias_node,
+        rows=rows,
+        cols=cols,
+        eps=eps_val,
+    )
+
+
+def match_layernorm(nodes, keep=frozenset(), used=frozenset()):
+    """Return LayerNorm matches for one topo-ordered node list."""
+    cons_map: dict = {}
+    for n in nodes:
+        for inp in n.inputs:
+            cons_map.setdefault(inp, []).append(n)
+    taken = set(used)
+    matches = []
+    for final in reversed(nodes):
+        if final.op not in (Op.ADD, Op.DIV):
+            continue
+        m = _match_layernorm(final, cons_map, nodes, keep, taken)
+        if m is not None:
+            matches.append(m)
+            taken.update(m.nodes)
+    return matches
+
+
+def match_regions(nodes, keep=frozenset()):
+    """Attention matches first, then LayerNorm matches over unused nodes."""
+    att = match_attention(nodes, keep)
+    used = set()
+    for m in att:
+        used.update(m.nodes)
+    return att + match_layernorm(nodes, keep, used)

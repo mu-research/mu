@@ -32,6 +32,7 @@ LAYERS: dict[str, tuple[str, ...]] = {
         "scheduler",
         "dim",
         "region_builders",
+        "region_match",
         "regions",
     ),
     "device": ("storage",),

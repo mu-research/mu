@@ -126,7 +126,9 @@ warm min of 3: launches 5 -> 1 and tracked peak live 32.06 -> 4.00 MiB at
 S=256 (512.25 -> 16.00 MiB at S=1024); time is at parity or slightly slower
 (19.8 -> 25.1 ms at S=256, 323.9 -> 349.8 ms at S=1024) because the inner
 matmul is still scalar (top-level parallel axis threaded with GCD on macOS).
-Capture/replay records region calls and their view copies. 649 tests pass.
+Capture/replay records region calls and their view copies. Fused LayerNorm is
+also wired (4 -> 1 launches, 1.29x/1.72x faster at 512x32 and 1024x64). 649 tests
+pass.
 
 Remaining work is Stages 3A-4: tiled/vectorized region matmul and fused
 backward, then dynamic shapes.

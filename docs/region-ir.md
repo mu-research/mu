@@ -1,8 +1,9 @@
 # Fused-region IR contract
 
 Status: **Stage 3A partially implemented (2026-12-17).** CPU region IR, C
-lowering, fused LayerNorm and attention builders, the scheduler matcher, route,
-and policy are in place; the composed path remains the fallback. The CPU region
+lowering, fused LayerNorm and attention builders, the scheduler matchers, route,
+and policy are in place (both attention and LayerNorm run through the region
+route); the composed path remains the fallback. The CPU region
 schedule threads a top-level `parallel` axis on macOS (GCD); tiles and
 scratchpad are honored by the IR but the inner matmul is not tiled or
 vectorized yet, so attention time is at parity with composed while memory and

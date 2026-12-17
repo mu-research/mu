@@ -9,6 +9,7 @@ import pytest
 
 from mu.regions import (
     AttentionRegion,
+    LayerNormRegion,
     MaskSpec,
     attention_legal,
     should_fuse_region,
@@ -94,3 +95,21 @@ def test_policy_selects_legal_long_attention_on_cpu():
         should_fuse_region(legal, single_consumer=True, keep=False, backend="metal")
         is False
     )
+
+
+def test_layernorm_policy_selects_large_float32():
+    big = LayerNormRegion(64, 64)
+    assert should_fuse_region(big, single_consumer=True, keep=False) is True
+    assert (
+        should_fuse_region(LayerNormRegion(8, 8), single_consumer=True, keep=False)
+        is False
+    )
+    assert should_fuse_region(big, single_consumer=True, keep=True) is False
+    assert (
+        should_fuse_region(big, single_consumer=True, keep=False, backend="metal")
+        is False
+    )
+    with pytest.raises(ValueError, match="rows"):
+        LayerNormRegion(0, 4)
+    with pytest.raises(ValueError, match="dtype"):
+        LayerNormRegion(4, 4, dtype="float16")

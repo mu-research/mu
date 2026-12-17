@@ -158,3 +158,40 @@ def test_region_capture_rebinds_new_inputs():
     assert np.allclose(
         second.reshape(out.shape), _ref(q2, k2, v2), rtol=1e-4, atol=1e-5
     )
+
+
+def test_layernorm_region_route_matches_composed(monkeypatch):
+    from mu.nn import LayerNorm
+
+    rows, cols = 512, 32
+    rng = np.random.default_rng(3)
+    x_np = rng.standard_normal((rows, cols)).astype(np.float32)
+    x = Tensor(x_np.tolist())
+    ln = LayerNorm(cols)
+    out = ln(x)
+    got, ex, groups = _run(out)
+    assert any(getattr(g, "region", None) is not None for g in groups)
+    assert ex.stats["launches"] == 1
+
+    monkeypatch.setattr(regions, "should_fuse_region", lambda *a, **k: False)
+    out2 = ln(x)
+    ref, ex2, groups2 = _run(out2)
+    assert not any(getattr(g, "region", None) is not None for g in groups2)
+    assert np.allclose(got, ref, rtol=1e-4, atol=1e-5)
+    assert ex.stats["launches"] < ex2.stats["launches"]
+
+
+def test_layernorm_region_3d_no_affine():
+    from mu.nn import LayerNorm
+
+    rng = np.random.default_rng(4)
+    x_np = rng.standard_normal((8, 64, 32)).astype(np.float32)
+    out = LayerNorm(32, elementwise_affine=False)(Tensor(x_np.tolist()))
+    got, ex, groups = _run(out)
+    assert any(getattr(g, "region", None) is not None for g in groups)
+    assert ex.stats["launches"] == 1
+    x64 = x_np.astype(np.float64)
+    mu = x64.mean(-1, keepdims=True)
+    var = ((x64 - mu) ** 2).mean(-1, keepdims=True)
+    want = ((x64 - mu) / np.sqrt(var + 1e-5)).reshape(-1)
+    assert np.allclose(got.reshape(-1), want, rtol=1e-4, atol=1e-5)

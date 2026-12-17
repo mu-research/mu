@@ -6,7 +6,7 @@ absorb single-consumer elementwise epilogues. Groups never mix matmuls and
 reductions.
 """
 
-from mu.region_match import match_attention
+from mu.region_match import match_regions
 from mu.stitch import FAMILY, Op
 
 __all__ = ["KernelCandidate", "Scheduler"]
@@ -41,7 +41,7 @@ class Scheduler:
         node_to_group: dict = {}
         groups: list = []
         region_by_id: dict = {}
-        for match in match_attention(nodes, keep):
+        for match in match_regions(nodes, keep):
             group = list(match.nodes)
             groups.append(group)
             region_by_id[id(group)] = match

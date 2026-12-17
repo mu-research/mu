@@ -12,9 +12,10 @@ import math
 from typing import Any
 
 from mu import regions as _regions
+from mu.region_match import AttentionMatch
 from mu.backends import default_backend
 from mu.dim import is_contiguous, strides_for_shape
-from mu.region_builders import attention_region
+from mu.region_builders import attention_region, layernorm_region
 from mu.kernel_ir import UnsupportedKernel
 from mu.stitch import FAMILY, Op
 from mu.storage import (
@@ -393,27 +394,43 @@ class Executor:
         return copied
 
     def _execute_region(self, match, candidate, values, remaining, keep):
-        q = self._region_input(match.q_node, values)
-        k = self._region_input(match.k_node, values)
-        v = self._region_input(match.v_node, values)
-        inputs = [q, k, v]
-        input_nodes = [match.q_node, match.k_node, match.v_node]
-        mask_spec = _regions.MaskSpec()
-        if match.mask_node is not None:
-            inputs.append(self._region_input(match.mask_node, values))
-            input_nodes.append(match.mask_node)
-            mask_spec = _regions.MaskSpec("additive", (match.seq, match.seq))
-        tile = _regions.ATTENTION_TILE
-        region = attention_region(
-            match.batch,
-            match.heads,
-            match.seq,
-            match.head_dim,
-            query_tile=tile,
-            key_tile=tile,
-            mask=mask_spec,
-            scale=match.scale,
-        )
+        if isinstance(match, AttentionMatch):
+            q = self._region_input(match.q_node, values)
+            k = self._region_input(match.k_node, values)
+            v = self._region_input(match.v_node, values)
+            inputs = [q, k, v]
+            input_nodes = [match.q_node, match.k_node, match.v_node]
+            mask_spec = _regions.MaskSpec()
+            if match.mask_node is not None:
+                inputs.append(self._region_input(match.mask_node, values))
+                input_nodes.append(match.mask_node)
+                mask_spec = _regions.MaskSpec("additive", (match.seq, match.seq))
+            tile = _regions.ATTENTION_TILE
+            region = attention_region(
+                match.batch,
+                match.heads,
+                match.seq,
+                match.head_dim,
+                query_tile=tile,
+                key_tile=tile,
+                mask=mask_spec,
+                scale=match.scale,
+            )
+        else:
+            affine = match.weight_node is not None
+            inputs = [self._region_input(match.x_node, values)]
+            input_nodes = [match.x_node]
+            if affine:
+                inputs.append(self._region_input(match.weight_node, values))
+                inputs.append(self._region_input(match.bias_node, values))
+                input_nodes.append(match.weight_node)
+                input_nodes.append(match.bias_node)
+            region = layernorm_region(
+                match.rows,
+                match.cols,
+                eps=match.eps,
+                elementwise_affine=affine,
+            )
         compiled = self.backend.compile_region(region)
         out = compiled.run(inputs)
         if self._capture_recorder is not None:
