@@ -37,6 +37,7 @@ regions          leaf
 storage          -> dim, dtype
 stitch           -> dim, dtype
 region_ir        -> stitch
+region_builders  -> dim, dtype, region_ir, stitch
 scheduler        -> stitch, dim
 kernel_ir        -> stitch, dim
 backends         -> kernel_ir, region_ir, storage, stitch, device
