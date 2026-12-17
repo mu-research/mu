@@ -8,8 +8,8 @@ intrinsic types appear here.
 
 The CPU lowering treats every buffer as `global` and every axis as serial; the
 annotations exist so a GPU lowering can map the same program to threadgroups,
-shared memory, and matrix units. `Matmul` is a composite stage reserved for the
-attention builder; it is defined but not lowered yet.
+shared memory, and matrix units. `Matmul` is a composite tile stage with
+explicit operand strides, so a transposed operand needs no materialization.
 """
 
 from __future__ import annotations
@@ -245,7 +245,13 @@ class Store:
 
 @dataclass(frozen=True)
 class Matmul:
-    """Composite matmul stage: c[m,n] += a[m,k] @ b[k,n] (lowered in slice 3)."""
+    """Composite tile matmul: `c[...] += a[...] @ b[...]` over m x n x k.
+
+    Base indices place the tile origin in each buffer (affine over loop axes);
+    the three stride pairs map the matmul's (i, k), (k, j), and (i, j) axes
+    onto buffer offsets. Strides are explicit so a transposed operand (K^T)
+    needs no materialization.
+    """
 
     a: Buffer
     b: Buffer
@@ -253,11 +259,27 @@ class Matmul:
     m: int
     n: int
     k: int
+    a_index: Index
+    b_index: Index
+    c_index: Index
+    a_strides: tuple[int, int]
+    b_strides: tuple[int, int]
+    c_strides: tuple[int, int]
     acc_dtype: Any
 
     def __post_init__(self) -> None:
         for name, value in (("m", self.m), ("n", self.n), ("k", self.k)):
             _positive(name, value)
+        for name, strides in (
+            ("a_strides", self.a_strides),
+            ("b_strides", self.b_strides),
+            ("c_strides", self.c_strides),
+        ):
+            if len(strides) != 2:
+                raise ValueError(f"{name} needs two ints, got {strides!r}")
+            for stride in strides:
+                if isinstance(stride, bool) or not isinstance(stride, int):
+                    raise ValueError(f"{name} entries must be ints, got {stride!r}")
         _dtype(self.acc_dtype, "acc_dtype")
 
 

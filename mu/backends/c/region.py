@@ -71,6 +71,10 @@ def lower_region(region: Region) -> str:
         raise TypeError(f"lower_region needs a Region, got {type(region).__name__}")
     buffer_names = {b.name for b in region.buffers} | {b.name for b in region.scratch}
     buffer_by_name = {b.name: b for b in (*region.buffers, *region.scratch)}
+    if any(name.startswith("mu_") for name in buffer_names):
+        raise ValueError(
+            "names starting with 'mu_' are reserved for lowering temporaries"
+        )
     taken: set[str] = set(buffer_names)
     lines = ["#include <stdint.h>", "#include <math.h>", ""]
 
@@ -82,6 +86,8 @@ def lower_region(region: Region) -> str:
         lines.append(f"  {_c_cast(b.dtype)} {b.name}[{b.numel}];")
 
     def take(name: str, what: str) -> None:
+        if name.startswith("mu_"):
+            raise ValueError(f"{what} name {name!r} uses the reserved 'mu_' prefix")
         if name in taken:
             raise ValueError(f"{what} name {name!r} collides with another name")
         taken.add(name)
@@ -180,9 +186,42 @@ def lower_region(region: Region) -> str:
                     f"({_c_cast(buf.dtype)})({value});"
                 )
             elif isinstance(st, Matmul):
-                raise UnsupportedKernel(
-                    "Matmul region stages are not lowered yet (Stage 3A slice 3)"
+                for label, buf in (("a", st.a), ("b", st.b), ("c", st.c)):
+                    if buf.name not in buffer_names:
+                        raise ValueError(
+                            f"matmul {label} buffer {buf.name!r} is undeclared"
+                        )
+                a_base = _index_expr(st.a_index, axes)
+                b_base = _index_expr(st.b_index, axes)
+                c_base = _index_expr(st.c_index, axes)
+                acc_c = _c_cast(st.acc_dtype)
+                c_c = _c_cast(st.c.dtype)
+                a0, a1 = st.a_strides
+                b0, b1 = st.b_strides
+                c0, c1 = st.c_strides
+                inner = "  " * (depth + 1)
+                inner2 = "  " * (depth + 2)
+                inner3 = "  " * (depth + 3)
+                lines.append(
+                    f"{pad}for (int64_t mu_mm_i = 0; mu_mm_i < {st.m}; ++mu_mm_i) {{"
                 )
+                lines.append(
+                    f"{inner}for (int64_t mu_mm_j = 0; mu_mm_j < {st.n}; ++mu_mm_j) {{"
+                )
+                lines.append(f"{inner2}{acc_c} mu_mm_acc = 0;")
+                lines.append(
+                    f"{inner2}for (int64_t mu_mm_k = 0; mu_mm_k < {st.k}; ++mu_mm_k) {{"
+                )
+                a_expr = f"{st.a.name}[({a_base}) + mu_mm_i*{a0} + mu_mm_k*{a1}]"
+                b_expr = f"{st.b.name}[({b_base}) + mu_mm_k*{b0} + mu_mm_j*{b1}]"
+                lines.append(
+                    f"{inner3}mu_mm_acc += ({acc_c})({a_expr}) * ({acc_c})({b_expr});"
+                )
+                lines.append(f"{inner2}}}")
+                c_expr = f"{st.c.name}[({c_base}) + mu_mm_i*{c0} + mu_mm_j*{c1}]"
+                lines.append(f"{inner2}{c_expr} += ({c_c})mu_mm_acc;")
+                lines.append(f"{inner}}}")
+                lines.append(f"{pad}}}")
             else:
                 raise TypeError(f"unsupported region statement {type(st).__name__}")
 

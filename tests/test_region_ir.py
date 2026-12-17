@@ -7,7 +7,6 @@ import pytest
 from mu.backends.c.region import lower_region
 from mu.backends.c.runtime import compile_source
 from mu.dtype import dtypes
-from mu.kernel_ir import UnsupportedKernel
 from mu.region_ir import (
     Axis,
     Buffer,
@@ -99,16 +98,72 @@ def test_elem_validation():
         Elem(Op.EXP, (Const(1.0, F32), Const(2.0, F32)), F32)
 
 
+def _mm(a, b, c, m=2, n=2, k=2, **kwargs):
+    defaults = {
+        "a_index": Index(),
+        "b_index": Index(),
+        "c_index": Index(),
+        "a_strides": (2, 1),
+        "b_strides": (2, 1),
+        "c_strides": (2, 1),
+        "acc_dtype": F32,
+    }
+    defaults.update(kwargs)
+    return Matmul(a, b, c, m, n, k, **defaults)
+
+
 def test_matmul_stage_validation():
     a = Buffer("a", (2, 2), (2, 1), F32)
     b = Buffer("b", (2, 2), (2, 1), F32)
     c = Buffer("c", (2, 2), (2, 1), F32)
     with pytest.raises(ValueError, match="k"):
-        Matmul(a, b, c, 2, 2, 0, F32)
-    stage = Matmul(a, b, c, 2, 2, 2, F32)
+        _mm(a, b, c, k=0)
+    with pytest.raises(ValueError, match="a_strides"):
+        _mm(a, b, c, a_strides=(1,))
+    with pytest.raises(ValueError, match="b_strides"):
+        _mm(a, b, c, b_strides=(1, "x"))
+
+
+def test_matmul_stage_accumulates():
+    a = Buffer("a", (2, 2), (2, 1), F32)
+    b = Buffer("b", (2, 2), (2, 1), F32)
+    c = Buffer("c", (2, 2), (2, 1), F32)
+    stage = _mm(a, b, c)
     region = Region("r", buffers=(a, b, c), body=(stage,))
-    with pytest.raises(UnsupportedKernel, match="Matmul"):
-        lower_region(region)
+    got, src = _run(
+        region,
+        a=[1.0, 2.0, 3.0, 4.0],
+        b=[5.0, 6.0, 7.0, 8.0],
+        c=[10.0, 0.0, 0.0, 10.0],
+    )
+    # a@b = [[19, 22], [43, 50]]; c starts with a diagonal 10.
+    assert got["c"] == pytest.approx([29.0, 22.0, 43.0, 60.0])
+    assert "mu_mm_acc" in src
+
+
+def test_matmul_transposed_operand_via_strides():
+    a = Buffer("a", (2, 3), (3, 1), F32)
+    b = Buffer("b", (2, 3), (3, 1), F32)
+    c = Buffer("c", (2, 2), (2, 1), F32)
+    stage = _mm(
+        a,
+        b,
+        c,
+        m=2,
+        n=2,
+        k=3,
+        a_strides=(3, 1),
+        b_strides=(1, 3),
+        c_strides=(2, 1),
+    )
+    region = Region("r", buffers=(a, b, c), body=(stage,))
+    got, _ = _run(
+        region,
+        a=[1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+        b=[1.0, 0.0, 1.0, 0.0, 1.0, 1.0],
+        c=[0.0] * 4,
+    )
+    assert got["c"] == pytest.approx([4.0, 5.0, 10.0, 11.0])
 
 
 # --- lowering: tile + scratchpad ------------------------------------------
