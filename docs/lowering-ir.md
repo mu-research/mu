@@ -117,8 +117,18 @@ Stage 2.5 is implemented (2026-11-11). `PAD` is a `Write` stage on `Kernel`;
 `plan_pad`, the executor pad branch, and the session `"pad"` kind are deleted.
 571 tests pass; warm times, launches, peak live, and losses are unchanged.
 
-Remaining work is Stages 3-4 below: fused attention with a composed fallback,
-and dynamic shapes.
+Stage 3A is partially implemented (2026-12-17). The tile-first region IR
+(`mu/region_ir.py`), its C lowering (`mu/backends/c/region.py`), fused LayerNorm
+and attention builders (`mu/region_builders.py`), the scheduler matcher
+(`mu/region_match.py`), the executor route, and the CPU policy are in place;
+the composed path stays the fallback. Measured on `(B, H, S, D) = (8, 8, S, 64)`:
+launches 5 -> 1 and tracked peak live 32.06 -> 4.00 MiB at S=256 (512.25 -> 16.00
+MiB at S=1024); time is not yet competitive (25.1 -> 120.7 ms at S=256, 1128 ->
+2496 ms at S=1024) because the region C schedule is scalar. Capture/replay
+refuses region calls for now. 644 tests pass.
+
+Remaining work is Stages 3A-4: a tiled/threaded region schedule and fused
+backward, then dynamic shapes.
 
 ## Carried-over debts and the IR contract
 

@@ -288,7 +288,11 @@ Stmt = Let | For | Reduce | Store | Matmul
 
 @dataclass(frozen=True)
 class Region:
-    """One fused-region kernel: global buffers, scratchpads, and a body."""
+    """One fused-region kernel: global buffers, scratchpads, and a body.
+
+    For `compile_region`, `buffers[0]` is the output and `buffers[1:]` are the
+    inputs in bind order; the C emitter emits parameters in that same order.
+    """
 
     name: str
     buffers: tuple[Buffer, ...] = ()

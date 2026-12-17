@@ -4,11 +4,12 @@ import ctypes
 from typing import Any
 
 from mu.device import CpuAllocator, CpuDevice
-from mu.kernel_ir import bound_input_nodes as _bound_input_nodes
+from mu.kernel_ir import KernelBuffer, bound_input_nodes as _bound_input_nodes
 from mu.storage import Buffer, View
 
 from .group import lower_group
 from .lower import lower, lower_copy
+from .region import lower_region
 from .render import _CTYPES
 
 _DEVICE = CpuDevice()
@@ -131,6 +132,31 @@ def compile_group(
 
         return tune.compile_matmul_kernel(kernel, allocator=allocator)
     return CompiledKernel(kernel, compile_source(source), allocator=allocator)
+
+
+class _RegionKernel:
+    """Kernel-shaped shim so a Region reuses CompiledKernel.
+
+    The region convention is buffers[0] = output, buffers[1:] = inputs in
+    bind order; the C emitter emits the same parameter order.
+    """
+
+    def __init__(self, region):
+        out = region.buffers[0]
+        self.region = region
+        self.out_shape = out.shape
+        self.out_dtype = out.dtype
+        self.inputs = [
+            KernelBuffer(buf, buf.shape, buf.strides, 0) for buf in region.buffers[1:]
+        ]
+
+
+def compile_region(region, allocator: CpuAllocator | None = None):
+    """Compile one region IR program into a CompiledKernel."""
+    kernel = _RegionKernel(region)
+    return CompiledKernel(
+        kernel, compile_source(lower_region(region)), allocator=allocator
+    )
 
 
 class CompiledCopy:

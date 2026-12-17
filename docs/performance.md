@@ -253,7 +253,35 @@ Not claimed: the LM benchmark (`stage3-lm-train`), backward for the fused path,
 masked attention, or any GPU result. The fused prototype is not the Stage 3
 implementation.
 
+### Wired attention region (Stage 3A, 2026-12-17)
+
+The attention region is wired through the scheduler matcher, `should_fuse_region`,
+the executor, and `CompiledKernel`. Composed = policy disabled; region = default
+policy (threshold S >= 256, tiles 32). `(B, H, D) = (8, 8, 64)`:
+
+| S | composed groups/launches | region groups/launches | composed peak | region peak | composed time | region time |
+|---|---|---|---|---|---|---|
+| 256 | 5 / 5 | 1 / 1 | 32.06 MiB | 4.00 MiB | 25.1 ms | 120.7 ms |
+| 512 | 5 / 5 | 1 / 1 | 128.12 MiB | 8.00 MiB | 80.1 ms | 491.0 ms |
+| 1024 | 5 / 5 | 1 / 1 | 512.25 MiB | 16.00 MiB | 1128 ms | 2496 ms |
+
+The region path wins memory and launches. `region peak` is executor-tracked;
+the contiguous copy of the permuted `k` view (`B*H*S*D*4` = 4/8/16 MiB) is
+allocated by `compile_copy` and not counted, so true region peak is about
+8/16/32 MiB, still 4x/8x/16x below composed.
+
+Time regresses: the region C schedule is scalar (no tiling, threading, or
+vectorization), while the composed path uses the tuned matmul emitter. The
+time gate is not met yet; the next step is a tiled/threaded region schedule
+and the elementwise/reduction threading deferred earlier.
+
+Other limits recorded for this slice: capture/replay refuses region calls (the
+executor raises `UnsupportedKernel` so `CompiledStep` falls back); `seq` must be
+divisible by the tile size; the threshold 256 is provisional until the region
+schedule is measured.
+
 ## Reading the numbers
+
 
 - Compare like-for-like: same workload, batch, cache state, and host.
 - Do not compare a cold run with a warm run.

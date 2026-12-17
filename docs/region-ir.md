@@ -1,9 +1,12 @@
 # Fused-region IR contract
 
-Status: **proposed 2026-12-04. Stage 3.0. No region is built or lowered yet.**
-This page is the public contract for the lowering layer that
-[the roadmap](lowering-ir.md) calls Stage 3. It follows
-[the contract template](design-contract-template.md).
+Status: **Stage 3A partially implemented (2026-12-17).** CPU region IR, C
+lowering, fused LayerNorm and attention builders, the scheduler matcher, route,
+and policy are in place; the composed path remains the fallback. The region C
+schedule is still scalar (no tiling/threading), capture/replay does not yet
+support regions, and no GPU work has started. This page is the public contract
+for the lowering layer that [the roadmap](lowering-ir.md) calls Stage 3. It
+follows [the contract template](design-contract-template.md).
 
 ## Problem
 
@@ -155,9 +158,11 @@ backward that matches the composed reference and gradcheck.
 ## Stages
 
 1. **3.0** — baseline, region spec, descriptor, legality, policy, benchmark
-   definition. No behavior change.
+   definition. Done (2026-12-04).
 2. **3A** — region IR plus one lowering path; attention and fused LayerNorm as
-   builders; forward only.
+   builders; forward only. Partially implemented (2026-12-17): IR, C lowering,
+   both builders, matcher/route/policy; time not yet competitive, capture/replay
+   pending.
 3. **3B** — fused backward through the same IR; required for completion.
 4. **3C** — threshold from the measured crossover; cleanup.
 

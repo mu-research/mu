@@ -11,6 +11,8 @@ lowerer it returns False, so every graph keeps the composed path.
 from dataclasses import dataclass, field
 
 __all__ = [
+    "ATTENTION_MIN_SEQ",
+    "ATTENTION_TILE",
     "MASK_KINDS",
     "SUPPORTED_DTYPES",
     "AttentionRegion",
@@ -114,6 +116,10 @@ def attention_legal(
     )
 
 
+ATTENTION_TILE = 32
+ATTENTION_MIN_SEQ = 256
+
+
 def should_fuse_region(
     desc: AttentionRegion,
     *,
@@ -123,8 +129,15 @@ def should_fuse_region(
 ) -> bool:
     """One policy seam for selecting the fused region.
 
-    Stage 3.0 defines the seam only: no fused lowerer exists, so nothing is
-    selected. Stage 3A returns `attention_legal(...)` combined with the measured
-    short-sequence threshold here; no caller compares shapes itself.
+    Legality plus the measured short-sequence threshold and tile divisibility.
+    The threshold is the first measured point where the fused probe won
+    (S=256, 1.44x threaded, 2x less memory); below it the composed path is
+    selected. No caller compares shapes itself.
     """
-    return False
+    if not attention_legal(desc, single_consumer=single_consumer, keep=keep):
+        return False
+    if backend != "c":
+        return False
+    if desc.seq < ATTENTION_MIN_SEQ:
+        return False
+    return desc.seq % ATTENTION_TILE == 0

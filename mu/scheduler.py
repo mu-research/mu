@@ -6,6 +6,7 @@ absorb single-consumer elementwise epilogues. Groups never mix matmuls and
 reductions.
 """
 
+from mu.region_match import match_attention
 from mu.stitch import FAMILY, Op
 
 __all__ = ["KernelCandidate", "Scheduler"]
@@ -39,7 +40,16 @@ class Scheduler:
 
         node_to_group: dict = {}
         groups: list = []
+        region_by_id: dict = {}
+        for match in match_attention(nodes, keep):
+            group = list(match.nodes)
+            groups.append(group)
+            region_by_id[id(group)] = match
+            for n in group:
+                node_to_group[n] = group
         for node in nodes:
+            if node in node_to_group:
+                continue
             if node.op in (Op.INPUT, Op.CONST) or FAMILY.get(node.op) == "view":
                 continue
             target = None
@@ -57,6 +67,8 @@ class Scheduler:
                     if inp not in node_to_group or consumers.get(inp, 0) != 1:
                         continue
                     cand = node_to_group[inp]
+                    if id(cand) in region_by_id:
+                        continue
                     if FAMILY.get(inp.op) != "elementwise":
                         continue
                     if any(FAMILY.get(n.op) in ("heavy", "reduction") for n in cand):
@@ -75,6 +87,8 @@ class Scheduler:
                     if inp not in node_to_group or consumers.get(inp, 0) != 1:
                         continue
                     cand = node_to_group[inp]
+                    if id(cand) in region_by_id:
+                        continue
                     if FAMILY.get(inp.op) == "elementwise":
                         target = cand
                         break
@@ -101,6 +115,8 @@ class Scheduler:
                     and consumers.get(src, 0) == 1
                 ):
                     cand = node_to_group[src]
+                    if id(cand) in region_by_id:
+                        continue
                     if not any(
                         FAMILY.get(n.op) in ("reduction", "heavy") for n in cand
                     ):
@@ -110,9 +126,13 @@ class Scheduler:
                 groups.append(target)
             target.append(node)
             node_to_group[node] = target
-        return [KernelCandidate(group) for group in groups]
+        return [
+            KernelCandidate(group, region=region_by_id.get(id(group)))
+            for group in groups
+        ]
 
 
 class KernelCandidate:
-    def __init__(self, nodes):
+    def __init__(self, nodes, region=None):
         self.nodes = nodes
+        self.region = region

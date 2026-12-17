@@ -92,7 +92,7 @@ def test_region_layernorm_matches_composed():
 
 def test_region_layernorm_no_affine_has_two_buffers():
     region = layernorm_region(2, 3, elementwise_affine=False)
-    assert [b.name for b in region.buffers] == ["x", "out"]
+    assert [b.name for b in region.buffers] == ["out", "x"]
 
 
 def test_region_layernorm_acc_dtype_is_explicit():

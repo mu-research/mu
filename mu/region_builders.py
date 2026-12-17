@@ -66,13 +66,12 @@ def layernorm_region(
     _positive_int("cols", cols)
     x = _global("x", (rows, cols), dtype)
     out = _global("out", (rows, cols), dtype)
-    buffers: list[Buffer] = [x]
+    buffers: list[Buffer] = [out, x]
     weight = bias = None
     if elementwise_affine:
         weight = _global("weight", (cols,), dtype)
         bias = _global("bias", (cols,), dtype)
         buffers += [weight, bias]
-    buffers.append(out)
 
     count = Const(float(cols), dtype)
     eps_c = Const(float(eps), dtype)
@@ -171,6 +170,7 @@ def attention_region(
     query_tile: int,
     key_tile: int,
     mask: MaskSpec | None = None,
+    scale: float | None = None,
     dtype: Any = dtypes.float32,
     acc_dtype: Any = dtypes.float32,
     stat_dtype: Any = dtypes.float32,
@@ -208,12 +208,11 @@ def attention_region(
     k = _global("k", qkv_shape, dtype)
     v = _global("v", qkv_shape, dtype)
     out = _global("out", qkv_shape, dtype)
-    buffers: list[Buffer] = [q, k, v]
+    buffers: list[Buffer] = [out, q, k, v]
     mask_buf = None
     if mask_spec.kind != "none":
         mask_buf = _global("mask", (seq, seq), dtype)
         buffers.append(mask_buf)
-    buffers.append(out)
 
     score = _scratch("score", (br, bc), dtype)
     acc_tile = _scratch("acc_tile", (br, d), dtype)
@@ -226,7 +225,8 @@ def attention_region(
     def ix(*terms: tuple[str, int], offset: int = 0) -> Index:
         return Index(tuple(terms), offset)
 
-    scale_c = Const(1.0 / math.sqrt(d), dtype)
+    scale_value = 1.0 / math.sqrt(d) if scale is None else float(scale)
+    scale_c = Const(scale_value, dtype)
     zero = Const(0.0, dtype)
     zero_stat = Const(0.0, stat_dtype)
     neg_big = Const(-1e30, stat_dtype)

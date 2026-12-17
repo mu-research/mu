@@ -11,8 +11,10 @@ import itertools
 import math
 from typing import Any
 
+from mu import regions as _regions
 from mu.backends import default_backend
 from mu.dim import is_contiguous, strides_for_shape
+from mu.region_builders import attention_region
 from mu.kernel_ir import UnsupportedKernel
 from mu.stitch import FAMILY, Op
 from mu.storage import (
@@ -112,6 +114,7 @@ class Executor:
         # `capture`). Counted here because `stats` is pinned exactly by tests.
         self._view_copies = 0
         self._input_bases = set()
+        self._region_calls = False
 
     def run(self, keep=frozenset()):
         self._backend = "interp"
@@ -148,6 +151,8 @@ class Executor:
             self.run_candidates(candidates, backend="c", keep=keep)
         finally:
             self._capture_recorder = None
+        if self._region_calls:
+            raise UnsupportedKernel("fused region calls cannot be captured yet")
         if not recorder:
             raise UnsupportedKernel("graph produced no compiled calls")
         if self.stats["launches"] != self.stats["c_launches"]:
@@ -271,6 +276,10 @@ class Executor:
         compute = [n for n in candidate.nodes if n.op not in (Op.INPUT, Op.CONST)]
         if not compute:
             return
+        region_match = getattr(candidate, "region", None)
+        if region_match is not None and backend == "c":
+            self._execute_region(region_match, candidate, values, remaining, keep)
+            return
         pos = {n: i for i, n in enumerate(compute)}
         route = route_group(compute)
         terminals = self._group_terminals(candidate, compute, consumers, keep)
@@ -351,6 +360,59 @@ class Executor:
                 tuple(buffer.dtype for buffer in buffers),
             )
         )
+
+    def _region_input(self, node, values):
+        """A contiguous Buffer for one region boundary node."""
+        value = values[node]
+        base, shape, strides, offset = self._unwrap_tensor(value)
+        if (
+            not isinstance(value.buffer, View)
+            and tuple(shape) == tuple(node.shape)
+            and is_contiguous(concrete(shape), concrete(strides))
+            and concrete(offset) == 0
+        ):
+            return base
+        return self.backend.compile_copy(View(base, shape, strides, offset)).run(base)
+
+    def _execute_region(self, match, candidate, values, remaining, keep):
+        q = self._region_input(match.q_node, values)
+        k = self._region_input(match.k_node, values)
+        v = self._region_input(match.v_node, values)
+        inputs = [q, k, v]
+        mask_spec = _regions.MaskSpec()
+        if match.mask_node is not None:
+            inputs.append(self._region_input(match.mask_node, values))
+            mask_spec = _regions.MaskSpec("additive", (match.seq, match.seq))
+        tile = _regions.ATTENTION_TILE
+        region = attention_region(
+            match.batch,
+            match.heads,
+            match.seq,
+            match.head_dim,
+            query_tile=tile,
+            key_tile=tile,
+            mask=mask_spec,
+            scale=match.scale,
+        )
+        compiled = self.backend.compile_region(region)
+        out = compiled.run(inputs)
+        self._region_calls = True
+        self.stats["launches"] += 1
+        self.stats["c_launches"] += 1
+        self.stats["allocs"] += 1
+        self.stats["bytes_written"] += out.nbytes
+        self.stats["bytes_read"] += sum(buf.nbytes for buf in inputs)
+        self._track_store(
+            values,
+            match.out_node,
+            Handle(
+                node=match.out_node,
+                shape=match.out_node.shape,
+                dtype=match.out_node.dtype,
+                buffer=out,
+            ),
+        )
+        self._release_group(values, candidate, remaining, keep)
 
     def _eval_compiled(self, terminal, compiled, buffers, compute, values):
         self._assert_fresh_binding(compute, values, buffers)

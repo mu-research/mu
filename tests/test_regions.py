@@ -83,7 +83,14 @@ def test_legality_matrix(single_consumer, keep, expected):
     )
 
 
-def test_policy_keeps_the_composed_path_in_stage_3_0():
-    legal = _desc()
-    assert should_fuse_region(legal, single_consumer=True, keep=False) is False
-    assert should_fuse_region(legal, single_consumer=False, keep=True) is False
+def test_policy_selects_legal_long_attention_on_cpu():
+    legal = _desc()  # seq=1024
+    assert should_fuse_region(legal, single_consumer=True, keep=False) is True
+    assert should_fuse_region(legal, single_consumer=False, keep=False) is False
+    assert should_fuse_region(legal, single_consumer=True, keep=True) is False
+    assert should_fuse_region(_desc(seq=128), single_consumer=True, keep=False) is False
+    assert should_fuse_region(_desc(seq=300), single_consumer=True, keep=False) is False
+    assert (
+        should_fuse_region(legal, single_consumer=True, keep=False, backend="metal")
+        is False
+    )
