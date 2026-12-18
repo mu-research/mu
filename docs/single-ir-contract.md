@@ -4,8 +4,9 @@
 
 Accepted 2026-12-18 after review (items 1-4a approved; Apple Silicon Metal
 approved as the intended second backend, with a thin static-shape spike on the
-region IR after 3.5c and before Stage 4). **3.5a-1** (CPU-local region Matmul
-schedule) is implemented; next is **3.5a-2** (legacy group builders). Follows
+region IR after 3.5c and before Stage 4). **3.5a-1** and **3.5a-2** are
+implemented; next is **3.5b** (route composed groups through the region
+lowering under A/B). Follows
 [the contract template](design-contract-template.md).
 
 ## Problem
@@ -218,13 +219,13 @@ No performance claim without a before/after number on a named workload.
    Gate: full suite green; attention forward/training time improved or
    unchanged, launches/peak/no numeric drift within the recorded contract;
    record before/after in `performance.md`.
-2. **3.5a-2 — Region builders for legacy groups (no behavior switch).** Add
-   generic `Matmul` operand/epilogue expressions, region builders for every
-   legacy group form (elementwise, reduction, matmul, write/PAD, copy),
-   multi-output/`keep` support, and differential tests against the interpreter
-   and the current C `Kernel` outputs. Gate: full suite green; all existing
-   group forms build as regions with launches/time unchanged because nothing is
-   switched.
+2. **3.5a-2 — Region builders for legacy groups (no behavior switch).**
+   Implemented 2026-12-18 (`mu/region_groups.py`): generic `Matmul`
+   operand/epilogue expressions and single-store overwrite, multi-axis
+   `Reduce`, builders for elementwise, reduction, batched/strided matmul,
+   write/PAD, copy, elementwise multi-output, and keep-terminal tests;
+   differential/bit-identical tests against the interpreter and current C
+   `Kernel` outputs. No default route switched.
 3. **3.5b — Route composed groups through the region lowering (A/B).** Build a
    composed group's region program in the scheduler/executor route, plan it in
    the session, execute it through the region runner, and capture it through the

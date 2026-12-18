@@ -23,6 +23,10 @@ from mu.region_ir import (
     Let,
     Load,
     Matmul,
+    MM_ACCUM,
+    MM_COL_AXIS,
+    MM_K_AXIS,
+    MM_ROW_AXIS,
     Reduce,
     Ref,
     Region,
@@ -54,17 +58,21 @@ def _c_cast(dtype: Any) -> str:
     return _c_type(dtype.kind, dtype.bits)
 
 
-def _index_expr(index, axes: set[str]) -> str:
+def _index_expr_map(index, axis_exprs: dict[str, str]) -> str:
     terms: list[str] = []
     for axis, stride in index.terms:
-        if axis not in axes:
+        if axis not in axis_exprs:
             raise ValueError(f"index axis {axis!r} is not in scope")
         if stride == 0:
             continue
-        terms.append(f"({axis}*{stride})")
+        terms.append(f"(({axis_exprs[axis]})*{stride})")
     if index.offset:
         terms.append(str(index.offset))
     return " + ".join(terms) if terms else "0"
+
+
+def _index_expr(index, axes: set[str]) -> str:
+    return _index_expr_map(index, {axis: axis for axis in axes})
 
 
 def _literal(value: float | int, dtype: Any) -> str:
@@ -129,40 +137,122 @@ def lower_region(region: Region, *, matmul_schedule: str = "tuned") -> str:
             return value.dtype
         raise TypeError(f"unsupported region value {type(value).__name__}")
 
-    def expr(value: Value, env: dict[str, Any], axes: set[str]) -> str:
+    def expr(
+        value: Value,
+        env: dict[str, Any],
+        axes: set[str],
+        *,
+        axis_exprs: dict[str, str] | None = None,
+        ref_exprs: dict[str, str] | None = None,
+    ) -> str:
+        if axis_exprs is None:
+            axis_exprs = {axis: axis for axis in axes}
         if isinstance(value, Const):
             return _literal(value.value, value.dtype)
         if isinstance(value, Load):
             if value.buffer.name not in buffer_names:
                 raise ValueError(f"load from undeclared buffer {value.buffer.name!r}")
-            return f"{value.buffer.name}[{_index_expr(value.index, axes)}]"
+            return f"{value.buffer.name}[{_index_expr_map(value.index, axis_exprs)}]"
         if isinstance(value, Ref):
+            if ref_exprs is not None and value.name in ref_exprs:
+                return ref_exprs[value.name]
             if value.name not in env:
                 raise ValueError(f"ref {value.name!r} is not in scope")
             return value.name
         if isinstance(value, Elem):
-            rendered = [expr(arg, env, axes) for arg in value.args]
+            rendered = [
+                expr(
+                    arg,
+                    env,
+                    axes,
+                    axis_exprs=axis_exprs,
+                    ref_exprs=ref_exprs,
+                )
+                for arg in value.args
+            ]
             if value.op in UNARY_ELEM_OPS:
                 return f"{_FUNCS[value.op]}({rendered[0]})"
             return f"({rendered[0]} {_INFIX[value.op]} {rendered[1]})"
         raise TypeError(f"unsupported region value {type(value).__name__}")
 
+    def _mm_axis_map(axes: set[str], **extra: str) -> dict[str, str]:
+        mapping = {axis: axis for axis in axes}
+        mapping.update(extra)
+        return mapping
+
+    def _mm_load(
+        st: Matmul,
+        side: str,
+        env: dict[str, Any],
+        axes: set[str],
+        *,
+        row: str | None = None,
+        kdim: str | None = None,
+        col: str | None = None,
+    ) -> str:
+        if side == "a":
+            if st.a_expr is not None:
+                assert row is not None and kdim is not None
+                amap = _mm_axis_map(axes, **{MM_ROW_AXIS: row, MM_K_AXIS: kdim})
+                return f"({expr(st.a_expr, env, axes, axis_exprs=amap)})"
+            a0, a1 = st.a_strides
+            return f"{st.a.name}[mu_mm_abase + {row}*{a0} + {kdim}*{a1}]"
+        if st.b_expr is not None:
+            assert kdim is not None and col is not None
+            amap = _mm_axis_map(axes, **{MM_K_AXIS: kdim, MM_COL_AXIS: col})
+            return f"({expr(st.b_expr, env, axes, axis_exprs=amap)})"
+        b0, b1 = st.b_strides
+        return f"{st.b.name}[mu_mm_bbase + {kdim}*{b0} + {col}*{b1}]"
+
+    def _mm_store_lines(
+        st: Matmul,
+        env: dict[str, Any],
+        axes: set[str],
+        c_c: str,
+        acc_var: str,
+        row: str,
+        col: str,
+        indent: str,
+    ) -> list[str]:
+        c0, c1 = st.c_strides
+        idx = f"{st.c.name}[mu_mm_cbase + {row}*{c0} + {col}*{c1}]"
+        if st.epilogue is not None:
+            amap = _mm_axis_map(axes, **{MM_ROW_AXIS: row, MM_COL_AXIS: col})
+            ref_exprs = {MM_ACCUM: f"(({c_c})({acc_var}))"}
+            value = expr(
+                st.epilogue,
+                env,
+                axes,
+                axis_exprs=amap,
+                ref_exprs=ref_exprs,
+            )
+            if st.accumulate:
+                return [f"{indent}{idx} += ({c_c})({value});"]
+            return [f"{indent}{idx} = ({c_c})({value});"]
+        if st.accumulate:
+            return [f"{indent}{idx} += ({c_c}){acc_var};"]
+        return [f"{indent}{idx} = ({c_c}){acc_var};"]
+
     def emit_matmul_tuned(
-        st: Matmul, out: list[str], pad: str, depth: int, axes: set[str]
+        st: Matmul,
+        out: list[str],
+        pad: str,
+        depth: int,
+        axes: set[str],
+        env: dict[str, Any],
     ):
-        for label, buf in (("a", st.a), ("b", st.b), ("c", st.c)):
-            if buf.name not in buffer_names:
+        for label, buf, expr_value in (
+            ("a", st.a, st.a_expr),
+            ("b", st.b, st.b_expr),
+            ("c", st.c, None),
+        ):
+            if expr_value is None and buf.name not in buffer_names:
                 raise ValueError(f"matmul {label} buffer {buf.name!r} is undeclared")
-        a = st.a.name
-        b = st.b.name
-        c = st.c.name
         a_base = _index_expr(st.a_index, axes)
         b_base = _index_expr(st.b_index, axes)
         c_base = _index_expr(st.c_index, axes)
         acc_c = _c_cast(st.acc_dtype)
         c_c = _c_cast(st.c.dtype)
-        a0, a1 = st.a_strides
-        b0, b1 = st.b_strides
         c0, c1 = st.c_strides
         mt = _MM_CACHE_TILE
         rt = _MM_REGISTER_TILE
@@ -172,7 +262,7 @@ def lower_region(region: Region, *, matmul_schedule: str = "tuned") -> str:
         def ind(level: int) -> str:
             return pad + "  " * level
 
-        d1, d2, d3, d4, d5, d6, d7 = (ind(i) for i in range(1, 8))
+        d1, d2, d3, d4, d5, d6 = (ind(i) for i in range(1, 7))
         out.append(f"{pad}{{")
         out.append(f"{d1}const int64_t mu_mm_abase = ({a_base});")
         out.append(f"{d1}const int64_t mu_mm_bbase = ({b_base});")
@@ -199,7 +289,6 @@ def lower_region(region: Region, *, matmul_schedule: str = "tuned") -> str:
             f"{d3}const int64_t mu_mm_ib_end = "
             f"mu_mm_mend - ((mu_mm_mend - mu_mm_mc) % {rt});"
         )
-        # Full 4-column blocks: 4x4 register tile across all k.
         out.append(
             f"{d3}for (int64_t mu_mm_jb = mu_mm_nc; "
             f"mu_mm_jb + {rt} <= mu_mm_nend; mu_mm_jb += {rt}) {{"
@@ -216,13 +305,13 @@ def lower_region(region: Region, *, matmul_schedule: str = "tuned") -> str:
             row = "mu_mm_ib" if r == 0 else f"(mu_mm_ib + {r})"
             out.append(
                 f"{d6}{acc_c} mu_mm_a{r} = ({acc_c})"
-                f"({a}[mu_mm_abase + {row}*{a0} + mu_mm_k*{a1}]);"
+                f"({_mm_load(st, 'a', env, axes, row=row, kdim='mu_mm_k')});"
             )
         for col in range(rt):
             jcol = "mu_mm_jb" if col == 0 else f"(mu_mm_jb + {col})"
             out.append(
                 f"{d6}{acc_c} mu_mm_b{col} = ({acc_c})"
-                f"({b}[mu_mm_bbase + mu_mm_k*{b0} + {jcol}*{b1}]);"
+                f"({_mm_load(st, 'b', env, axes, kdim='mu_mm_k', col=jcol)});"
             )
         for r in range(rt):
             for col in range(rt):
@@ -232,12 +321,19 @@ def lower_region(region: Region, *, matmul_schedule: str = "tuned") -> str:
             row = "mu_mm_ib" if r == 0 else f"(mu_mm_ib + {r})"
             for col in range(rt):
                 jcol = "mu_mm_jb" if col == 0 else f"(mu_mm_jb + {col})"
-                out.append(
-                    f"{d5}{c}[mu_mm_cbase + {row}*{c0} + {jcol}*{c1}] += "
-                    f"({c_c})mu_mm_acc{r}{col};"
+                out.extend(
+                    _mm_store_lines(
+                        st,
+                        env,
+                        axes,
+                        c_c,
+                        f"mu_mm_acc{r}{col}",
+                        row,
+                        jcol,
+                        d5,
+                    )
                 )
         out.append(f"{d4}}}")
-        # Row tail inside this 4-column block.
         out.append(
             f"{d4}for (int64_t mu_mm_it = mu_mm_ib_end; "
             f"mu_mm_it < mu_mm_mend; ++mu_mm_it) {{"
@@ -247,24 +343,31 @@ def lower_region(region: Region, *, matmul_schedule: str = "tuned") -> str:
         out.append(f"{d5}for (int64_t mu_mm_kt = 0; mu_mm_kt < {k}; ++mu_mm_kt) {{")
         out.append(
             f"{d6}{acc_c} mu_mm_av = ({acc_c})"
-            f"({a}[mu_mm_abase + mu_mm_it*{a0} + mu_mm_kt*{a1}]);"
+            f"({_mm_load(st, 'a', env, axes, row='mu_mm_it', kdim='mu_mm_kt')});"
         )
         for col in range(rt):
             jcol = "mu_mm_jb" if col == 0 else f"(mu_mm_jb + {col})"
             out.append(
                 f"{d6}mu_mm_at{col} += mu_mm_av * ({acc_c})"
-                f"({b}[mu_mm_bbase + mu_mm_kt*{b0} + {jcol}*{b1}]);"
+                f"({_mm_load(st, 'b', env, axes, kdim='mu_mm_kt', col=jcol)});"
             )
         out.append(f"{d5}}}")
         for col in range(rt):
             jcol = "mu_mm_jb" if col == 0 else f"(mu_mm_jb + {col})"
-            out.append(
-                f"{d5}{c}[mu_mm_cbase + mu_mm_it*{c0} + {jcol}*{c1}] += "
-                f"({c_c})mu_mm_at{col};"
+            out.extend(
+                _mm_store_lines(
+                    st,
+                    env,
+                    axes,
+                    c_c,
+                    f"mu_mm_at{col}",
+                    "mu_mm_it",
+                    jcol,
+                    d5,
+                )
             )
         out.append(f"{d4}}}")
         out.append(f"{d3}}}")
-        # Column tail inside the cache block.
         out.append(
             f"{d3}for (int64_t mu_mm_jt = mu_mm_jt_start; "
             f"mu_mm_jt < mu_mm_nend; ++mu_mm_jt) {{"
@@ -277,18 +380,116 @@ def lower_region(region: Region, *, matmul_schedule: str = "tuned") -> str:
         out.append(f"{d5}for (int64_t mu_mm_kc = 0; mu_mm_kc < {k}; ++mu_mm_kc) {{")
         out.append(
             f"{d6}{acc_c} mu_mm_avt = ({acc_c})"
-            f"({a}[mu_mm_abase + mu_mm_ir*{a0} + mu_mm_kc*{a1}]);"
+            f"({_mm_load(st, 'a', env, axes, row='mu_mm_ir', kdim='mu_mm_kc')});"
         )
         out.append(
             f"{d6}mu_mm_acc += mu_mm_avt * ({acc_c})"
-            f"({b}[mu_mm_bbase + mu_mm_kc*{b0} + mu_mm_jt*{b1}]);"
+            f"({_mm_load(st, 'b', env, axes, kdim='mu_mm_kc', col='mu_mm_jt')});"
         )
         out.append(f"{d5}}}")
-        out.append(
-            f"{d5}{c}[mu_mm_cbase + mu_mm_ir*{c0} + mu_mm_jt*{c1}] += ({c_c})mu_mm_acc;"
+        out.extend(
+            _mm_store_lines(
+                st,
+                env,
+                axes,
+                c_c,
+                "mu_mm_acc",
+                "mu_mm_ir",
+                "mu_mm_jt",
+                d5,
+            )
         )
         out.append(f"{d4}}}")
         out.append(f"{d3}}}")
+        out.append(f"{d2}}}")
+        out.append(f"{d1}}}")
+        out.append(f"{pad}}}")
+
+    def emit_matmul_generic_general(
+        st: Matmul,
+        out: list[str],
+        pad: str,
+        depth: int,
+        axes: set[str],
+        env: dict[str, Any],
+    ):
+        for label, buf, expr_value in (
+            ("a", st.a, st.a_expr),
+            ("b", st.b, st.b_expr),
+            ("c", st.c, None),
+        ):
+            if expr_value is None and buf.name not in buffer_names:
+                raise ValueError(f"matmul {label} buffer {buf.name!r} is undeclared")
+        a_base = _index_expr(st.a_index, axes)
+        b_base = _index_expr(st.b_index, axes)
+        c_base = _index_expr(st.c_index, axes)
+        acc_c = _c_cast(st.acc_dtype)
+        c_c = _c_cast(st.c.dtype)
+        c0, c1 = st.c_strides
+        m, n, k = st.m, st.n, st.k
+        d1 = pad + "  "
+        d2 = pad + "    "
+        d3 = pad + "      "
+        d4 = pad + "        "
+        out.append(f"{pad}{{")
+        out.append(f"{d1}const int64_t mu_mm_abase = ({a_base});")
+        out.append(f"{d1}const int64_t mu_mm_bbase = ({b_base});")
+        out.append(f"{d1}const int64_t mu_mm_cbase = ({c_base});")
+        out.append(f"{d1}for (int64_t mu_mm_i = 0; mu_mm_i < {m}; ++mu_mm_i) {{")
+        out.append(
+            f"{d2}for (int64_t mu_mm_jb = 0; mu_mm_jb + 4 <= {n}; mu_mm_jb += 4) {{"
+        )
+        for lane in range(4):
+            out.append(f"{d3}{acc_c} mu_mm_acc{lane} = 0;")
+        out.append(f"{d3}for (int64_t mu_mm_k = 0; mu_mm_k < {k}; ++mu_mm_k) {{")
+        out.append(
+            f"{d4}{acc_c} mu_mm_av = ({acc_c})"
+            f"({_mm_load(st, 'a', env, axes, row='mu_mm_i', kdim='mu_mm_k')});"
+        )
+        for lane in range(4):
+            out.append(
+                f"{d4}mu_mm_acc{lane} += mu_mm_av * ({acc_c})"
+                f"({_mm_load(st, 'b', env, axes, kdim='mu_mm_k', col=f'(mu_mm_jb + {lane})')});"
+            )
+        out.append(f"{d3}}}")
+        for lane in range(4):
+            out.extend(
+                _mm_store_lines(
+                    st,
+                    env,
+                    axes,
+                    c_c,
+                    f"mu_mm_acc{lane}",
+                    "mu_mm_i",
+                    f"(mu_mm_jb + {lane})",
+                    d3,
+                )
+            )
+        out.append(f"{d2}}}")
+        tail_start = n - n % 4
+        out.append(
+            f"{d2}for (int64_t mu_mm_j = {tail_start}; mu_mm_j < {n}; ++mu_mm_j) {{"
+        )
+        out.append(f"{d3}{acc_c} mu_mm_acc = 0;")
+        out.append(f"{d3}for (int64_t mu_mm_k = 0; mu_mm_k < {k}; ++mu_mm_k) {{")
+        out.append(
+            f"{d4}mu_mm_acc += ({acc_c})"
+            f"({_mm_load(st, 'a', env, axes, row='mu_mm_i', kdim='mu_mm_k')}) * "
+            f"({acc_c})({_mm_load(st, 'b', env, axes, kdim='mu_mm_k', col='mu_mm_j')});"
+        )
+        out.append(f"{d3}}}")
+        out.extend(
+            _mm_store_lines(
+                st,
+                env,
+                axes,
+                c_c,
+                "mu_mm_acc",
+                "mu_mm_i",
+                "mu_mm_j",
+                d3,
+            )
+        )
         out.append(f"{d2}}}")
         out.append(f"{d1}}}")
         out.append(f"{pad}}}")
@@ -313,7 +514,9 @@ def lower_region(region: Region, *, matmul_schedule: str = "tuned") -> str:
                 out.append(f"{pad}}}")
             elif isinstance(st, Reduce):
                 take(st.name, "reduce")
-                take(st.axis.name, "axis")
+                red_axes = st.axis if isinstance(st.axis, tuple) else (st.axis,)
+                for ax in red_axes:
+                    take(ax.name, "axis")
                 acc_c = _c_cast(st.acc_dtype)
                 out_c = _c_cast(st.dtype)
                 if st.kind is Op.SUM:
@@ -325,14 +528,16 @@ def lower_region(region: Region, *, matmul_schedule: str = "tuned") -> str:
                         raise UnsupportedKernel(
                             f"max has no minimum for dtype {st.dtype}"
                         ) from None
-                inner = "  " * (depth + 1)
-                inner_scope = axes | {st.axis.name}
+                inner = "  " * (depth + len(red_axes))
+                inner_scope = axes | {ax.name for ax in red_axes}
                 of = expr(st.of, env, inner_scope)
                 out.append(f"{pad}{acc_c} {st.name}_acc = {init};")
-                out.append(
-                    f"{pad}for (int64_t {st.axis.name} = 0; "
-                    f"{st.axis.name} < {st.axis.extent}; ++{st.axis.name}) {{"
-                )
+                for pos, ax in enumerate(red_axes):
+                    lp = "  " * (depth + pos)
+                    out.append(
+                        f"{lp}for (int64_t {ax.name} = 0; "
+                        f"{ax.name} < {ax.extent}; ++{ax.name}) {{"
+                    )
                 if st.kind is Op.SUM:
                     out.append(f"{inner}{st.name}_acc += ({acc_c})({of});")
                 else:
@@ -341,7 +546,9 @@ def lower_region(region: Region, *, matmul_schedule: str = "tuned") -> str:
                         f"{inner}if ({st.name}_v > {st.name}_acc) "
                         f"{st.name}_acc = {st.name}_v;"
                     )
-                out.append(f"{pad}}}")
+                for pos in reversed(range(len(red_axes))):
+                    lp = "  " * (depth + pos)
+                    out.append(f"{lp}}}")
                 out.append(f"{pad}{out_c} {st.name} = ({out_c}){st.name}_acc;")
                 env[st.name] = st.dtype
             elif isinstance(st, Store):
@@ -355,7 +562,15 @@ def lower_region(region: Region, *, matmul_schedule: str = "tuned") -> str:
                 )
             elif isinstance(st, Matmul):
                 if matmul_schedule != "generic":
-                    emit_matmul_tuned(st, out, pad, depth, axes)
+                    emit_matmul_tuned(st, out, pad, depth, axes, env)
+                    continue
+                if (
+                    st.a_expr is not None
+                    or st.b_expr is not None
+                    or st.epilogue is not None
+                    or not st.accumulate
+                ):
+                    emit_matmul_generic_general(st, out, pad, depth, axes, env)
                     continue
                 for label, buf in (("a", st.a), ("b", st.b), ("c", st.c)):
                     if buf.name not in buffer_names:

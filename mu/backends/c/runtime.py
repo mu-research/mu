@@ -151,14 +151,17 @@ class _RegionKernel:
         ]
 
 
-def compile_region(region, allocator: CpuAllocator | None = None):
+def compile_region(
+    region, allocator: CpuAllocator | None = None, *, matmul_schedule: str = "tuned"
+):
     """Compile one region IR program into a runner.
 
     Single-output regions reuse `CompiledKernel`; multi-output regions get a
     runner that allocates one buffer per output and passes outputs then inputs
-    in the emitter's buffer order.
+    in the emitter's buffer order. `matmul_schedule` is a C-local schedule
+    knob (`tuned` or `generic`).
     """
-    lib = compile_source(lower_region(region))
+    lib = compile_source(lower_region(region, matmul_schedule=matmul_schedule))
     if region.n_outputs == 1:
         return CompiledKernel(_RegionKernel(region), lib, allocator=allocator)
     return CompiledMultiKernel(region, lib, allocator=allocator)

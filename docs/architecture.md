@@ -38,6 +38,7 @@ storage          -> dim, dtype
 stitch           -> dim, dtype
 region_ir        -> stitch
 region_builders  -> dim, dtype, region_ir, regions, stitch
+region_groups    -> dim, dtype, kernel_ir, region_ir
 region_match     -> regions, stitch
 scheduler        -> stitch, dim, region_match
 kernel_ir        -> stitch, dim

@@ -23,6 +23,10 @@ __all__ = [
     "AXIS_KINDS",
     "BUFFER_SPACES",
     "ELEM_OPS",
+    "MM_ACCUM",
+    "MM_COL_AXIS",
+    "MM_K_AXIS",
+    "MM_ROW_AXIS",
     "UNARY_ELEM_OPS",
     "REDUCE_KINDS",
     "Axis",
@@ -57,6 +61,14 @@ ELEM_OPS = frozenset(
 )
 UNARY_ELEM_OPS = frozenset({Op.EXP, Op.LOG, Op.SQRT, Op.TANH})
 REDUCE_KINDS = (Op.SUM, Op.MAX)
+
+# Implicit coordinate axes for Matmul operand/epilogue expressions. Builders
+# index loads in those expressions with these names; a backend binds them to
+# its own row/k/column loop coordinates and the accumulator value.
+MM_ROW_AXIS = "mu_mm_row"
+MM_K_AXIS = "mu_mm_kdim"
+MM_COL_AXIS = "mu_mm_col"
+MM_ACCUM = "mu_mm_acc"
 
 
 def _positive(name: str, value: int) -> None:
@@ -213,11 +225,15 @@ class For:
 
 @dataclass(frozen=True)
 class Reduce:
-    """A reduction over `axis` folding `of` into a region-scope result `name`."""
+    """A reduction over `axis` (one axis or ordered axes) folding `of`.
+
+    Multiple axes are folded as a nested loop nest in the given order, with
+    one scalar accumulator, preserving per-output fold order.
+    """
 
     name: str
     kind: Op
-    axis: Axis
+    axis: Any
     of: Const | Load | Ref | Elem
     dtype: Any
     acc_dtype: Any
@@ -228,10 +244,16 @@ class Reduce:
             raise ValueError(
                 f"reduce kind must be one of {REDUCE_KINDS}, got {self.kind!r}"
             )
-        if self.axis.kind != "reduction":
-            raise ValueError(
-                f"reduce axis must have kind 'reduction', got {self.axis.kind!r}"
-            )
+        axes = self.axis if isinstance(self.axis, tuple) else (self.axis,)
+        if not axes:
+            raise ValueError("reduce needs at least one reduction axis")
+        for ax in axes:
+            if not isinstance(ax, Axis):
+                raise TypeError(f"reduce axis must be an Axis, got {type(ax).__name__}")
+            if ax.kind != "reduction":
+                raise ValueError(
+                    f"reduce axis must have kind 'reduction', got {ax.kind!r}"
+                )
         _dtype(self.dtype)
         _dtype(self.acc_dtype, "acc_dtype")
 
@@ -250,7 +272,12 @@ class Matmul:
     Base indices place the tile origin in each buffer (affine over loop axes);
     the three stride pairs map the matmul's (i, k), (k, j), and (i, j) axes
     onto buffer offsets. Strides are explicit so a transposed operand (K^T)
-    needs no materialization.
+    needs no materialization. Optional `a_expr`/`b_expr` are elementwise
+    expression trees over `MM_ROW_AXIS`/`MM_K_AXIS`/`MM_COL_AXIS` (plus outer
+    loop axes) that compute an operand element in place of a direct buffer
+    load; `epilogue` is an expression tree over `MM_ROW_AXIS`/`MM_COL_AXIS`
+    plus `Ref(MM_ACCUM)` applied to each accumulator before the store.
+    `accumulate` chooses `c +=` (default) or a single overwrite store.
     """
 
     a: Buffer
@@ -266,6 +293,10 @@ class Matmul:
     b_strides: tuple[int, int]
     c_strides: tuple[int, int]
     acc_dtype: Any
+    a_expr: Any = None
+    b_expr: Any = None
+    epilogue: Any = None
+    accumulate: bool = True
 
     def __post_init__(self) -> None:
         for name, value in (("m", self.m), ("n", self.n), ("k", self.k)):
@@ -281,6 +312,17 @@ class Matmul:
                 if isinstance(stride, bool) or not isinstance(stride, int):
                     raise ValueError(f"{name} entries must be ints, got {stride!r}")
         _dtype(self.acc_dtype, "acc_dtype")
+        for name, expr in (
+            ("a_expr", self.a_expr),
+            ("b_expr", self.b_expr),
+            ("epilogue", self.epilogue),
+        ):
+            if expr is not None and not isinstance(expr, (Const, Load, Ref, Elem)):
+                raise TypeError(
+                    f"{name} must be a region value expression, got {type(expr).__name__}"
+                )
+        if not isinstance(self.accumulate, bool):
+            raise TypeError("accumulate must be a bool")
 
 
 Stmt = Let | For | Reduce | Store | Matmul
