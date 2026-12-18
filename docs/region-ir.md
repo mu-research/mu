@@ -4,10 +4,11 @@ Status: **Stage 3A partially implemented (2026-12-17).** CPU region IR, C
 lowering, fused LayerNorm and attention builders, the scheduler matchers, route,
 and policy are in place (both attention and LayerNorm run through the region
 route); the composed path remains the fallback. The CPU region
-schedule threads a top-level `parallel` axis on macOS (GCD); tiles and
-scratchpad are honored by the IR but the inner matmul is not tiled or
-vectorized yet, so attention time is at parity with composed while memory and
-launches win. Capture/replay records region calls and their view copies and
+schedule threads a top-level `parallel` axis on macOS (GCD) and the Matmul
+stage uses 4-wide j-block accumulators with hoisted base indices; tiles and
+scratchpad are honored by the IR but not yet used for blocking. Attention time
+is now below composed (1.46-1.57x on the reference shapes) along with memory
+and launches. Capture/replay records region calls and their view copies and
 replays them through `CompiledKernel.run_into`; no GPU work has started. This page is the public contract for the lowering layer that
 [the roadmap](lowering-ir.md) calls Stage 3. It follows
 [the contract template](design-contract-template.md).

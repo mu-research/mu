@@ -210,25 +210,59 @@ def lower_region(region: Region) -> str:
                 inner = "  " * (depth + 1)
                 inner2 = "  " * (depth + 2)
                 inner3 = "  " * (depth + 3)
+                out.append(f"{pad}{{")
+                out.append(f"{pad}  const int64_t mu_mm_abase = ({a_base});")
+                out.append(f"{pad}const int64_t mu_mm_bbase = ({b_base});")
+                out.append(f"{pad}const int64_t mu_mm_cbase = ({c_base});")
                 out.append(
                     f"{pad}for (int64_t mu_mm_i = 0; mu_mm_i < {st.m}; ++mu_mm_i) {{"
                 )
                 out.append(
-                    f"{inner}for (int64_t mu_mm_j = 0; mu_mm_j < {st.n}; ++mu_mm_j) {{"
+                    f"{inner}for (int64_t mu_mm_jb = 0; mu_mm_jb + 4 <= {st.n}; "
+                    f"mu_mm_jb += 4) {{"
+                )
+                for lane in range(4):
+                    out.append(f"{inner2}{acc_c} mu_mm_acc{lane} = 0;")
+                out.append(
+                    f"{inner2}for (int64_t mu_mm_k = 0; mu_mm_k < {st.k}; ++mu_mm_k) {{"
+                )
+                a_expr = f"{st.a.name}[mu_mm_abase + mu_mm_i*{a0} + mu_mm_k*{a1}]"
+                out.append(f"{inner3}{acc_c} mu_mm_av = ({acc_c})({a_expr});")
+                for lane in range(4):
+                    b_expr = (
+                        f"{st.b.name}[mu_mm_bbase + mu_mm_k*{b0} + "
+                        f"(mu_mm_jb + {lane})*{b1}]"
+                    )
+                    out.append(
+                        f"{inner3}mu_mm_acc{lane} += mu_mm_av * ({acc_c})({b_expr});"
+                    )
+                out.append(f"{inner2}}}")
+                for lane in range(4):
+                    c_expr = (
+                        f"{st.c.name}[mu_mm_cbase + mu_mm_i*{c0} + "
+                        f"(mu_mm_jb + {lane})*{c1}]"
+                    )
+                    out.append(f"{inner2}{c_expr} += ({c_c})mu_mm_acc{lane};")
+                out.append(f"{inner}}}")
+                tail_start = st.n - st.n % 4
+                out.append(
+                    f"{inner}for (int64_t mu_mm_j = {tail_start}; "
+                    f"mu_mm_j < {st.n}; ++mu_mm_j) {{"
                 )
                 out.append(f"{inner2}{acc_c} mu_mm_acc = 0;")
                 out.append(
                     f"{inner2}for (int64_t mu_mm_k = 0; mu_mm_k < {st.k}; ++mu_mm_k) {{"
                 )
-                a_expr = f"{st.a.name}[({a_base}) + mu_mm_i*{a0} + mu_mm_k*{a1}]"
-                b_expr = f"{st.b.name}[({b_base}) + mu_mm_k*{b0} + mu_mm_j*{b1}]"
+                a_expr2 = f"{st.a.name}[mu_mm_abase + mu_mm_i*{a0} + mu_mm_k*{a1}]"
+                b_expr2 = f"{st.b.name}[mu_mm_bbase + mu_mm_k*{b0} + mu_mm_j*{b1}]"
                 out.append(
-                    f"{inner3}mu_mm_acc += ({acc_c})({a_expr}) * ({acc_c})({b_expr});"
+                    f"{inner3}mu_mm_acc += ({acc_c})({a_expr2}) * ({acc_c})({b_expr2});"
                 )
                 out.append(f"{inner2}}}")
-                c_expr = f"{st.c.name}[({c_base}) + mu_mm_i*{c0} + mu_mm_j*{c1}]"
-                out.append(f"{inner2}{c_expr} += ({c_c})mu_mm_acc;")
+                c_expr2 = f"{st.c.name}[mu_mm_cbase + mu_mm_i*{c0} + mu_mm_j*{c1}]"
+                out.append(f"{inner2}{c_expr2} += ({c_c})mu_mm_acc;")
                 out.append(f"{inner}}}")
+                out.append(f"{pad}}}")
                 out.append(f"{pad}}}")
             else:
                 raise TypeError(f"unsupported region statement {type(st).__name__}")
@@ -275,7 +309,7 @@ def lower_region(region: Region) -> str:
     lines.append(f"  {ctx_name} *c = ({ctx_name} *)p;")
     lines.append(f"  int64_t {axis.name} = (int64_t)mu_t;")
     for b in region.buffers:
-        lines.append(f"  {_c_cast(b.dtype)} *{b.name} = c->{b.name};")
+        lines.append(f"  {_c_cast(b.dtype)} *restrict {b.name} = c->{b.name};")
     lines.extend(scratch_decls("  "))
     lines.extend(body_lines)
     lines.append("}")

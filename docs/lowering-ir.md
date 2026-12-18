@@ -122,13 +122,12 @@ Stage 3A is partially implemented (2026-12-17). The tile-first region IR
 and attention builders (`mu/region_builders.py`), the scheduler matcher
 (`mu/region_match.py`), the executor route, and the CPU policy are in place;
 the composed path stays the fallback. Measured on `(B, H, S, D) = (8, 8, S, 64)`,
-warm min of 3: launches 5 -> 1 and tracked peak live 32.06 -> 4.00 MiB at
-S=256 (512.25 -> 16.00 MiB at S=1024); time is at parity or slightly slower
-(19.8 -> 25.1 ms at S=256, 323.9 -> 349.8 ms at S=1024) because the inner
-matmul is still scalar (top-level parallel axis threaded with GCD on macOS).
-Capture/replay records region calls and their view copies. Fused LayerNorm is
-also wired (4 -> 1 launches, 1.29x/1.72x faster at 512x32 and 1024x64). 649 tests
-pass.
+warm min of 3: launches 5 -> 1, tracked peak live 32.06 -> 4.00 MiB and time
+20.9 -> 14.4 ms at S=256; 512.25 -> 16.00 MiB and 328.7 -> 209.3 ms at S=1024
+(1.46-1.57x faster; top-level parallel axis threaded with GCD on macOS, Matmul
+stage uses 4-wide j-block accumulators). Capture/replay records region calls and
+their view copies. Fused LayerNorm is also wired (4 -> 1 launches, 1.29x/1.72x
+faster at 512x32 and 1024x64). 649 tests pass.
 
 Remaining work is Stages 3A-4: tiled/vectorized region matmul and fused
 backward, then dynamic shapes.
