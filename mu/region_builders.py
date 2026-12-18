@@ -911,7 +911,7 @@ def attention_backward_region(
             (
                 zero_head,
                 For(
-                    Axis("i0", seq // br, kind="parallel"),
+                    Axis("i0", seq // br),
                     (zero_dq_tile, init_l, init_m, pass1, drow_loop, pass2),
                 ),
             ),

@@ -421,6 +421,50 @@ linearly (64 MiB forward, 320 MiB training predicted from the S=2048
 measurements). The S=4096 point still needs a larger-memory host before
 claiming the full Stage 3 gate; no measured S=4096 number is claimed here.
 
+### Stage 3.5a-1: CPU-local region Matmul schedule (2026-12-18)
+
+The C region emitter now uses a cache/register-tiled `Matmul` lowering
+(16x16 cache blocks around 4x4 register tiles) and flattens a chain of nested
+`parallel` loops into independent GCD tasks, so attention forward threads over
+`bh × query_tiles` instead of only `bh`. The schedule choice stays C-local:
+`lower_region(..., matmul_schedule="generic")` retains the scalar reference,
+and tuned vs generic output is bit-identical across the matmul shape/stride
+matrix and attention forward/backward (per-output k accumulation order is
+unchanged). The attention backward query-tile loop is now marked serial in the
+builder because `dk/dv` accumulate across query tiles; only `bh` is threaded
+there. No shared cross-backend schedule descriptor was added.
+
+Workload and method: unprojected attention core `(B, H, S, D) = (8, 8, S, 64)`,
+zero inputs, `loss = (out * dout).sum()`, `bench/region.py --min-seq 1 --runs
+2` (warm min of 2 after one warmup). "Region before" is the Stage 3C table
+above; composed is re-measured in the same run.
+
+Forward:
+
+| S | composed | region before | region after | region improvement | region vs composed |
+|---|---|---|---|---|---|
+| 256 | 12.84 ms | 14.5 ms | 6.64 ms | 2.18x | 1.93x |
+| 512 | 50.41 ms | 59.5 ms | 24.10 ms | 2.47x | 2.09x |
+| 1024 | 192.12 ms | 240.8 ms | 90.55 ms | 2.66x | 2.12x |
+| 2048 | 746.91 ms | 968.4 ms | 354.11 ms | 2.73x | 2.11x |
+
+Training:
+
+| S | composed | region before | region after | region improvement | region vs composed |
+|---|---|---|---|---|---|
+| 256 | 42.17 ms | 53.0 ms | 23.10 ms | 2.29x | 1.83x |
+| 512 | 172.86 ms | 207.2 ms | 87.17 ms | 2.38x | 1.98x |
+| 1024 | 783.63 ms | 796.7 ms | 333.73 ms | 2.39x | 2.35x |
+| 2048 | 5210.76 ms | 3569.3 ms | 1389.28 ms | 2.57x | 3.75x |
+
+Region launches are unchanged (1 forward, 4 training) and peak live is
+unchanged (4/8/16/32 MiB forward, 20/40/80/160 MiB training at S=256/512/1024/
+2048); the speedup comes from the inner matmul schedule and work mapping, not
+from extra allocation. Prior to this slice region forward was 0.81-0.93x of
+composed time; it is now 1.93-2.12x faster forward and 1.83-3.75x faster in
+training. Threading flattened nested tasks and register tiling reduce operand
+loads; the remaining gap to a hand-tuned SIMD matmul is the scalar C schedule.
+
 ## Reading the numbers
 
 

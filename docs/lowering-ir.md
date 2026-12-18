@@ -156,7 +156,10 @@ the measured S=256-2048 curve and fitted scaling as evidence (do not chase it
 with swap), pending a larger-memory host.
 
 Approved sequence from 2026-12-18: **3.5a-1** (CPU-local region Matmul schedule
-and isolated attention measurement) -> **3.5a-2** (legacy group builders on the
+and isolated attention measurement; implemented 2026-12-18: 16x16 cache/4x4
+register tiles + flattened nested-parallel task mapping, tuned vs generic
+bit-identical, region forward 6.64 vs 14.5 ms at S=256 and 90.55 vs 240.8 ms at
+S=1024; see `performance.md`) -> **3.5a-2** (legacy group builders on the
 region IR) -> **3.5b** (route composed groups through the region lowering) ->
 **3.5c** (delete the Kernel lowering and second backend surface) -> thin
 static-shape **Metal spike on the Region IR** (proving the IR lowers twice and
