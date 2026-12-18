@@ -85,16 +85,15 @@ def test_legality_matrix(single_consumer, keep, expected):
 
 
 def test_policy_selects_legal_long_attention_on_cpu():
-    below = _desc()  # seq=1024 is below the measured training crossover
-    long = _desc(seq=2048)
-    assert should_fuse_region(below, single_consumer=True, keep=False) is False
-    assert should_fuse_region(long, single_consumer=True, keep=False) is True
-    assert should_fuse_region(long, single_consumer=False, keep=False) is False
-    assert should_fuse_region(long, single_consumer=True, keep=True) is False
-    assert should_fuse_region(_desc(seq=128), single_consumer=True, keep=False) is False
+    legal = _desc()  # seq=1024
+    assert should_fuse_region(legal, single_consumer=True, keep=False) is True
+    assert should_fuse_region(_desc(seq=32), single_consumer=True, keep=False) is True
+    assert should_fuse_region(_desc(seq=16), single_consumer=True, keep=False) is False
+    assert should_fuse_region(legal, single_consumer=False, keep=False) is False
+    assert should_fuse_region(legal, single_consumer=True, keep=True) is False
     assert should_fuse_region(_desc(seq=300), single_consumer=True, keep=False) is False
     assert (
-        should_fuse_region(long, single_consumer=True, keep=False, backend="metal")
+        should_fuse_region(legal, single_consumer=True, keep=False, backend="metal")
         is False
     )
 

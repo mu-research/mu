@@ -145,10 +145,12 @@ def attention_legal(
 
 
 ATTENTION_TILE = 32
-# Measured Stage 3C crossover on the threaded composed path (B=8, H=8, D=64):
-# training parity at S=1536, region 1.36x faster at S=2048; below 2048 the
-# composed path wins or ties on time, so it stays selected.
-ATTENTION_MIN_SEQ = 2048
+# Measured crossover after the Stage 3.5a-1 region Matmul schedule: on the
+# threaded composed path at (8, 8, S, 64), region wins time and memory at every
+# tile-aligned size measured (S=32: 1.23x forward, 1.42x training; S>=128:
+# 1.4-3.8x). 32 is the tile minimum, so every tile-divisible sequence selects
+# the region; non-divisible short sequences keep the composed path.
+ATTENTION_MIN_SEQ = 32
 # Region LayerNorm only wins once columns are wide enough to amortize the loop
 # and the total element count is >= 131072 (measured 2026-12-18).
 LAYERNORM_MIN_ELEMS = 131072
@@ -165,10 +167,10 @@ def should_fuse_region(
     """One policy seam for selecting the fused region.
 
     Legality plus the measured crossover thresholds and tile divisibility.
-    Attention uses the Stage 3C training crossover (S=2048 on the threaded
-    composed path); LayerNorm requires both wide columns and enough elements.
-    Below a threshold the composed path is selected. No caller compares shapes
-    itself.
+    Attention's threshold is the tile minimum after the 3.5a-1 region matmul
+    schedule (the region wins time/memory at every tile-aligned measured
+    size); LayerNorm requires both wide columns and enough elements. Below a
+    threshold the composed path is selected. No caller compares shapes itself.
     """
     if isinstance(desc, LayerNormRegion):
         if backend != "c" or not single_consumer or keep:

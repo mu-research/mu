@@ -393,7 +393,8 @@ ties training time, and at 2048 the region wins training time by 1.39x with
 Forward remains about 19% slower at 2048 but uses 64x less memory, so at or
 above the threshold it is selected for training-first memory; below 2048 the
 composed path is selected, so short sequences do not regress. Sequence
-divisibility by the tile (32) is still required.
+divisibility by the tile (32) is still required. *Superseded by the 3.5a-1
+schedule below, which re-derives the attention threshold to the tile minimum.*
 
 `LayerNorm` policy now requires both `cols >= 128` and `rows * cols >= 131072`
 (`LAYERNORM_MIN_COLS`, `LAYERNORM_MIN_ELEMS`), replacing the 4096-element
@@ -464,6 +465,36 @@ from extra allocation. Prior to this slice region forward was 0.81-0.93x of
 composed time; it is now 1.93-2.12x faster forward and 1.83-3.75x faster in
 training. Threading flattened nested tasks and register tiling reduce operand
 loads; the remaining gap to a hand-tuned SIMD matmul is the scalar C schedule.
+
+#### Threshold re-derivation after 3.5a-1 (2026-12-18)
+
+The tiled region matmul and flattened parallel tasks moved the crossover
+below the old S=2048 threshold. Short-sequence measurements with
+`bench/region.py --min-seq 1 --runs 3` (same core/method):
+
+| Mode | S | composed | region | speed |
+|---|---|---|---|---|
+| forward | 32 | 0.766 ms | 0.621 ms | 1.23x |
+| forward | 64 | 1.414 ms | 0.787 ms | 1.80x |
+| forward | 96 | 2.121 ms | 1.244 ms | 1.70x |
+| forward | 128 | 3.210 ms | 1.891 ms | 1.70x |
+| training | 32 | 2.091 ms | 1.477 ms | 1.42x |
+| training | 64 | 4.107 ms | 2.721 ms | 1.51x |
+| training | 96 | 8.294 ms | 4.562 ms | 1.82x |
+| training | 128 | 10.934 ms | 8.654 ms | 1.26x |
+
+Region wins both time and memory at every tile-aligned size measured, so
+`ATTENTION_MIN_SEQ` is set to **32**, the tile minimum: every sequence
+divisible by the 32-element tile selects the region, while non-tile-divisible
+short sequences and unsupported patterns keep the composed path. Composed
+remains the oracle and fallback.
+
+Named workloads after the threshold change (`bench/report.py`, warm, paired
+runs before/after): `tiny-lm` 18.01 -> 17.09 ms/step (launches 53 -> 45, peak
+165888 -> 114688 B), `t1` 11.26 -> 11.29 ms/step (launches/peak unchanged; its
+seq=16 is not tile-divisible), `t2` 133.97 -> 131.72 ms/step (launches
+68 -> 52, peak 9469952 -> 6815744 B; throughput within host noise on this
+block but fewer launches and lower peak). Losses are unchanged.
 
 ## Reading the numbers
 

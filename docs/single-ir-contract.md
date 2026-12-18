@@ -4,8 +4,8 @@
 
 Accepted 2026-12-18 after review (items 1-4a approved; Apple Silicon Metal
 approved as the intended second backend, with a thin static-shape spike on the
-region IR after 3.5c and before Stage 4). Not implemented yet; implementation
-starts with **3.5a-1** (CPU-local region Matmul schedule). Follows
+region IR after 3.5c and before Stage 4). **3.5a-1** (CPU-local region Matmul
+schedule) is implemented; next is **3.5a-2** (legacy group builders). Follows
 [the contract template](design-contract-template.md).
 
 ## Problem

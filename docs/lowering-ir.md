@@ -1,7 +1,7 @@
 # Lowering IR roadmap
 
 Status: **decision recorded 2026-11-08. Stages 0-3C are implemented; the
-single-IR migration (3.5) is accepted and starts at 3.5a-1. Apple Silicon Metal
+single-IR migration (3.5) is accepted; 3.5a-1 is implemented. Apple Silicon Metal
 is the approved second backend, with a thin static-shape spike after 3.5c and
 before Stage 4.** Each stage is gated on a named workload and a measured
 number, in that order.
@@ -140,12 +140,14 @@ via the group-level seam (buffers `[dq, dk, dv, q, k, v, dout, o, mask?]`,
 non-float32, mask-requires-grad, interpreter backend, and policy rejection.
 Training gradients match composed for none/causal masks and finite-difference
 gradcheck. Stage 3C measured the crossover after threading elementwise and
-reduction kernels too (`t2` 164.71 -> ~130.2 ms/step; composed attention
-training time dropped ~1.35x). The attention threshold is now S=2048: on the
-unprojected `(8, 8, S, 64)` core training peaks 6.0x/11.6x/22.8x/34.0x/45.2x
-lower at S=256/512/1024/1536/2048 with launches 22 -> 4, and the region first
-wins training time at S=2048 (3569 vs 4967 ms, 1.39x); forward remains 0.81-0.93x
-slower but uses 8-64x less memory at those sizes. LayerNorm requires
+reduction kernels too. Stage 3.5a-1 added the C-local tiled region matmul
+schedule (16x16 cache/4x4 register tiles) and flattened nested-parallel task
+mapping: tuned vs generic is bit-identical, region forward is now 6.64 vs
+12.84 ms at S=256 and 90.55 vs 192.12 ms at S=1024, and region training is
+1.83-3.75x faster than composed at S=256-2048 with unchanged launches/peak.
+That moved the measured crossover to the tile minimum, so the attention
+threshold is now **S=32** (region wins time and memory at every tile-aligned
+size measured; non-divisible sequences fall back). LayerNorm requires
 `cols >= 128` and `rows * cols >= 131072` (region wins 1.06-1.80x there).
 Recorded in `performance.md`. Multi-output region capture is refused with
 `UnsupportedKernel` for now, so `CompiledStep` stays on the composed backward

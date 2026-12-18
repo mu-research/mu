@@ -15,13 +15,16 @@ output, tiled softmax recompute, no S x S scratch, `n_outputs=3`) is selected by
 the autograd seam, routed through a multi-output runner, and matches composed
 gradients and gradcheck; multi-output region capture is refused
 (`UnsupportedKernel`) for now, so `CompiledStep` stays composed. Stage 3C set
-the thresholds from the measured crossover on the threaded composed path:
-attention `S >= 2048` (training wins first at S=2048: 1.39x time, 45x lower
-peak; below it composed wins/ties time) and LayerNorm
-`cols >= 128 and rows * cols >= 131072` (region wins 1.06-1.80x). Training
-peak live is 6.0x/11.6x/22.8x/34.0x/45.2x below composed at
+the thresholds from the measured crossover on the threaded composed path, and
+Stage 3.5a-1's C-local tiled Matmul schedule + flattened parallel task mapping
+(bit-identical tuned vs generic) moved the attention crossover to the tile
+minimum: attention `seq >= 32` (tile-divisible sizes; region wins time and
+memory at S=32-2048 measured: 1.23-2.12x forward, 1.42-3.75x training) and
+LayerNorm `cols >= 128 and rows * cols >= 131072` (region wins 1.06-1.80x).
+Training peak live is 6.0x/11.6x/22.8x/34.0x/45.2x below composed at
 S=256/512/1024/1536/2048 (see
-[Performance](performance.md#stage-3c-thresholds-and-cleanup-2026-12-18)).
+[Performance](performance.md#stage-3c-thresholds-and-cleanup-2026-12-18) and
+[Performance](performance.md#stage-35a-1-cpu-local-region-matmul-schedule-2026-12-18)).
 The S=4096 composed baseline still needs a host with >29 GiB memory; no
 S=4096 number is claimed yet. No GPU work has started. This page is the public
 contract for the lowering layer that [the roadmap](lowering-ir.md) calls
