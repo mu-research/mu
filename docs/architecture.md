@@ -45,7 +45,8 @@ backends         -> kernel_ir, region_ir, storage, stitch, device
 executor         -> stitch, storage, kernel_ir, backends, scheduler, dim,
                     region_builders, region_match, regions
 device           -> storage
-tensor           -> dim, dtype, storage, stitch, scheduler, executor, backends
+tensor           -> dim, dtype, storage, stitch, scheduler, executor, backends,
+                    region_match
 nn               -> tensor
 ```
 

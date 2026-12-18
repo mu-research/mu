@@ -918,5 +918,9 @@ def attention_backward_region(
         ),
     )
     return Region(
-        "attention_backward", buffers=tuple(buffers), scratch=scratch, body=body
+        "attention_backward",
+        buffers=tuple(buffers),
+        scratch=scratch,
+        body=body,
+        n_outputs=3,
     )

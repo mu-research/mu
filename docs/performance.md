@@ -296,6 +296,35 @@ default policy; affine weight/bias at defaults; warm min of 3 runs:
 Caller-owned inputs (x, weight, bias) are excluded from both peak numbers, as
 in the other tables.
 
+### Wired attention backward region (Stage 3B, 2026-12-18)
+
+The fused attention backward is wired through the autograd seam, scheduler,
+executor, and multi-output region runner (`Region.n_outputs = 3`). `bench/region.py
+--mode train` measures the unprojected attention core over
+`(B, H, S, D) = (8, 8, S, 64)` with zero inputs and `loss = (out * dout).sum()`:
+groups, launches, executor peak live bytes, and warm time (min of 3 runs after
+one warmup, session planning). Composed disables `should_fuse_region`;
+region uses the default policy and `grad_expressions(..., fuse_regions=True)`.
+Caller-owned `q`, `k`, `v`, and `dout` are excluded from peak live bytes, as in
+the other tables; all inputs are contiguous, so there are no untracked view
+copies in this workload.
+
+| S | composed groups/launches | region groups/launches | composed peak | region peak | peak ratio | composed time | region time | speed |
+|---|---|---|---|---|---|---|---|---|
+| 256 | 22 / 22 | 4 / 4 | 120.13 MiB | 20.00 MiB | 6.0x | 56.4 ms | 55.9 ms | 1.01x |
+| 512 | 22 / 22 | 4 / 4 | 464.25 MiB | 40.00 MiB | 11.6x | 226.3 ms | 202.4 ms | 1.12x |
+| 1024 | 22 / 22 | 4 / 4 | 1824.50 MiB | 80.00 MiB | 22.8x | 1043.3 ms | 791.7 ms | 1.32x |
+
+The fused training graph now holds no S×S buffer: peak live is the
+`q`-shaped forward output plus the `dO` and `dq/dk/dv` buffers, so it grows
+linearly with S while composed grows quadratically (6x/11.6x/22.8x at
+S=256/512/1024). Launches drop 22 -> 4 (forward region, loss reduction, `dO`
+multiply, backward region). Time wins 1.01-1.32x and is essentially tied at
+S=256: the backward region recomputes scores in two passes and its inner
+`Matmul` stage is still the scalar 4-accumulator loop, so the time gain lags the
+memory gain. No S=4096 training number is claimed here; the linear per-S peak
+is a prediction to measure, not evidence.
+
 ## Reading the numbers
 
 

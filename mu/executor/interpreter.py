@@ -12,10 +12,14 @@ import math
 from typing import Any
 
 from mu import regions as _regions
-from mu.region_match import AttentionMatch
+from mu.region_match import AttentionMatch, BackwardMatch
 from mu.backends import default_backend
 from mu.dim import is_contiguous, strides_for_shape
-from mu.region_builders import attention_region, layernorm_region
+from mu.region_builders import (
+    attention_backward_region,
+    attention_region,
+    layernorm_region,
+)
 from mu.kernel_ir import UnsupportedKernel
 from mu.stitch import FAMILY, Op
 from mu.storage import (
@@ -394,6 +398,9 @@ class Executor:
         return copied
 
     def _execute_region(self, match, candidate, values, remaining, keep):
+        if isinstance(match, BackwardMatch):
+            self._execute_backward_region(match, candidate, values, remaining, keep)
+            return
         if isinstance(match, AttentionMatch):
             q = self._region_input(match.q_node, values)
             k = self._region_input(match.k_node, values)
@@ -458,6 +465,46 @@ class Executor:
                 buffer=out,
             ),
         )
+        self._release_group(values, candidate, remaining, keep)
+
+    def _execute_backward_region(self, match, candidate, values, remaining, keep):
+        if self._capture_recorder is not None:
+            raise UnsupportedKernel("multi-output region capture is not supported")
+        q = self._region_input(match.q_node, values)
+        k = self._region_input(match.k_node, values)
+        v = self._region_input(match.v_node, values)
+        dout = self._region_input(match.dout_node, values)
+        out = self._region_input(match.out_node, values)
+        inputs = [q, k, v, dout, out]
+        mask_spec = _regions.MaskSpec()
+        if match.mask_node is not None:
+            inputs.append(self._region_input(match.mask_node, values))
+            mask_spec = _regions.MaskSpec("additive", (match.seq, match.seq))
+        tile = _regions.ATTENTION_TILE
+        region = attention_backward_region(
+            match.batch,
+            match.heads,
+            match.seq,
+            match.head_dim,
+            query_tile=tile,
+            key_tile=tile,
+            mask=mask_spec,
+            scale=match.scale,
+        )
+        compiled = self.backend.compile_region(region)
+        outputs = compiled.run(inputs)
+        self.stats["launches"] += 1
+        self.stats["c_launches"] += 1
+        self.stats["allocs"] += len(outputs)
+        self.stats["bytes_written"] += sum(buf.nbytes for buf in outputs)
+        self.stats["bytes_read"] += sum(buf.nbytes for buf in inputs)
+        for node in candidate.nodes:
+            buf = outputs[match.nodes.index(node)]
+            self._track_store(
+                values,
+                node,
+                Handle(node=node, shape=node.shape, dtype=node.dtype, buffer=buf),
+            )
         self._release_group(values, candidate, remaining, keep)
 
     def _eval_compiled(self, terminal, compiled, buffers, compute, values):

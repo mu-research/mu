@@ -48,7 +48,12 @@ class SlotPlan:
     @property
     def key(self):
         signature = tuple(
-            (n.op.name, tuple(n.shape), n.dtype.kind, n.dtype.bits)
+            (
+                getattr(n.op, "name", "region"),
+                tuple(n.shape),
+                n.dtype.kind,
+                n.dtype.bits,
+            )
             for n in self._terminals
         )
         return (signature, tuple(slot.nbytes for slot in self.slots))

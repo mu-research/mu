@@ -127,13 +127,22 @@ warm min of 3: launches 5 -> 1, tracked peak live 32.06 -> 4.00 MiB and time
 (1.46-1.57x faster; top-level parallel axis threaded with GCD on macOS, Matmul
 stage uses 4-wide j-block accumulators). Capture/replay records region calls and
 their view copies. Fused LayerNorm is also wired (4 -> 1 launches, 1.29x/1.72x
-faster at 512x32 and 1024x64). 3B's backward region builder matches analytic
-gradients and mu's composed autograd for none/causal masks (not wired into
-autograd yet); the 3B seam contract is recorded in `region-ir.md`. 659 tests
-pass.
+faster at 512x32 and 1024x64). Stage 3B is wired: `grad_expressions` swaps a
+matched forward attention chain's ordinary VJPs for one fused backward region
+via the group-level seam (buffers `[dq, dk, dv, q, k, v, dout, o, mask?]`,
+`Region.n_outputs = 3`), with composed fallback for short/non-divisible seq,
+non-float32, mask-requires-grad, interpreter backend, and policy rejection.
+Training gradients match composed for none/causal masks and finite-difference
+gradcheck. On the unprojected core `(8, 8, S, 64)` at S=256/512/1024, peak
+live drops 120.13 -> 20.00, 464.25 -> 40.00, and 1824.50 -> 80.00 MiB
+(6.0x/11.6x/22.8x), launches 22 -> 4, and time 56.4 -> 55.9, 226.3 -> 202.4,
+1043.3 -> 791.7 ms (1.01x/1.12x/1.32x); recorded in `performance.md`.
+Multi-output region capture is refused with `UnsupportedKernel` for now, so
+`CompiledStep` stays on the composed backward path, and the composed path
+remains the oracle and fallback. 668 tests pass.
 
-Remaining work is Stages 3A-4: tiled/vectorized region matmul and fused
-backward, then dynamic shapes.
+Remaining work is Stages 3A-4: tiled/vectorized region matmul, Stage 3C
+threshold/cleanup, and dynamic shapes.
 
 ## Carried-over debts and the IR contract
 

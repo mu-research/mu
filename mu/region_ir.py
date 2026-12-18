@@ -290,17 +290,31 @@ Stmt = Let | For | Reduce | Store | Matmul
 class Region:
     """One fused-region kernel: global buffers, scratchpads, and a body.
 
-    For `compile_region`, `buffers[0]` is the output and `buffers[1:]` are the
-    inputs in bind order; the C emitter emits parameters in that same order.
+    For `compile_region`, `buffers[:n_outputs]` are the outputs and
+    `buffers[n_outputs:]` are the inputs in bind order; the C emitter emits
+    parameters in that same order.
     """
 
     name: str
     buffers: tuple[Buffer, ...] = ()
     scratch: tuple[Buffer, ...] = ()
     body: tuple[Stmt, ...] = ()
+    n_outputs: int = 1
 
     def __post_init__(self) -> None:
         _name(self.name, "region")
+        if (
+            isinstance(self.n_outputs, bool)
+            or not isinstance(self.n_outputs, int)
+            or self.n_outputs <= 0
+        ):
+            raise ValueError(
+                f"n_outputs must be a positive int, got {self.n_outputs!r}"
+            )
+        if self.buffers and self.n_outputs > len(self.buffers):
+            raise ValueError(
+                f"n_outputs {self.n_outputs} exceeds {len(self.buffers)} buffers"
+            )
         seen: set[str] = set()
         for buf in self.buffers:
             if buf.space != "global":

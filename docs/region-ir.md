@@ -1,20 +1,24 @@
 # Fused-region IR contract
 
-Status: **Stage 3A partially implemented (2026-12-17).** CPU region IR, C
-lowering, fused LayerNorm and attention builders, the scheduler matchers, route,
-and policy are in place (both attention and LayerNorm run through the region
-route); the composed path remains the fallback. The CPU region
-schedule threads a top-level `parallel` axis on macOS (GCD) and the Matmul
-stage uses 4-wide j-block accumulators with hoisted base indices; tiles and
-scratchpad are honored by the IR but not yet used for blocking. Attention time
-is now below composed (1.46-1.57x on the reference shapes) along with memory
-and launches. Capture/replay records region calls and their view copies and
-replays them through `CompiledKernel.run_into`. The 3B attention backward
-region builder exists (`attention_backward_region`: dq/dk/dv from q/k/v/dout and
-the forward output, tiled softmax recompute, no S x S scratch) and matches
-analytic gradients, but is not wired into autograd yet; no GPU work has
-started. This page is the public contract for the lowering layer that
-[the roadmap](lowering-ir.md) calls Stage 3. It follows
+Status: **Stages 3A and 3B partially implemented (2026-12-18).** CPU region IR,
+C lowering, fused LayerNorm and attention builders, the scheduler matchers,
+route, and policy are in place (both attention and LayerNorm run through the
+region route); the composed path remains the fallback. The CPU region schedule
+threads a top-level `parallel` axis on macOS (GCD) and the Matmul stage uses
+4-wide j-block accumulators with hoisted base indices; tiles and scratchpad are
+honored by the IR but not yet used for blocking. Attention time is now below
+composed (1.46-1.57x on the reference shapes) along with memory and launches.
+Capture/replay records region calls and their view copies and replays them
+through `CompiledKernel.run_into`. Stage 3B is wired: the attention backward
+region (`attention_backward_region`: dq/dk/dv from q/k/v/dout and the forward
+output, tiled softmax recompute, no S x S scratch, `n_outputs=3`) is selected by
+the autograd seam, routed through a multi-output runner, and matches composed
+gradients and gradcheck; multi-output region capture is refused
+(`UnsupportedKernel`) for now, so `CompiledStep` stays composed. Training peak
+live is 6.0x/11.6x/22.8x below composed at S=256/512/1024 (see
+[Performance](performance.md#wired-attention-backward-region-stage-3b-2026-12-18)).
+No GPU work has started. This page is the public contract for the lowering
+layer that [the roadmap](lowering-ir.md) calls Stage 3. It follows
 [the contract template](design-contract-template.md).
 
 ## Problem
@@ -81,8 +85,8 @@ shared memory. No thread, pointer, or hardware intrinsic types appear in the IR.
 
 ## Backward seam (3B)
 
-Status: proposed 2026-12-18; the region builder and its differential tests are
-in place, the group-level VJP wiring is next.
+Status: implemented 2026-12-18; gradients match composed and gradcheck, and
+training peak/time are recorded in [Performance](performance.md#wired-attention-backward-region-stage-3b-2026-12-18).
 
 **Goal.** When a forward attention chain runs as a region, replace the per-op
 VJPs of that chain with one fused backward region (`attention_backward_region`)
@@ -103,11 +107,15 @@ dtype is not float32, `seq` is not tile-divisible, the forward chain was not
 selected as a region, or the policy rejects. A fused backward is never swapped
 in at runtime after selection.
 
-**Runtime.** The backward region has three outputs (`dq`, `dk`, `dv`), so the
-region compile/route path needs multi-output support: allocate the output
-buffers and pass outputs then inputs in the emitter's buffer order, reusing
-`CompiledKernel`/`CompileSession`, with session kind still `kernel` and
-capture/replay recording the region call like the forward region.
+**Runtime.** The backward region has three outputs (`dq`, `dk`, `dv`):
+`Region.n_outputs` (default 1; backward sets 3) makes `compile_region` return a
+multi-output runner that allocates every output and passes outputs then inputs
+in the emitter's buffer order. The scheduler groups the marker output nodes of
+one call; a graph that needs only a subset of the outputs (for example a
+restricted `targets` list) still runs the kernel and stores the present ones.
+Session kind stays `kernel`, and `CompiledStep` remains on the composed path
+because multi-output region capture is refused with `UnsupportedKernel` for
+now; forward region capture/replay is unchanged.
 
 **Numeric contract.** Standard softmax VJP using the saved forward output `O`
 and `dO`; `D_i = dot(dO_i, O_i)` replaces the full-key row sum. No S×S
@@ -215,6 +223,9 @@ backward that matches the composed reference and gradcheck.
    both builders, matcher/route/policy; time not yet competitive, capture/replay
    pending.
 3. **3B** — fused backward through the same IR; required for completion.
+   Implemented (2026-12-18): builder, multi-output runner, autograd seam,
+   composed fallbacks, differential/gradcheck tests, and measured training
+   peak/time at S=256/512/1024.
 4. **3C** — threshold from the measured crossover; cleanup.
 
 ## Non-goals

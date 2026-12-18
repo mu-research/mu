@@ -141,6 +141,8 @@ class Planner:
             return self.ex._resolve_for_kernel(n, planned)
 
         for candidate in candidates:
+            if getattr(candidate, "region", None) is not None:
+                continue
             compute = [n for n in candidate.nodes if n.op not in (Op.INPUT, Op.CONST)]
             if not compute:
                 continue

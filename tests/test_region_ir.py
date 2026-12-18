@@ -68,6 +68,15 @@ def test_buffer_validation():
         Buffer("x", (2,), (1.0,), F32)
 
 
+def test_region_n_outputs_validation():
+    x = _plain("x", 4)
+    assert Region("r", buffers=(x,)).n_outputs == 1
+    with pytest.raises(ValueError, match="n_outputs"):
+        Region("r", buffers=(x,), n_outputs=0)
+    with pytest.raises(ValueError, match="exceeds"):
+        Region("r", buffers=(x,), n_outputs=2)
+
+
 def test_region_buffer_spaces_and_unique_names():
     scratch = _plain("s", 4, space="scratchpad")
     with pytest.raises(ValueError, match="global"):

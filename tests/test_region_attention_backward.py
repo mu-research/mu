@@ -29,6 +29,17 @@ def _run(region, **inputs):
     return {b.name: list(a) for b, a in zip(region.buffers, arrays)}, src
 
 
+def _ref_forward(q, k, v, mask=None):
+    scale = 1.0 / math.sqrt(q.shape[-1])
+    scores = (q @ k.transpose(0, 2, 1)) * scale
+    if mask is not None:
+        scores = scores + mask
+    scores = scores - scores.max(-1, keepdims=True)
+    e = np.exp(scores)
+    p = e / e.sum(-1, keepdims=True)
+    return p @ v
+
+
 def _ref_backward(q, k, v, dout, mask=None):
     scale = 1.0 / math.sqrt(q.shape[-1])
     scores = (q @ k.transpose(0, 2, 1)) * scale
@@ -110,6 +121,28 @@ def test_backward_has_no_sxs_scratch():
     assert all(buf.numel < 16 * 16 for buf in region.scratch)
     assert [b.name for b in region.buffers][:3] == ["dq", "dk", "dv"]
     assert "o" in {b.name for b in region.buffers}
+    assert region.n_outputs == 3
+
+
+def test_compiled_multi_output_region_runs():
+    from mu.backends.c.runtime import compile_region
+    from mu.storage import Buffer
+
+    q, k, v, dout = _make(1, 8, 4, seed=11)
+    region = attention_backward_region(1, 1, 8, 4, query_tile=4, key_tile=4)
+    compiled = compile_region(region)
+    o32 = _ref_forward(q, k, v).astype(np.float32)
+    inputs = [
+        Buffer(arr.reshape(-1).tolist(), dtypes.float32) for arr in (q, k, v, dout, o32)
+    ]
+    outs = compiled.run(inputs)
+    assert len(outs) == 3
+    want_dq, want_dk, want_dv = _ref_backward(q, k, v, dout)
+    for out, want in zip(outs, (want_dq, want_dk, want_dv)):
+        got = np.asarray(out.to_list(), dtype=np.float64).reshape(want.shape)
+        assert np.allclose(got, want, rtol=1e-4, atol=1e-5)
+    with pytest.raises(RuntimeError, match="input buffers"):
+        compiled.run(inputs[:2])
 
 
 def test_backward_rejects_bad_tiles():

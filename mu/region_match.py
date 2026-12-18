@@ -14,8 +14,10 @@ from mu.stitch import FAMILY, Op
 
 __all__ = [
     "AttentionMatch",
+    "BackwardMatch",
     "LayerNormMatch",
     "match_attention",
+    "match_backward",
     "match_layernorm",
     "match_regions",
 ]
@@ -28,6 +30,24 @@ class AttentionMatch:
     q_node: object
     k_node: object
     v_node: object
+    mask_node: object | None
+    batch: int
+    heads: int
+    seq: int
+    head_dim: int
+    scale: float
+
+
+@dataclass(frozen=True)
+class BackwardMatch:
+    """A fused attention-backward call: three marker output nodes and inputs."""
+
+    nodes: tuple
+    q_node: object
+    k_node: object
+    v_node: object
+    out_node: object
+    dout_node: object
     mask_node: object | None
     batch: int
     heads: int
@@ -399,6 +419,27 @@ def match_layernorm(nodes, keep=frozenset(), used=frozenset()):
             matches.append(m)
             taken.update(m.nodes)
     return matches
+
+
+def match_backward(nodes):
+    """Group fused backward marker nodes by call, in dq/dk/dv order.
+
+    Returns `(match, present_outputs)` pairs. A call may have only some of its
+    output nodes reachable from this graph's roots; the executor still runs the
+    multi-output kernel and stores only the present outputs.
+    """
+    present = set(nodes)
+    seen: set = set()
+    found = []
+    for node in nodes:
+        match = getattr(node, "region_call", None)
+        if match is None or id(match) in seen:
+            continue
+        seen.add(id(match))
+        outputs = tuple(n for n in match.nodes if n in present)
+        if outputs:
+            found.append((match, outputs))
+    return found
 
 
 def match_regions(nodes, keep=frozenset()):

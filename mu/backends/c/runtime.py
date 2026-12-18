@@ -152,11 +152,58 @@ class _RegionKernel:
 
 
 def compile_region(region, allocator: CpuAllocator | None = None):
-    """Compile one region IR program into a CompiledKernel."""
-    kernel = _RegionKernel(region)
-    return CompiledKernel(
-        kernel, compile_source(lower_region(region)), allocator=allocator
-    )
+    """Compile one region IR program into a runner.
+
+    Single-output regions reuse `CompiledKernel`; multi-output regions get a
+    runner that allocates one buffer per output and passes outputs then inputs
+    in the emitter's buffer order.
+    """
+    lib = compile_source(lower_region(region))
+    if region.n_outputs == 1:
+        return CompiledKernel(_RegionKernel(region), lib, allocator=allocator)
+    return CompiledMultiKernel(region, lib, allocator=allocator)
+
+
+class CompiledMultiKernel:
+    """Runs a multi-output region: N freshly allocated outputs, then inputs."""
+
+    def __init__(
+        self, region, lib, func="kernel", allocator: CpuAllocator | None = None
+    ):
+        self.region = region
+        self.lib = lib
+        self._allocator = allocator or _DEVICE.allocator
+        self._outputs = region.buffers[: region.n_outputs]
+        self._inputs = region.buffers[region.n_outputs :]
+        self._out_ts: list[Any] = [
+            _CTYPES[(buf.dtype.kind, buf.dtype.bits)] for buf in self._outputs
+        ]
+        self._in_ts: list[Any] = [
+            _CTYPES[(buf.dtype.kind, buf.dtype.bits)] for buf in self._inputs
+        ]
+        self._fn = getattr(lib, func)
+        self._fn.argtypes = [ctypes.POINTER(t) for t in self._out_ts] + [
+            ctypes.POINTER(t) for t in self._in_ts
+        ]
+        self._fn.restype = None
+
+    def run(self, buffers):
+        if len(buffers) != len(self._in_ts):
+            raise RuntimeError(
+                f"region expects {len(self._in_ts)} input buffers, got {len(buffers)}"
+            )
+        outs = [
+            Buffer(self._allocator.alloc(buf.numel * buf.dtype.itemsize), buf.dtype)
+            for buf in self._outputs
+        ]
+        in_arrays = [
+            (t * b.numel).from_buffer(b.data) for t, b in zip(self._in_ts, buffers)
+        ]
+        out_arrays = [
+            (t * out.numel).from_buffer(out.data) for t, out in zip(self._out_ts, outs)
+        ]
+        self._fn(*out_arrays, *in_arrays)
+        return outs
 
 
 class CompiledCopy:
