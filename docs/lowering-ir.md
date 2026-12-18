@@ -133,16 +133,21 @@ via the group-level seam (buffers `[dq, dk, dv, q, k, v, dout, o, mask?]`,
 `Region.n_outputs = 3`), with composed fallback for short/non-divisible seq,
 non-float32, mask-requires-grad, interpreter backend, and policy rejection.
 Training gradients match composed for none/causal masks and finite-difference
-gradcheck. On the unprojected core `(8, 8, S, 64)` at S=256/512/1024, peak
-live drops 120.13 -> 20.00, 464.25 -> 40.00, and 1824.50 -> 80.00 MiB
-(6.0x/11.6x/22.8x), launches 22 -> 4, and time 56.4 -> 55.9, 226.3 -> 202.4,
-1043.3 -> 791.7 ms (1.01x/1.12x/1.32x); recorded in `performance.md`.
-Multi-output region capture is refused with `UnsupportedKernel` for now, so
-`CompiledStep` stays on the composed backward path, and the composed path
-remains the oracle and fallback. 668 tests pass.
+gradcheck. Stage 3C measured the crossover after threading elementwise and
+reduction kernels too (`t2` 164.71 -> ~130.2 ms/step; composed attention
+training time dropped ~1.35x). The attention threshold is now S=2048: on the
+unprojected `(8, 8, S, 64)` core training peaks 6.0x/11.6x/22.8x/34.0x/45.2x
+lower at S=256/512/1024/1536/2048 with launches 22 -> 4, and the region first
+wins training time at S=2048 (3569 vs 4967 ms, 1.39x); forward remains 0.81-0.93x
+slower but uses 8-64x less memory at those sizes. LayerNorm requires
+`cols >= 128` and `rows * cols >= 131072` (region wins 1.06-1.80x there).
+Recorded in `performance.md`. Multi-output region capture is refused with
+`UnsupportedKernel` for now, so `CompiledStep` stays on the composed backward
+path, and the composed path remains the oracle and fallback. 678 tests pass;
+the S=4096 composed baseline still needs a host with >29 GiB of memory.
 
-Remaining work is Stages 3A-4: tiled/vectorized region matmul, Stage 3C
-threshold/cleanup, and dynamic shapes.
+Remaining work is the Stage 3 S=4096 gate measurement, tiled/vectorized region
+matmul, and Stage 4 dynamic shapes.
 
 ## Carried-over debts and the IR contract
 

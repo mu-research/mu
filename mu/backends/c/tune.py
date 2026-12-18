@@ -24,6 +24,7 @@ _MATMUL_TUNE_LOG: dict = {}
 # (124 vs 154 ms/step); the P-core-only split left the E cores idle.
 _THREAD_DEFAULT = min(max(1, os.cpu_count() or 1), 16)
 _THREAD_MIN_WORK_DEFAULT = 8_000_000
+_THREAD_MIN_ELEMS_DEFAULT = 1_000_000
 # Keep the platform check out of `if sys.platform ...`: mypy narrows
 # `sys.platform` to the target OS and would call the rest unreachable on Linux.
 _IS_DARWIN: bool = sys.platform == "darwin"
@@ -38,6 +39,63 @@ def _kernel_buffers(kernel):
     return [b.buffer for b in kernel.inputs]
 
 
+def _thread_want() -> int:
+    if not _IS_DARWIN:
+        return 1
+    try:
+        want = int(os.environ.get("MU_THREADS", str(_THREAD_DEFAULT)))
+    except ValueError:
+        return 1
+    return want if want > 1 else 1
+
+
+def _element_thread_count(kernel) -> int:
+    """Thread chunks for an elementwise or reduction kernel, 1 means serial.
+
+    Darwin-only like matmul threading; thresholded on total element work
+    (`MU_THREAD_MIN_ELEMS`, default 1M) and capped by independent output
+    rows/cells so small named workloads stay serial.
+    """
+    if kernel.matmul is not None or kernel.write is not None:
+        return 1
+    want = _thread_want()
+    if want <= 1:
+        return 1
+    try:
+        min_elems = int(
+            os.environ.get("MU_THREAD_MIN_ELEMS", str(_THREAD_MIN_ELEMS_DEFAULT))
+        )
+    except ValueError:
+        min_elems = _THREAD_MIN_ELEMS_DEFAULT
+    if kernel.reduce is not None:
+        total = 1
+        for d in kernel.loop_shape:
+            total *= d
+        axes = set(kernel.reduce.axes)
+        kept = [i for i in range(len(kernel.loop_shape)) if i not in axes]
+        rows = 1
+        for ax in kept:
+            rows *= kernel.loop_shape[ax]
+        work = total * max(1, len(kernel.ops) + 1)
+        if work < min_elems or rows <= 1:
+            return 1
+        return min(want, rows)
+    shape = tuple(kernel.out_shape)
+    if not shape:
+        return 1
+    total = 1
+    for d in shape:
+        total *= d
+    rows = shape[0] if len(shape) == 1 else 1
+    if len(shape) > 1:
+        for d in shape[:-1]:
+            rows *= d
+    work = total * max(1, len(kernel.ops))
+    if work < min_elems or rows <= 1:
+        return 1
+    return min(want, rows)
+
+
 def _matmul_thread_count(kernel) -> int:
     """Thread chunks for one matmul, 1 means serial.
 
@@ -45,12 +103,7 @@ def _matmul_thread_count(kernel) -> int:
     GCD path never emits there. Thresholded on total MACs so t1-sized
     shapes stay serial; large t2 shapes go parallel.
     """
-    if not _IS_DARWIN:
-        return 1
-    try:
-        want = int(os.environ.get("MU_THREADS", str(_THREAD_DEFAULT)))
-    except ValueError:
-        return 1
+    want = _thread_want()
     if want <= 1:
         return 1
     try:
@@ -152,6 +205,10 @@ def lower_matmul_kernel(kernel):
     tiles = _choose_tiles(kernel)
     _apply_schedule(kernel, tiles, nthreads)
     return kernel, lower(kernel)
+
+
+def element_thread_count(kernel) -> int:
+    return _element_thread_count(kernel)
 
 
 def _time_run(compiled, buffers):

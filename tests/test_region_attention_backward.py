@@ -12,8 +12,6 @@ from mu.dtype import dtypes
 from mu.regions import MaskSpec
 from mu.region_builders import attention_backward_region
 
-F32 = dtypes.float32
-
 
 def _run(region, **inputs):
     src = lower_region(region)

@@ -20,11 +20,12 @@ def lower_group(nodes, terminal, resolve_input):
     compile share one build and one emitter call.
     """
     kernel = build_kernel(list(nodes), terminal, resolve_input)
-    if kernel.matmul is not None:
-        from . import tune
+    from . import tune
 
+    if kernel.matmul is not None:
         try:
             return tune.lower_matmul_kernel(kernel)
         except NeedsTuning:
             return kernel, None
-    return kernel, lower(kernel)
+    threads = tune.element_thread_count(kernel)
+    return kernel, lower(kernel, threads=threads)

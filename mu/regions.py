@@ -1,11 +1,11 @@
-"""Fused-region descriptors and selection (Stage 3.0).
+"""Fused-region descriptors and selection (Stage 3A/3C).
 
-No region is built or lowered yet. These types fix the contract that the
-scheduler, executor, and planner will share when the first fused region lands;
+These types fix the contract the scheduler, executor, and planner share;
 [the region contract](../docs/region-ir.md) records the rules.
 
-`should_fuse_region` is the one selection seam. Until Stage 3A ships a fused
-lowerer it returns False, so every graph keeps the composed path.
+`should_fuse_region` is the one selection seam: legality plus the measured
+Stage 3C thresholds. Below the thresholds the composed path is selected, so
+short workloads do not regress; unsupported shapes always fall back.
 """
 
 from dataclasses import dataclass, field
@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 __all__ = [
     "ATTENTION_MIN_SEQ",
     "ATTENTION_TILE",
+    "LAYERNORM_MIN_COLS",
     "LAYERNORM_MIN_ELEMS",
     "MASK_KINDS",
     "SUPPORTED_DTYPES",
@@ -144,8 +145,14 @@ def attention_legal(
 
 
 ATTENTION_TILE = 32
-ATTENTION_MIN_SEQ = 256
-LAYERNORM_MIN_ELEMS = 4096
+# Measured Stage 3C crossover on the threaded composed path (B=8, H=8, D=64):
+# training parity at S=1536, region 1.36x faster at S=2048; below 2048 the
+# composed path wins or ties on time, so it stays selected.
+ATTENTION_MIN_SEQ = 2048
+# Region LayerNorm only wins once columns are wide enough to amortize the loop
+# and the total element count is >= 131072 (measured 2026-12-18).
+LAYERNORM_MIN_ELEMS = 131072
+LAYERNORM_MIN_COLS = 128
 
 
 def should_fuse_region(
@@ -157,17 +164,21 @@ def should_fuse_region(
 ) -> bool:
     """One policy seam for selecting the fused region.
 
-    Legality plus the measured short-sequence threshold and tile divisibility.
-    The threshold is the first measured point where the fused probe won
-    (S=256, 1.44x threaded, 2x less memory); below it the composed path is
-    selected. No caller compares shapes itself.
+    Legality plus the measured crossover thresholds and tile divisibility.
+    Attention uses the Stage 3C training crossover (S=2048 on the threaded
+    composed path); LayerNorm requires both wide columns and enough elements.
+    Below a threshold the composed path is selected. No caller compares shapes
+    itself.
     """
     if isinstance(desc, LayerNormRegion):
         if backend != "c" or not single_consumer or keep:
             return False
         if desc.dtype not in SUPPORTED_DTYPES:
             return False
-        return desc.rows * desc.cols >= LAYERNORM_MIN_ELEMS
+        return (
+            desc.cols >= LAYERNORM_MIN_COLS
+            and desc.rows * desc.cols >= LAYERNORM_MIN_ELEMS
+        )
     if not attention_legal(desc, single_consumer=single_consumer, keep=keep):
         return False
     if backend != "c":

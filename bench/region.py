@@ -38,9 +38,19 @@ def _zeros(b: int, h: int, s: int, d: int, requires_grad: bool = False) -> Tenso
 
 
 def run_point(
-    b: int, h: int, s: int, d: int, mode: str, region: bool, runs: int
+    b: int,
+    h: int,
+    s: int,
+    d: int,
+    mode: str,
+    region: bool,
+    runs: int,
+    min_seq: int | None = None,
 ) -> dict[str, Any]:
     old = regions.should_fuse_region
+    old_min = regions.ATTENTION_MIN_SEQ
+    if min_seq is not None:
+        regions.ATTENTION_MIN_SEQ = min_seq
     if not region:
         regions.should_fuse_region = lambda *a, **k: False
     try:
@@ -82,6 +92,7 @@ def run_point(
         }
     finally:
         regions.should_fuse_region = old
+        regions.ATTENTION_MIN_SEQ = old_min
 
 
 def main() -> None:
@@ -93,13 +104,28 @@ def main() -> None:
     parser.add_argument("--d", type=int, default=64)
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument(
+        "--min-seq",
+        type=int,
+        default=None,
+        help="override ATTENTION_MIN_SEQ for crossover measurements",
+    )
+    parser.add_argument(
         "--policy", choices=("both", "composed", "region"), default="both"
     )
     args = parser.parse_args()
     policies = (True, False) if args.policy == "both" else (args.policy == "region",)
     for s in args.seq:
         for region in policies:
-            row = run_point(args.b, args.h, s, args.d, args.mode, region, args.runs)
+            row = run_point(
+                args.b,
+                args.h,
+                s,
+                args.d,
+                args.mode,
+                region,
+                args.runs,
+                min_seq=args.min_seq,
+            )
             print(json.dumps(row), flush=True)
 
 

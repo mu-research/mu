@@ -15,14 +15,14 @@ deciding whether to use it.
   can be added, but none is implemented.
 - macOS and Linux only. Windows is not supported.
 - A system C compiler (`cc`, `gcc`, or `clang`) is required at run time.
-- Matmul threading (`MU_THREADS`) uses GCD row splitting on macOS only;
-  other platforms run the portable serial kernel.
+- Matmul, elementwise, and reduction threading (`MU_THREADS`,
+  `MU_THREAD_MIN_WORK`, `MU_THREAD_MIN_ELEMS`) uses GCD row splitting on macOS
+  only; other platforms run the portable serial kernel.
 
 ## Models and operations
 
 - No convolution or dropout. Embeddings, positional encoding, and additive or
-  causal attention masks exist; bool/padding/window masks and fused attention
-  are not yet supported.
+  causal attention masks exist; bool/padding/window masks are not supported.
 - `MultiHeadAttention` accepts an optional additive mask, including the causal
   `-inf` mask; positional encoding is separate in `TransformerLM`.
 - Losses cover MSE and cross-entropy; no L1 or other losses.

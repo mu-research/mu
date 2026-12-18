@@ -210,6 +210,23 @@ def _epilogue_chain_lines(
     return lines, f"t{last}"
 
 
+def _elementwise_body_lines(kernel, out_c, index_exprs, out_index, body_indent):
+    lines = []
+    for j, ((op, left, right), (kind, bits)) in enumerate(
+        zip(kernel.ops, kernel.node_dtypes)
+    ):
+        temp_c = _c_type(kind, bits)
+        lines.append(
+            f"{body_indent}{temp_c} t{j} = "
+            f"{_render_op(op, left, right, kernel, index_exprs)};"
+        )
+    last = kernel.out_ref[1] if kernel.out_ref[0] == "tmp" else None
+    if last is None:
+        raise UnsupportedKernel("kernel output must be a computed temp")
+    lines.append(f"{body_indent}out[{out_index}] = ({out_c})(t{last});")
+    return lines
+
+
 def _lower_elementwise(kernel):
     out_c = _c_type(kernel.out_dtype.kind, kernel.out_dtype.bits)
     rank = len(kernel.out_shape)
@@ -230,33 +247,116 @@ def _lower_elementwise(kernel):
             f"{indent * (j + 1)}for (int64_t i{j} = 0; i{j} < {dim}; ++i{j}) {{"
         )
     body_indent = indent * (rank + 1)
-
     index_exprs = _input_index_exprs(kernel.inputs, kernel.out_shape)
-
-    for j, ((op, left, right), (kind, bits)) in enumerate(
-        zip(kernel.ops, kernel.node_dtypes)
-    ):
-        temp_c = _c_type(kind, bits)
-        lines.append(
-            f"{body_indent}{temp_c} t{j} = "
-            f"{_render_op(op, left, right, kernel, index_exprs)};"
-        )
-
     out_terms = [f"(i{j}*{s})" for j, s in enumerate(kernel.out_strides)]
     out_index = " + ".join(out_terms) if out_terms else "0"
-    last = kernel.out_ref[1] if kernel.out_ref[0] == "tmp" else None
-    if last is None:
-        raise UnsupportedKernel("kernel output must be a computed temp")
-    lines.append(f"{body_indent}out[{out_index}] = ({out_c})(t{last});")
-
+    lines.extend(
+        _elementwise_body_lines(kernel, out_c, index_exprs, out_index, body_indent)
+    )
     for j in reversed(range(rank)):
         lines.append(f"{indent * (j + 1)}}}")
     lines.append("}")
     return "\n".join(lines) + "\n"
 
 
-def lower(kernel):
-    """Emit C for one kernel: elementwise, reduction, matmul, or write."""
+def _lower_elementwise_threaded(kernel, nthreads):
+    rank = len(kernel.out_shape)
+    if rank == 0:
+        return _lower_elementwise(kernel)
+    serial_src = _lower_elementwise(kernel)
+    suffix = hashlib.sha256(f"{serial_src}|ew|{nthreads}".encode()).hexdigest()[:12]
+    ctx_name = f"mu_ew_ctx_{suffix}"
+    worker_name = f"mu_ew_worker_{suffix}"
+    out_c = _c_type(kernel.out_dtype.kind, kernel.out_dtype.bits)
+    input_c_types = [
+        _c_type(b.buffer.dtype.kind, b.buffer.dtype.bits) for b in kernel.inputs
+    ]
+    param_names = ["out"] + [f"in{i}" for i in range(len(input_c_types))]
+    param_types = [out_c] + input_c_types
+    params = ", ".join(f"{ty} *{nm}" for ty, nm in zip(param_types, param_names))
+    if rank == 1:
+        total = kernel.out_shape[0]
+        outer_dims = []
+        last_dim = kernel.out_shape[0]
+    else:
+        outer_dims = list(kernel.out_shape[:-1])
+        total = 1
+        for d in outer_dims:
+            total *= d
+        last_dim = kernel.out_shape[-1]
+    body = "    "
+    index_exprs = _input_index_exprs(kernel.inputs, kernel.out_shape)
+    out_terms = [f"(i{j}*{s})" for j, s in enumerate(kernel.out_strides)]
+    out_index = " + ".join(out_terms) if out_terms else "0"
+
+    lines = [
+        "#include <stdint.h>",
+        "#include <math.h>",
+        "#include <dispatch/dispatch.h>",
+        "",
+    ]
+    lines.append("typedef struct {")
+    for ty, nm in zip(param_types, param_names):
+        lines.append(f"  {ty} *{nm};")
+    lines.append("  int64_t total;")
+    lines.append("  int64_t chunk;")
+    lines.append(f"}} {ctx_name};")
+    lines.append("")
+    lines.append(f"static void {worker_name}(void *p, size_t mu_t) {{")
+    lines.append(f"  {ctx_name} *c = ({ctx_name} *)p;")
+    lines.append("  (void)mu_t;")
+    for ty, nm in zip(param_types, param_names):
+        lines.append(f"  {ty} *{nm} = c->{nm};")
+    lines.append("  int64_t r0 = (int64_t)mu_t * c->chunk;")
+    lines.append("  int64_t r1 = r0 + c->chunk;")
+    lines.append("  if (r1 > c->total) r1 = c->total;")
+    lines.append("  if (r0 >= r1) return;")
+    lines.append("  for (int64_t r = r0; r < r1; ++r) {")
+    if rank == 1:
+        lines.append(f"{body}int64_t i0 = r;")
+        lines.extend(
+            _elementwise_body_lines(kernel, out_c, index_exprs, out_index, body)
+        )
+    else:
+        lines.append(f"{body}int64_t _rem = r;")
+        for ax in reversed(range(rank - 1)):
+            dim = outer_dims[ax]
+            if ax == 0:
+                lines.append(f"{body}int64_t i0 = _rem;")
+            else:
+                lines.append(f"{body}int64_t i{ax} = _rem % {dim};")
+                lines.append(f"{body}_rem /= {dim};")
+        inner_ax = rank - 1
+        lines.append(
+            f"{body}for (int64_t i{inner_ax} = 0; i{inner_ax} < {last_dim}; "
+            f"++i{inner_ax}) {{"
+        )
+        lines.extend(
+            _elementwise_body_lines(kernel, out_c, index_exprs, out_index, body + "  ")
+        )
+        lines.append(f"{body}}}")
+    lines.append("  }")
+    lines.append("}")
+    lines.append("")
+    lines.append(f"void kernel({params}) {{")
+    lines.append(f"  {ctx_name} c;")
+    for nm in param_names:
+        lines.append(f"  c.{nm} = {nm};")
+    lines.append(f"  c.total = {total};")
+    lines.append(f"  c.chunk = (c.total + {nthreads} - 1) / {nthreads};")
+    lines.append(
+        f"  dispatch_apply_f({nthreads}, dispatch_get_global_queue(0, 0), &c, {worker_name});"
+    )
+    lines.append("}")
+    return "\n".join(lines) + "\n"
+
+
+def lower(kernel, threads=1):
+    """Emit C for one kernel: elementwise, reduction, matmul, or write.
+
+    `threads > 1` selects the GCD row-split schedule for elementwise and
+    reduction kernels (matmul carries its own schedule on the kernel).
+    """
     if kernel.write is not None:
         return _lower_write(kernel)
     if kernel.matmul is not None:
@@ -270,6 +370,11 @@ def lower(kernel):
                 kernel.schedule.nthreads,
             )
         raise UnsupportedKernel(f"unknown matmul schedule {variant!r}")
+    threads = int(threads)
+    if threads > 1:
+        if kernel.reduce is None:
+            return _lower_elementwise_threaded(kernel, threads)
+        return _lower_reduction_threaded(kernel, threads)
     if kernel.reduce is None:
         return _lower_elementwise(kernel)
     return _lower_reduction(kernel)
@@ -421,6 +526,65 @@ def _lower_matmul_generic(kernel):
     return "\n".join(lines) + "\n"
 
 
+def _reduction_cell_lines(
+    kernel, cell_indent, unit, out_c, acc_c, kept, reduced, kind_name
+):
+    lines = []
+    if kernel.reduce.kind is Op.SUM:
+        lines.append(f"{cell_indent}{acc_c} acc = 0;")
+    else:
+        try:
+            lowest = _MINIMUM[(kernel.out_dtype.kind, kernel.out_dtype.bits)]
+        except KeyError:
+            raise UnsupportedKernel(
+                f"max has no minimum for dtype {kernel.out_dtype}"
+            ) from None
+        lines.append(f"{cell_indent}{acc_c} acc = {lowest};")
+    for pos, ax in enumerate(reduced):
+        dim = kernel.loop_shape[ax]
+        lines.append(
+            f"{cell_indent}{unit * pos}for (int64_t i{ax} = 0; i{ax} < {dim}; ++i{ax}) {{"
+        )
+    inner = cell_indent + unit * len(reduced)
+    index_exprs = _input_index_exprs(kernel.inputs, kernel.loop_shape)
+    temp_c = out_c
+    for j, (op, left, right) in enumerate(kernel.ops):
+        lines.append(
+            f"{inner}{temp_c} t{j} = {_render_op(op, left, right, kernel, index_exprs)};"
+        )
+    value = _render_ref(kernel.out_ref, kernel, index_exprs)
+    folded = f"({value})" if kernel.ops else value
+    if kernel.reduce.kind is Op.SUM:
+        lines.append(f"{inner}acc += ({acc_c}){folded};")
+    else:
+        lines.append(f"{inner}{acc_c} v = ({acc_c}){folded};")
+        lines.append(f"{inner}if (v > acc) acc = v;")
+    for pos in reversed(range(len(reduced))):
+        lines.append(f"{cell_indent}{unit * pos}}}")
+    out_terms = [f"(i{ax}*{st})" for ax, st in zip(kept, kernel.out_strides)]
+    out_idx = " + ".join(out_terms) if out_terms else "0"
+    if kernel.epilogue is not None:
+        epi = kernel.epilogue
+        epi_index = _input_index_exprs(
+            kernel.inputs, kernel.out_shape, [f"i{ax}" for ax in kept]
+        )
+        epi_lines, result = _epilogue_chain_lines(
+            epi,
+            kernel.inputs,
+            kernel.out_shape,
+            kernel.out_dtype,
+            kind_name,
+            epi_index,
+            cell_indent,
+            "acc",
+        )
+        lines.extend(epi_lines)
+        lines.append(f"{cell_indent}out[{out_idx}] = ({out_c}){result};")
+    else:
+        lines.append(f"{cell_indent}out[{out_idx}] = ({out_c})acc;")
+    return lines
+
+
 def _lower_reduction(kernel):
     """Emit the reduction form: per-output accumulators with the epilogue inline.
 
@@ -452,60 +616,89 @@ def _lower_reduction(kernel):
             f"{indent * (pos + 1)}for (int64_t i{ax} = 0; i{ax} < {dim}; ++i{ax}) {{"
         )
     body = indent * (len(kept) + 1)
-    if kernel.reduce.kind is Op.SUM:
-        lines.append(f"{body}{acc_c} acc = 0;")
-    else:
-        try:
-            lowest = _MINIMUM[(kernel.out_dtype.kind, kernel.out_dtype.bits)]
-        except KeyError:
-            raise UnsupportedKernel(
-                f"max has no minimum for dtype {kernel.out_dtype}"
-            ) from None
-        lines.append(f"{body}{acc_c} acc = {lowest};")
-    for pos, ax in enumerate(reduced):
-        dim = kernel.loop_shape[ax]
-        lines.append(
-            f"{body}{indent * pos}for (int64_t i{ax} = 0; i{ax} < {dim}; ++i{ax}) {{"
+    lines.extend(
+        _reduction_cell_lines(
+            kernel, body, indent, out_c, acc_c, kept, reduced, kind_name
         )
-    inner = body + indent * len(reduced)
-    index_exprs = _input_index_exprs(kernel.inputs, kernel.loop_shape)
-    temp_c = out_c
-    for j, (op, left, right) in enumerate(kernel.ops):
-        lines.append(
-            f"{inner}{temp_c} t{j} = {_render_op(op, left, right, kernel, index_exprs)};"
-        )
-    value = _render_ref(kernel.out_ref, kernel, index_exprs)
-    folded = f"({value})" if kernel.ops else value
-    if kernel.reduce.kind is Op.SUM:
-        lines.append(f"{inner}acc += ({acc_c}){folded};")
-    else:
-        lines.append(f"{inner}{acc_c} v = ({acc_c}){folded};")
-        lines.append(f"{inner}if (v > acc) acc = v;")
-    for pos in reversed(range(len(reduced))):
-        lines.append(f"{body}{indent * pos}}}")
-    out_terms = [f"(i{ax}*{st})" for ax, st in zip(kept, kernel.out_strides)]
-    out_idx = " + ".join(out_terms) if out_terms else "0"
-    if kernel.epilogue is not None:
-        epi = kernel.epilogue
-        epi_index = _input_index_exprs(
-            kernel.inputs, kernel.out_shape, [f"i{ax}" for ax in kept]
-        )
-        epi_lines, result = _epilogue_chain_lines(
-            epi,
-            kernel.inputs,
-            kernel.out_shape,
-            kernel.out_dtype,
-            kind_name,
-            epi_index,
-            body,
-            "acc",
-        )
-        lines.extend(epi_lines)
-        lines.append(f"{body}out[{out_idx}] = ({out_c}){result};")
-    else:
-        lines.append(f"{body}out[{out_idx}] = ({out_c})acc;")
+    )
     for pos in reversed(range(len(kept))):
         lines.append(f"{indent * (pos + 1)}}}")
+    lines.append("}")
+    return "\n".join(lines) + "\n"
+
+
+def _lower_reduction_threaded(kernel, nthreads):
+    rank = len(kernel.loop_shape)
+    reduce_axes = set(kernel.reduce.axes)
+    kept = [i for i in range(rank) if i not in reduce_axes]
+    reduced = [i for i in range(rank) if i in reduce_axes]
+    if not kept:
+        return _lower_reduction(kernel)
+    serial_src = _lower_reduction(kernel)
+    suffix = hashlib.sha256(f"{serial_src}|er|{nthreads}".encode()).hexdigest()[:12]
+    ctx_name = f"mu_er_ctx_{suffix}"
+    worker_name = f"mu_er_worker_{suffix}"
+    out_c = _c_type(kernel.out_dtype.kind, kernel.out_dtype.bits)
+    acc_c = _acc_c(kernel, "reduce")
+    kind_name = kernel.reduce.kind.name.lower()
+    input_c_types = [
+        _c_type(b.buffer.dtype.kind, b.buffer.dtype.bits) for b in kernel.inputs
+    ]
+    param_names = ["out"] + [f"in{i}" for i in range(len(input_c_types))]
+    param_types = [out_c] + input_c_types
+    params = ", ".join(f"{ty} *{nm}" for ty, nm in zip(param_types, param_names))
+    total = 1
+    for ax in kept:
+        total *= kernel.loop_shape[ax]
+    body = "    "
+    lines = [
+        "#include <stdint.h>",
+        "#include <math.h>",
+        "#include <dispatch/dispatch.h>",
+        "",
+    ]
+    lines.append("typedef struct {")
+    for ty, nm in zip(param_types, param_names):
+        lines.append(f"  {ty} *{nm};")
+    lines.append("  int64_t total;")
+    lines.append("  int64_t chunk;")
+    lines.append(f"}} {ctx_name};")
+    lines.append("")
+    lines.append(f"static void {worker_name}(void *p, size_t mu_t) {{")
+    lines.append(f"  {ctx_name} *c = ({ctx_name} *)p;")
+    for ty, nm in zip(param_types, param_names):
+        lines.append(f"  {ty} *{nm} = c->{nm};")
+    lines.append("  int64_t r0 = (int64_t)mu_t * c->chunk;")
+    lines.append("  int64_t r1 = r0 + c->chunk;")
+    lines.append("  if (r1 > c->total) r1 = c->total;")
+    lines.append("  if (r0 >= r1) return;")
+    lines.append("  for (int64_t r = r0; r < r1; ++r) {")
+    lines.append(f"{body}int64_t _rem = r;")
+    for pos in reversed(range(len(kept))):
+        ax = kept[pos]
+        dim = kernel.loop_shape[ax]
+        if pos == 0:
+            lines.append(f"{body}int64_t i{ax} = _rem;")
+        else:
+            lines.append(f"{body}int64_t i{ax} = _rem % {dim};")
+            lines.append(f"{body}_rem /= {dim};")
+    lines.extend(
+        _reduction_cell_lines(
+            kernel, body, "  ", out_c, acc_c, kept, reduced, kind_name
+        )
+    )
+    lines.append("  }")
+    lines.append("}")
+    lines.append("")
+    lines.append(f"void kernel({params}) {{")
+    lines.append(f"  {ctx_name} c;")
+    for nm in param_names:
+        lines.append(f"  c.{nm} = {nm};")
+    lines.append(f"  c.total = {total};")
+    lines.append(f"  c.chunk = (c.total + {nthreads} - 1) / {nthreads};")
+    lines.append(
+        f"  dispatch_apply_f({nthreads}, dispatch_get_global_queue(0, 0), &c, {worker_name});"
+    )
     lines.append("}")
     return "\n".join(lines) + "\n"
 

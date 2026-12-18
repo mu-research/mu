@@ -669,9 +669,6 @@ class Executor:
             node=node, shape=node.shape, dtype=realized.dtype, buffer=realized
         )
 
-    def _execute_fused(self, candidate, values):
-        pass
-
     def _execute_elementwise(self, input1, input2, node, operation):
         out = []
         out_shape = concrete(node.shape)

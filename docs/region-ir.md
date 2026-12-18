@@ -1,25 +1,31 @@
 # Fused-region IR contract
 
-Status: **Stages 3A and 3B partially implemented (2026-12-18).** CPU region IR,
-C lowering, fused LayerNorm and attention builders, the scheduler matchers,
-route, and policy are in place (both attention and LayerNorm run through the
-region route); the composed path remains the fallback. The CPU region schedule
-threads a top-level `parallel` axis on macOS (GCD) and the Matmul stage uses
-4-wide j-block accumulators with hoisted base indices; tiles and scratchpad are
-honored by the IR but not yet used for blocking. Attention time is now below
-composed (1.46-1.57x on the reference shapes) along with memory and launches.
+Status: **Stages 3A/3B implemented and 3C thresholds measured (2026-12-18).**
+CPU region IR, C lowering, fused LayerNorm and attention builders, the
+scheduler matchers, route, and policy are in place (both attention and
+LayerNorm run through the region route); the composed path remains the
+fallback. The CPU region schedule threads a top-level `parallel` axis on macOS
+(GCD), elementwise/reduction `Kernel` groups are now threaded too, and the
+Matmul stage uses 4-wide j-block accumulators with hoisted base indices; tiles
+and scratchpad are honored by the IR but not yet used for blocking.
 Capture/replay records region calls and their view copies and replays them
 through `CompiledKernel.run_into`. Stage 3B is wired: the attention backward
 region (`attention_backward_region`: dq/dk/dv from q/k/v/dout and the forward
 output, tiled softmax recompute, no S x S scratch, `n_outputs=3`) is selected by
 the autograd seam, routed through a multi-output runner, and matches composed
 gradients and gradcheck; multi-output region capture is refused
-(`UnsupportedKernel`) for now, so `CompiledStep` stays composed. Training peak
-live is 6.0x/11.6x/22.8x below composed at S=256/512/1024 (see
-[Performance](performance.md#wired-attention-backward-region-stage-3b-2026-12-18)).
-No GPU work has started. This page is the public contract for the lowering
-layer that [the roadmap](lowering-ir.md) calls Stage 3. It follows
-[the contract template](design-contract-template.md).
+(`UnsupportedKernel`) for now, so `CompiledStep` stays composed. Stage 3C set
+the thresholds from the measured crossover on the threaded composed path:
+attention `S >= 2048` (training wins first at S=2048: 1.39x time, 45x lower
+peak; below it composed wins/ties time) and LayerNorm
+`cols >= 128 and rows * cols >= 131072` (region wins 1.06-1.80x). Training
+peak live is 6.0x/11.6x/22.8x/34.0x/45.2x below composed at
+S=256/512/1024/1536/2048 (see
+[Performance](performance.md#stage-3c-thresholds-and-cleanup-2026-12-18)).
+The S=4096 composed baseline still needs a host with >29 GiB memory; no
+S=4096 number is claimed yet. No GPU work has started. This page is the public
+contract for the lowering layer that [the roadmap](lowering-ir.md) calls
+Stage 3. It follows [the contract template](design-contract-template.md).
 
 ## Problem
 
@@ -124,9 +130,11 @@ for long sequences; short sequences match the analytic reference and
 composed autograd within the tested tolerance.
 
 **Gates.** Gradients match the composed attention backward and gradcheck;
-training peak live bytes and step time are measured at S=256/512/1024 against
-the composed path; `zero` interpreter fallback where it was zero; unsupported
-patterns stay on the composed path.
+training peak live bytes and step time are measured at S=256/512/1024/1536/2048
+against the composed path (peak live 6.0-45.2x lower; training time first wins
+at S=2048, 1.39x); the S=4096 composed baseline still needs a larger host;
+`zero` interpreter fallback where it was zero; unsupported patterns stay on the
+composed path.
 
 ## Evidence
 
@@ -226,7 +234,11 @@ backward that matches the composed reference and gradcheck.
    Implemented (2026-12-18): builder, multi-output runner, autograd seam,
    composed fallbacks, differential/gradcheck tests, and measured training
    peak/time at S=256/512/1024.
-4. **3C** — threshold from the measured crossover; cleanup.
+4. **3C** — threshold from the measured crossover; cleanup. Done
+   (2026-12-18): elementwise/reduction kernels threaded; attention threshold
+   S=2048; LayerNorm thresholds cols>=128 and rows*cols>=131072; stale
+   docstring/dead stub removed. S=4096 composed gate measurement still open
+   (host memory).
 
 ## Non-goals
 

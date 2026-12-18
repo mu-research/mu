@@ -255,6 +255,9 @@ implementation.
 
 ### Wired attention region (Stage 3A, 2026-12-17)
 
+*Historical numbers measured before elementwise/reduction threading; see the
+Stage 3C section below for current composed times and thresholds.*
+
 The attention region is wired through the scheduler matcher, `should_fuse_region`,
 the executor, and `CompiledKernel`; the region C schedule threads its top-level
 `parallel` axis across GCD threads on macOS and its Matmul stage uses 4-wide
@@ -298,6 +301,9 @@ in the other tables.
 
 ### Wired attention backward region (Stage 3B, 2026-12-18)
 
+*Historical numbers measured before elementwise/reduction threading; see the
+Stage 3C section below for current composed times and thresholds.*
+
 The fused attention backward is wired through the autograd seam, scheduler,
 executor, and multi-output region runner (`Region.n_outputs = 3`). `bench/region.py
 --mode train` measures the unprojected attention core over
@@ -324,6 +330,96 @@ S=256: the backward region recomputes scores in two passes and its inner
 `Matmul` stage is still the scalar 4-accumulator loop, so the time gain lags the
 memory gain. No S=4096 training number is claimed here; the linear per-S peak
 is a prediction to measure, not evidence.
+
+### Threaded elementwise and reduction kernels (Stage 3C prerequisite, 2026-12-18)
+
+Elementwise and reduction `Kernel` groups now use the same GCD row-split
+threading as matmul on macOS (`MU_THREADS`; `MU_THREAD_MIN_ELEMS`, default 1M,
+so small kernels stay serial; other platforms stay serial). Output rows/cells
+are partitioned, so per-cell operation order is unchanged and threaded output
+is bit-identical to serial. `lower_group` is the one scheduler for plan and
+compile.
+
+Named workloads (`bench/report.py`, warm): `t2` improved from 164.71 to
+130.2 ms/step (about 1.27x; 68 launches and peak unchanged); `tiny-lm` and
+`t1` stayed on the serial path and moved only within host noise (17.6 -> 18.5
+and 10.9 -> 11.4 ms/step). The composed attention core also got faster at
+`(B, H, S, D) = (8, 8, S, 64)`:
+
+| S | forward before | forward after | training before | training after |
+|---|---|---|---|---|
+| 256 | 20.9 ms | 13.5 ms | 56.4 ms | 45.1 ms |
+| 512 | 79.7 ms | 54.1 ms | 226.3 ms | 178.4 ms |
+| 1024 | 328.7 ms | 204.2 ms | 1043.3 ms | 771.5 ms |
+
+"Before" is the serial composed tail recorded in the Stage 3A/3B tables above;
+"after" is `bench/region.py --policy composed --mode forward|train` on this
+host. This changes the crossover, so the Stage 3C thresholds are re-derived
+below; the Stage 3A/3B tables above remain historical pre-threading
+measurements.
+
+### Stage 3C thresholds and cleanup (2026-12-18)
+
+Workload: unprojected attention core `(B, H, S, D) = (8, 8, S, 64)`, zero
+inputs, `loss = (out * dout).sum()`, `bench/region.py --min-seq 1 --runs 2`
+with one warmup before the timed runs (warm min of 2; `--min-seq 1` forces the
+region path so the crossover can be measured below the new threshold).
+Composed disables the policy seam.
+
+Training (forward + backward):
+
+| S | composed time | region time | speed | composed peak | region peak | peak ratio |
+|---|---|---|---|---|---|---|
+| 256 | 45.1 ms | 53.0 ms | 0.85x | 120.13 MiB | 20.00 MiB | 6.0x |
+| 512 | 178.4 ms | 207.2 ms | 0.86x | 464.25 MiB | 40.00 MiB | 11.6x |
+| 1024 | 771.5 ms | 796.7 ms | 0.97x | 1824.50 MiB | 80.00 MiB | 22.8x |
+| 1536 | 1862.7 ms | 1931.5 ms | 0.96x | 4080.75 MiB | 120.00 MiB | 34.0x |
+| 2048 | 4967.0 ms | 3569.3 ms | 1.39x | 7233.00 MiB | 160.00 MiB | 45.2x |
+
+Forward:
+
+| S | composed time | region time | speed | composed peak | region peak | peak ratio |
+|---|---|---|---|---|---|---|
+| 256 | 13.5 ms | 14.5 ms | 0.93x | 32.06 MiB | 4.00 MiB | 8.0x |
+| 512 | 54.1 ms | 59.5 ms | 0.91x | 128.13 MiB | 8.00 MiB | 16.0x |
+| 1024 | 204.2 ms | 240.8 ms | 0.85x | 512.25 MiB | 16.00 MiB | 32.0x |
+| 1536 | 462.2 ms | 567.0 ms | 0.81x | 1152.38 MiB | 24.00 MiB | 48.0x |
+| 2048 | 810.5 ms | 968.4 ms | 0.84x | 2048.50 MiB | 32.00 MiB | 64.0x |
+
+**Thresholds.** `ATTENTION_MIN_SEQ` moves from 256 to **2048**, the measured
+training crossover on the threaded composed path: below 2048 composed wins or
+ties training time, and at 2048 the region wins training time by 1.39x with
+45x lower peak live. (Training-first is the decided reference workload.)
+Forward remains about 19% slower at 2048 but uses 64x less memory, so at or
+above the threshold it is selected for training-first memory; below 2048 the
+composed path is selected, so short sequences do not regress. Sequence
+divisibility by the tile (32) is still required.
+
+`LayerNorm` policy now requires both `cols >= 128` and `rows * cols >= 131072`
+(`LAYERNORM_MIN_COLS`, `LAYERNORM_MIN_ELEMS`), replacing the 4096-element
+threshold measured before threading. Representative measured points (min of
+15 alternating runs):
+
+| shape | elements | composed | region | speed |
+|---|---|---|---|---|
+| 1024 x 64 | 65536 | 0.144 ms | 0.163 ms | 0.88x |
+| 2048 x 64 | 131072 | 0.194 ms | 0.219 ms | 0.89x |
+| 1024 x 128 | 131072 | 0.205 ms | 0.195 ms | 1.06x |
+| 2048 x 128 | 262144 | 0.303 ms | 0.266 ms | 1.14x |
+| 1024 x 256 | 262144 | 0.616 ms | 0.342 ms | 1.80x |
+| 2048 x 512 | 1048576 | 0.836 ms | 0.636 ms | 1.31x |
+
+Narrow columns stay on the composed path even at large element counts; once
+both thresholds pass, the region wins 1.06-1.80x, and its launch/memory
+advantage from the Stage 3A table is unchanged (4 -> 1 launches).
+
+**Gate status.** Peak live below composed is measured at S=256-2048 (6-64x
+lower) and the fused training graph has no S×S scratch. The S=4096 composed
+training baseline is not run on this host: its linear fit predicts about
+29.27 GiB, above the 24 GiB unified memory, while the fused path scales
+linearly (64 MiB forward, 320 MiB training predicted from the S=2048
+measurements). The S=4096 point still needs a larger-memory host before
+claiming the full Stage 3 gate; no measured S=4096 number is claimed here.
 
 ## Reading the numbers
 

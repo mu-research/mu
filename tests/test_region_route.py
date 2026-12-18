@@ -16,6 +16,15 @@ S = 256
 D = 4
 
 
+@pytest.fixture(autouse=True)
+def _small_route_policy(monkeypatch):
+    # Route tests use S=256 and small LayerNorm shapes to stay fast; the
+    # default thresholds themselves are pinned in test_regions.py.
+    monkeypatch.setattr(regions, "ATTENTION_MIN_SEQ", S)
+    monkeypatch.setattr(regions, "LAYERNORM_MIN_ELEMS", 0)
+    monkeypatch.setattr(regions, "LAYERNORM_MIN_COLS", 1)
+
+
 def _ref(q, k, v, mask=None):
     scores = (
         q.astype(np.float64) @ k.astype(np.float64).transpose(0, 1, 3, 2)

@@ -152,7 +152,7 @@ recorded so they are not rediscovered.
 | Planner re-derives view address math (`executor/plan.py` vs `executor/interpreter.py` vs `storage.py`) | Fix after Stage 3A, as item 4 below. Dispatch duplication is already gone; only the address rules remain. |
 | Copy compile had a private cache key (`_COPY_CACHE`) | Fixed 2026-12-04: deleted. `compile_source` hashes the emitted source, so the artifact identity has one source. |
 | Scheduler rule gaps | `x @ w + b` does fuse (epilogue experiment, launches 338 to 287). The softmax `max` to `sub`/`exp` join is blocked by "groups never mix matmul and reduction"; that is a Stage 3 capability, not a scheduler tweak. |
-| Elementwise/reduction kernels are not threaded | Deferred optimization, not a principle violation. Revisit after 3A and before the Stage 3 threshold, as its own measured change with a size threshold. |
+| Elementwise/reduction kernels are not threaded | Resolved 2026-12-18 (Stage 3C prerequisite): GCD row-split threading with `MU_THREAD_MIN_ELEMS`, bit-identical parity tests; `t2` 164.71 -> ~130.2 ms/step, composed attention core forward/training ~1.4-1.6x faster, launches/peak unchanged. |
 
 ## Order of work
 

@@ -85,21 +85,32 @@ def test_legality_matrix(single_consumer, keep, expected):
 
 
 def test_policy_selects_legal_long_attention_on_cpu():
-    legal = _desc()  # seq=1024
-    assert should_fuse_region(legal, single_consumer=True, keep=False) is True
-    assert should_fuse_region(legal, single_consumer=False, keep=False) is False
-    assert should_fuse_region(legal, single_consumer=True, keep=True) is False
+    below = _desc()  # seq=1024 is below the measured training crossover
+    long = _desc(seq=2048)
+    assert should_fuse_region(below, single_consumer=True, keep=False) is False
+    assert should_fuse_region(long, single_consumer=True, keep=False) is True
+    assert should_fuse_region(long, single_consumer=False, keep=False) is False
+    assert should_fuse_region(long, single_consumer=True, keep=True) is False
     assert should_fuse_region(_desc(seq=128), single_consumer=True, keep=False) is False
     assert should_fuse_region(_desc(seq=300), single_consumer=True, keep=False) is False
     assert (
-        should_fuse_region(legal, single_consumer=True, keep=False, backend="metal")
+        should_fuse_region(long, single_consumer=True, keep=False, backend="metal")
         is False
     )
 
 
 def test_layernorm_policy_selects_large_float32():
-    big = LayerNormRegion(64, 64)
+    big = LayerNormRegion(1024, 128)
     assert should_fuse_region(big, single_consumer=True, keep=False) is True
+    # Below the element threshold, or too narrow even at large element count.
+    assert (
+        should_fuse_region(LayerNormRegion(512, 128), single_consumer=True, keep=False)
+        is False
+    )
+    assert (
+        should_fuse_region(LayerNormRegion(8192, 64), single_consumer=True, keep=False)
+        is False
+    )
     assert (
         should_fuse_region(LayerNormRegion(8, 8), single_consumer=True, keep=False)
         is False
