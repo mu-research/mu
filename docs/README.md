@@ -18,6 +18,8 @@ autograd, and a compiled C backend with zero runtime dependencies.
 - [Lowering IR roadmap](lowering-ir.md) — target IR, staged migration, gates.
 - [Fused-region IR contract](region-ir.md) — Stage 3 descriptor, legality, and
   gates.
+- [Single lowering IR contract](single-ir-contract.md) — proposed migration of
+  composed `Kernel` groups onto the region IR before a second backend.
 - [Duplication audit](duplication-audit.md) — where one decision is implemented
   more than once, which copies are deliberate, and the collapse order.
 - [Performance](performance.md) — workloads, commands, measured numbers, and

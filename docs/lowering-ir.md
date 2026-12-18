@@ -68,7 +68,10 @@ maps the same annotations to threadgroups, shared memory, and matrix units.
 
 - The target is a general IR, not a typed compiler stage per pattern.
   Specializations such as attention are schedules or registered lowerings
-  behind it, with the composed path as the fallback.
+  behind it, with the composed path as the fallback. The proposed
+  [single lowering IR contract](single-ir-contract.md) specifies the migration
+  that folds the existing `Kernel` stages onto the region IR before a second
+  backend; it is proposed 2026-12-18 and not implemented yet.
 - `Stitch` and `FAMILY` remain the semantic graph and the scheduler input.
 - The interpreter remains the correctness oracle; every lowering is
   differential-tested against it.
