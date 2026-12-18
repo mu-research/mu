@@ -117,3 +117,83 @@ def test_backward_rejects_bad_tiles():
         attention_backward_region(1, 1, 10, 4, query_tile=4, key_tile=4)
     with pytest.raises(ValueError, match="query_tile"):
         attention_backward_region(1, 1, 8, 4, query_tile=0, key_tile=4)
+
+
+def _mu_autograd_grads(q_np, k_np, v_np, dout_np, mask_np=None):
+    """Composed mu autograd: run loss = sum(out * dout) and read leaf grads."""
+    from mu.executor.interpreter import Executor
+    from mu.scheduler import Scheduler
+    from mu.stitch import Stitch
+    from mu.tensor.core import Tensor
+
+    q = Tensor(q_np.tolist(), requires_grad=True)
+    k = Tensor(k_np.tolist(), requires_grad=True)
+    v = Tensor(v_np.tolist(), requires_grad=True)
+    scale = 1.0 / math.sqrt(q_np.shape[-1])
+    scores = (q * scale).matmul(k.permute(0, 1, 3, 2))
+    if mask_np is not None:
+        scores = scores + Tensor(mask_np.tolist())
+    out = scores.softmax(dim=3).matmul(v)
+    st = Stitch(out.node)
+    out_data = Executor(st).run_candidates(Scheduler(st).schedule(), backend="c").data
+    loss = (out * Tensor(dout_np.tolist())).sum()
+    loss.backward(backend="c")
+    import numpy as np
+
+    return (
+        np.asarray(q.grad.data, dtype=np.float64).reshape(q_np.shape),
+        np.asarray(k.grad.data, dtype=np.float64).reshape(k_np.shape),
+        np.asarray(v.grad.data, dtype=np.float64).reshape(v_np.shape),
+    ), out_data
+
+
+def test_backward_region_matches_mu_autograd():
+    import numpy as np
+
+    q, k, v, dout = _make(1, 8, 4, seed=7)
+    q_np = q.astype(np.float32)
+    k_np = k.astype(np.float32)
+    v_np = v.astype(np.float32)
+    dout_np = dout.astype(np.float32)
+    q4, k4, v4, d4 = (a.reshape(1, 1, 8, 4) for a in (q_np, k_np, v_np, dout_np))
+    (mq, mk, mv), out = _mu_autograd_grads(q4, k4, v4, d4)
+    out_f32 = np.asarray(out, dtype=np.float32).reshape(q_np.shape)
+    region = attention_backward_region(1, 1, 8, 4, query_tile=4, key_tile=4)
+    got, _ = _run(
+        region,
+        q=q_np.reshape(-1).tolist(),
+        k=k_np.reshape(-1).tolist(),
+        v=v_np.reshape(-1).tolist(),
+        dout=dout_np.reshape(-1).tolist(),
+        o=out_f32.reshape(-1).tolist(),
+    )
+    for name, want in (("dq", mq), ("dk", mk), ("dv", mv)):
+        assert np.allclose(got[name], want.reshape(-1), rtol=1e-4, atol=1e-5)
+
+
+def test_backward_region_matches_mu_autograd_causal():
+    import numpy as np
+
+    q, k, v, dout = _make(1, 8, 4, seed=8)
+    mask_np = np.triu(np.full((8, 8), -np.inf, dtype=np.float32), 1)
+    q_np = q.astype(np.float32)
+    k_np = k.astype(np.float32)
+    v_np = v.astype(np.float32)
+    dout_np = dout.astype(np.float32)
+    q4, k4, v4, d4 = (a.reshape(1, 1, 8, 4) for a in (q_np, k_np, v_np, dout_np))
+    (mq, mk, mv), out = _mu_autograd_grads(q4, k4, v4, d4, mask_np.reshape(1, 1, 8, 8))
+    out_f32 = np.asarray(out, dtype=np.float32).reshape(q_np.shape)
+    region = attention_backward_region(
+        1, 1, 8, 4, query_tile=4, key_tile=4, mask=MaskSpec("causal")
+    )
+    got, _ = _run(
+        region,
+        q=q_np.reshape(-1).tolist(),
+        k=k_np.reshape(-1).tolist(),
+        v=v_np.reshape(-1).tolist(),
+        dout=dout_np.reshape(-1).tolist(),
+        o=out_f32.reshape(-1).tolist(),
+        mask=mask_np.reshape(-1).tolist(),
+    )
+    for name, want in (("dq", mq), ("dk", mk), ("dv", mv)):
+        assert np.allclose(got[name], want.reshape(-1), rtol=1e-4, atol=1e-5)

@@ -79,7 +79,49 @@ IR nodes. The CPU backend treats every buffer as `global` and every kind as
 serial; a GPU backend maps `parallel`/`tile` to threadgroups and `scratchpad` to
 shared memory. No thread, pointer, or hardware intrinsic types appear in the IR.
 
+## Backward seam (3B)
+
+Status: proposed 2026-12-18; the region builder and its differential tests are
+in place, the group-level VJP wiring is next.
+
+**Goal.** When a forward attention chain runs as a region, replace the per-op
+VJPs of that chain with one fused backward region (`attention_backward_region`)
+computing `dq`, `dk`, `dv` without materializing an S×S tensor.
+
+**Seam.** `grad_expressions` keeps building VJP graphs as today. When the
+backward walk reaches the terminal of a matched forward attention region, the
+chain's ordinary VJPs are skipped and one fused backward is attached instead:
+inputs are the boundary nodes (`q`, `k`, `v`, optional additive mask, the
+forward output), plus the incoming gradient `dO`; outputs are gradients for
+`q`, `k`, `v` that accumulate into the normal `grads` map. The semantic
+`Op`/`FAMILY` vocabulary and the forward graph do not change, and there is no
+typed `Attention` stage — the backward region is a seam in autograd, not a new
+op taxonomy.
+
+**Fallbacks.** Compose the ordinary VJP graph when the mask requires grad, the
+dtype is not float32, `seq` is not tile-divisible, the forward chain was not
+selected as a region, or the policy rejects. A fused backward is never swapped
+in at runtime after selection.
+
+**Runtime.** The backward region has three outputs (`dq`, `dk`, `dv`), so the
+region compile/route path needs multi-output support: allocate the output
+buffers and pass outputs then inputs in the emitter's buffer order, reusing
+`CompiledKernel`/`CompileSession`, with session kind still `kernel` and
+capture/replay recording the region call like the forward region.
+
+**Numeric contract.** Standard softmax VJP using the saved forward output `O`
+and `dO`; `D_i = dot(dO_i, O_i)` replaces the full-key row sum. No S×S
+scratch; scratch is Br×Bc tiles plus per-row stats. Tolerances are recorded
+for long sequences; short sequences match the analytic reference and
+composed autograd within the tested tolerance.
+
+**Gates.** Gradients match the composed attention backward and gradcheck;
+training peak live bytes and step time are measured at S=256/512/1024 against
+the composed path; `zero` interpreter fallback where it was zero; unsupported
+patterns stay on the composed path.
+
 ## Evidence
+
 
 From [Performance](performance.md#stage-30-attention-baseline-and-fused-probe),
 all measured on the development host:
