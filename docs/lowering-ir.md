@@ -127,7 +127,9 @@ warm min of 3: launches 5 -> 1, tracked peak live 32.06 -> 4.00 MiB and time
 (1.46-1.57x faster; top-level parallel axis threaded with GCD on macOS, Matmul
 stage uses 4-wide j-block accumulators). Capture/replay records region calls and
 their view copies. Fused LayerNorm is also wired (4 -> 1 launches, 1.29x/1.72x
-faster at 512x32 and 1024x64). 649 tests pass.
+faster at 512x32 and 1024x64). 3B's backward region builder matches analytic
+gradients for none/additive/causal masks (not wired into autograd yet). 657
+tests pass.
 
 Remaining work is Stages 3A-4: tiled/vectorized region matmul and fused
 backward, then dynamic shapes.

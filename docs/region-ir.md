@@ -9,7 +9,11 @@ stage uses 4-wide j-block accumulators with hoisted base indices; tiles and
 scratchpad are honored by the IR but not yet used for blocking. Attention time
 is now below composed (1.46-1.57x on the reference shapes) along with memory
 and launches. Capture/replay records region calls and their view copies and
-replays them through `CompiledKernel.run_into`; no GPU work has started. This page is the public contract for the lowering layer that
+replays them through `CompiledKernel.run_into`. The 3B attention backward
+region builder exists (`attention_backward_region`: dq/dk/dv from q/k/v/dout and
+the forward output, tiled softmax recompute, no S x S scratch) and matches
+analytic gradients, but is not wired into autograd yet; no GPU work has
+started. This page is the public contract for the lowering layer that
 [the roadmap](lowering-ir.md) calls Stage 3. It follows
 [the contract template](design-contract-template.md).
 

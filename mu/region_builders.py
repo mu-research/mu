@@ -29,7 +29,7 @@ from mu.region_ir import (
 )
 from mu.stitch import Op
 
-__all__ = ["attention_region", "layernorm_region"]
+__all__ = ["attention_backward_region", "attention_region", "layernorm_region"]
 
 
 def _global(name: str, shape: tuple[int, ...], dtype: Any) -> Buffer:
@@ -467,3 +467,456 @@ def attention_region(
         ),
     )
     return Region("attention", buffers=tuple(buffers), scratch=scratch, body=body)
+
+
+def _valid_tiles(seq: int, query_tile: int, key_tile: int) -> None:
+    for name, value in (
+        ("seq", seq),
+        ("query_tile", query_tile),
+        ("key_tile", key_tile),
+    ):
+        _positive_int(name, value)
+    if seq % query_tile or seq % key_tile:
+        raise ValueError(
+            f"seq {seq} must be divisible by query_tile {query_tile} "
+            f"and key_tile {key_tile}"
+        )
+
+
+def attention_backward_region(
+    batch: int,
+    heads: int,
+    seq: int,
+    head_dim: int,
+    *,
+    query_tile: int,
+    key_tile: int,
+    mask: MaskSpec | None = None,
+    scale: float | None = None,
+    dtype: Any = dtypes.float32,
+    acc_dtype: Any = dtypes.float32,
+    stat_dtype: Any = dtypes.float32,
+) -> Region:
+    """Build one fused backward region for the attention core.
+
+    Given q, k, v, dout and an optional additive mask, computes dq, dk, dv with
+    tiled online softmax statistics recomputed inside the region: no S x S
+    buffer is materialized. Pass 1 computes per-row max/normalizer over key
+    blocks; pass 2 recomputes scores per (query, key) tile, forms P and dP,
+    applies the softmax VJP, and accumulates dQ/dK/dV with matmul stages.
+    ``buffers[:3]`` are the outputs (dq, dk, dv).
+    """
+    _positive_int("batch", batch)
+    _positive_int("heads", heads)
+    _positive_int("seq", seq)
+    _positive_int("head_dim", head_dim)
+    _valid_tiles(seq, query_tile, key_tile)
+    mask_spec = MaskSpec() if mask is None else mask
+    if mask_spec.kind not in ("none", "additive", "causal"):
+        raise ValueError(f"unsupported mask kind {mask_spec.kind!r}")
+    bh, br, bc, d = batch * heads, query_tile, key_tile, head_dim
+    s_stride = seq * d
+    shape = (bh, seq, d)
+    q = _global("q", shape, dtype)
+    k = _global("k", shape, dtype)
+    v = _global("v", shape, dtype)
+    dout = _global("dout", shape, dtype)
+    o = _global("o", shape, dtype)
+    dq = _global("dq", shape, dtype)
+    dk = _global("dk", shape, dtype)
+    dv = _global("dv", shape, dtype)
+    buffers: list[Buffer] = [dq, dk, dv, q, k, v, dout, o]
+    mask_buf = None
+    if mask_spec.kind != "none":
+        mask_buf = _global("mask", (seq, seq), dtype)
+        buffers.append(mask_buf)
+    score = _scratch("score", (br, bc), dtype)
+    dp = _scratch("dp", (br, bc), dtype)
+    ds = _scratch("ds", (br, bc), dtype)
+    mstat = _scratch("mstat", (br,), stat_dtype)
+    lstat = _scratch("lstat", (br,), stat_dtype)
+    pair = _scratch("pair", (2,), stat_dtype)
+    drow = _scratch("drow", (br,), stat_dtype)
+    scratch = (score, dp, ds, mstat, lstat, pair, drow)
+
+    def ix(*terms: tuple[str, int], offset: int = 0) -> Index:
+        return Index(tuple(terms), offset)
+
+    scale_value = 1.0 / math.sqrt(d) if scale is None else float(scale)
+    scale_c = Const(scale_value, dtype)
+    zero = Const(0.0, dtype)
+    zero_stat = Const(0.0, stat_dtype)
+    neg_big = Const(-1e30, stat_dtype)
+
+    def scale_mask(mi: str, mj: str, j_axis: str) -> For:
+        base = Load(score, ix((mi, bc), (mj, 1)))
+        val: Any = Elem(Op.MUL, (base, scale_c), dtype)
+        if mask_buf is not None:
+            mval = Load(
+                mask_buf,
+                ix(("i0", br * seq), (mi, seq), (j_axis, bc), (mj, 1)),
+            )
+            val = Elem(Op.ADD, (val, mval), dtype)
+        return For(
+            Axis(mi, br),
+            (
+                For(
+                    Axis(mj, bc),
+                    (Store(score, ix((mi, bc), (mj, 1)), val),),
+                ),
+            ),
+        )
+
+    qk_args = dict(
+        a=q,
+        b=k,
+        c=score,
+        m=br,
+        n=bc,
+        k=d,
+        a_index=ix(("bh", s_stride), ("i0", br * d)),
+        c_index=Index(),
+        a_strides=(d, 1),
+        b_strides=(1, d),
+        c_strides=(bc, 1),
+        acc_dtype=acc_dtype,
+    )
+    qk1 = Matmul(b_index=ix(("bh", s_stride), ("j1", bc * d)), **qk_args)
+    qk2 = Matmul(b_index=ix(("bh", s_stride), ("j2", bc * d)), **qk_args)
+
+    def zero_score(zi: str, zj: str) -> For:
+        return For(
+            Axis(zi, br),
+            (For(Axis(zj, bc), (Store(score, ix((zi, bc), (zj, 1)), zero),)),),
+        )
+
+    pass1_row = For(
+        Axis("rr1", br),
+        (
+            Reduce(
+                "bm1",
+                Op.MAX,
+                Axis("rmx1", bc, kind="reduction"),
+                Load(score, ix(("rr1", bc), ("rmx1", 1))),
+                stat_dtype,
+                stat_dtype,
+            ),
+            Store(pair, Index(), Load(mstat, ix(("rr1", 1)))),
+            Store(pair, Index(offset=1), Ref("bm1")),
+            Reduce(
+                "mnew1",
+                Op.MAX,
+                Axis("rm1", 2, kind="reduction"),
+                Load(pair, ix(("rm1", 1))),
+                stat_dtype,
+                stat_dtype,
+            ),
+            Let(
+                "corr1",
+                Elem(
+                    Op.EXP,
+                    (
+                        Elem(
+                            Op.SUB,
+                            (Load(mstat, ix(("rr1", 1))), Ref("mnew1")),
+                            stat_dtype,
+                        ),
+                    ),
+                    stat_dtype,
+                ),
+            ),
+            Store(mstat, ix(("rr1", 1)), Ref("mnew1")),
+            For(
+                Axis("pj1", bc),
+                (
+                    Store(
+                        score,
+                        ix(("rr1", bc), ("pj1", 1)),
+                        Elem(
+                            Op.EXP,
+                            (
+                                Elem(
+                                    Op.SUB,
+                                    (
+                                        Load(score, ix(("rr1", bc), ("pj1", 1))),
+                                        Ref("mnew1"),
+                                    ),
+                                    dtype,
+                                ),
+                            ),
+                            dtype,
+                        ),
+                    ),
+                ),
+            ),
+            Reduce(
+                "psum1",
+                Op.SUM,
+                Axis("ps1", bc, kind="reduction"),
+                Load(score, ix(("rr1", bc), ("ps1", 1))),
+                stat_dtype,
+                stat_dtype,
+            ),
+            Store(
+                lstat,
+                ix(("rr1", 1)),
+                Elem(
+                    Op.ADD,
+                    (
+                        Elem(
+                            Op.MUL,
+                            (Load(lstat, ix(("rr1", 1))), Ref("corr1")),
+                            stat_dtype,
+                        ),
+                        Ref("psum1"),
+                    ),
+                    stat_dtype,
+                ),
+            ),
+        ),
+    )
+    pass1 = For(
+        Axis("j1", seq // bc),
+        (zero_score("zs1i", "zs1j"), qk1, scale_mask("sm1i", "sm1j", "j1"), pass1_row),
+    )
+
+    init_l = For(Axis("zl1", br), (Store(lstat, ix(("zl1", 1)), zero_stat),))
+    init_m = For(Axis("zm1", br), (Store(mstat, ix(("zm1", 1)), neg_big),))
+
+    p_norm = For(
+        Axis("pi2", br),
+        (
+            For(
+                Axis("pj2", bc),
+                (
+                    Store(
+                        score,
+                        ix(("pi2", bc), ("pj2", 1)),
+                        Elem(
+                            Op.DIV,
+                            (
+                                Elem(
+                                    Op.EXP,
+                                    (
+                                        Elem(
+                                            Op.SUB,
+                                            (
+                                                Load(
+                                                    score,
+                                                    ix(("pi2", bc), ("pj2", 1)),
+                                                ),
+                                                Load(mstat, ix(("pi2", 1))),
+                                            ),
+                                            dtype,
+                                        ),
+                                    ),
+                                    dtype,
+                                ),
+                                Load(lstat, ix(("pi2", 1))),
+                            ),
+                            dtype,
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    )
+
+    zero_dp = For(
+        Axis("zdi", br),
+        (For(Axis("zdj", bc), (Store(dp, ix(("zdi", bc), ("zdj", 1)), zero),)),),
+    )
+    dp_mm = Matmul(
+        a=dout,
+        b=v,
+        c=dp,
+        m=br,
+        n=bc,
+        k=d,
+        a_index=ix(("bh", s_stride), ("i0", br * d)),
+        b_index=ix(("bh", s_stride), ("j2", bc * d)),
+        c_index=Index(),
+        a_strides=(d, 1),
+        b_strides=(1, d),
+        c_strides=(bc, 1),
+        acc_dtype=acc_dtype,
+    )
+    drow_loop = For(
+        Axis("dr0", br),
+        (
+            Reduce(
+                "drow_acc",
+                Op.SUM,
+                Axis("rdim", d, kind="reduction"),
+                Elem(
+                    Op.MUL,
+                    (
+                        Load(
+                            dout,
+                            ix(
+                                ("bh", s_stride),
+                                ("i0", br * d),
+                                ("dr0", d),
+                                ("rdim", 1),
+                            ),
+                        ),
+                        Load(
+                            o,
+                            ix(
+                                ("bh", s_stride),
+                                ("i0", br * d),
+                                ("dr0", d),
+                                ("rdim", 1),
+                            ),
+                        ),
+                    ),
+                    stat_dtype,
+                ),
+                stat_dtype,
+                stat_dtype,
+            ),
+            Store(drow, ix(("dr0", 1)), Ref("drow_acc")),
+        ),
+    )
+    ds_loop = For(
+        Axis("dr2", br),
+        (
+            For(
+                Axis("dj2", bc),
+                (
+                    Store(
+                        ds,
+                        ix(("dr2", bc), ("dj2", 1)),
+                        Elem(
+                            Op.MUL,
+                            (
+                                Elem(
+                                    Op.MUL,
+                                    (
+                                        Load(score, ix(("dr2", bc), ("dj2", 1))),
+                                        Elem(
+                                            Op.SUB,
+                                            (
+                                                Load(
+                                                    dp,
+                                                    ix(("dr2", bc), ("dj2", 1)),
+                                                ),
+                                                Load(drow, ix(("dr2", 1))),
+                                            ),
+                                            dtype,
+                                        ),
+                                    ),
+                                    dtype,
+                                ),
+                                scale_c,
+                            ),
+                            dtype,
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    )
+    dq_mm = Matmul(
+        a=ds,
+        b=k,
+        c=dq,
+        m=br,
+        n=d,
+        k=bc,
+        a_index=Index(),
+        b_index=ix(("bh", s_stride), ("j2", bc * d)),
+        c_index=ix(("bh", s_stride), ("i0", br * d)),
+        a_strides=(bc, 1),
+        b_strides=(d, 1),
+        c_strides=(d, 1),
+        acc_dtype=acc_dtype,
+    )
+    dv_mm = Matmul(
+        a=score,
+        b=dout,
+        c=dv,
+        m=bc,
+        n=d,
+        k=br,
+        a_index=Index(),
+        b_index=ix(("bh", s_stride), ("i0", br * d)),
+        c_index=ix(("bh", s_stride), ("j2", bc * d)),
+        a_strides=(1, bc),
+        b_strides=(d, 1),
+        c_strides=(d, 1),
+        acc_dtype=acc_dtype,
+    )
+    dk_mm = Matmul(
+        a=ds,
+        b=q,
+        c=dk,
+        m=bc,
+        n=d,
+        k=br,
+        a_index=Index(),
+        b_index=ix(("bh", s_stride), ("i0", br * d)),
+        c_index=ix(("bh", s_stride), ("j2", bc * d)),
+        a_strides=(1, bc),
+        b_strides=(d, 1),
+        c_strides=(d, 1),
+        acc_dtype=acc_dtype,
+    )
+    zero_dq_tile = For(
+        Axis("zqi", br),
+        (
+            For(
+                Axis("zqj", d),
+                (
+                    Store(
+                        dq,
+                        ix(
+                            ("bh", s_stride),
+                            ("i0", br * d),
+                            ("zqi", d),
+                            ("zqj", 1),
+                        ),
+                        zero,
+                    ),
+                ),
+            ),
+        ),
+    )
+    pass2 = For(
+        Axis("j2", seq // bc),
+        (
+            zero_score("zs2i", "zs2j"),
+            qk2,
+            scale_mask("sm2i", "sm2j", "j2"),
+            p_norm,
+            zero_dp,
+            dp_mm,
+            ds_loop,
+            dq_mm,
+            dv_mm,
+            dk_mm,
+        ),
+    )
+    zero_head = For(
+        Axis("zz", seq * d),
+        (
+            Store(dq, ix(("bh", s_stride), ("zz", 1)), zero),
+            Store(dk, ix(("bh", s_stride), ("zz", 1)), zero),
+            Store(dv, ix(("bh", s_stride), ("zz", 1)), zero),
+        ),
+    )
+    body = (
+        For(
+            Axis("bh", bh, kind="parallel"),
+            (
+                zero_head,
+                For(
+                    Axis("i0", seq // br, kind="parallel"),
+                    (zero_dq_tile, init_l, init_m, pass1, drow_loop, pass2),
+                ),
+            ),
+        ),
+    )
+    return Region(
+        "attention_backward", buffers=tuple(buffers), scratch=scratch, body=body
+    )
