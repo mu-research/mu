@@ -16,11 +16,16 @@ quote them, or record their paths in tracked files.
 
 The reference workload is decided: training-first, with a batch-1 edge sanity
 check (method in `docs/performance.md`). The strategic gate is decided:
-long road — a trainable transformer / SLM, components first on CPU, then a
-GPU backend. Do not start GPU work unless the user explicitly asks. Before work that depends on the compile
-strategy or device backends, check the current constraints (CPU-only
-`device/cpu.py`, system `cc`) and ask — those decisions are still open. See
-`docs/architecture.md` for the device seam.
+long road — a trainable transformer / SLM, components first on CPU, then Apple
+Silicon Metal as the intended second backend (scope approved 2026-12-18).
+Approved order: 3.5a-1 (CPU-local region Matmul schedule) -> 3.5a-2 (legacy
+groups on the region IR) -> 3.5b -> 3.5c (delete the Kernel lowering) -> thin
+static-shape Metal spike on the Region IR -> Stage 4 (symbolic shapes + KV
+cache designed across CPU and Metal). Do not start Metal code before the spike
+stage; before work that depends on the compile strategy or device backends,
+check current constraints (`device/cpu.py`, system `cc`) and the written
+contracts. See `docs/single-ir-contract.md` and `docs/architecture.md` for the
+seam.
 
 If docs conflict: `README.md` states what exists; `docs/architecture.md`
 explains why.

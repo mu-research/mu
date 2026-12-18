@@ -1,8 +1,10 @@
 # Lowering IR roadmap
 
-Status: **decision recorded 2026-11-08. Stages 0-2.5 are implemented; Stages
-3-4 remain.** Each stage is gated on a named workload and a measured number,
-in that order.
+Status: **decision recorded 2026-11-08. Stages 0-3C are implemented; the
+single-IR migration (3.5) is accepted and starts at 3.5a-1. Apple Silicon Metal
+is the approved second backend, with a thin static-shape spike after 3.5c and
+before Stage 4.** Each stage is gated on a named workload and a measured
+number, in that order.
 
 This page records the target lowering design, why it is the right target for a
 production framework, and the order the current per-kind lowering is replaced.
@@ -68,10 +70,11 @@ maps the same annotations to threadgroups, shared memory, and matrix units.
 
 - The target is a general IR, not a typed compiler stage per pattern.
   Specializations such as attention are schedules or registered lowerings
-  behind it, with the composed path as the fallback. The proposed
+  behind it, with the composed path as the fallback. The accepted
   [single lowering IR contract](single-ir-contract.md) specifies the migration
-  that folds the existing `Kernel` stages onto the region IR before a second
-  backend; it is proposed 2026-12-18 and not implemented yet.
+  that folds the existing `Kernel` stages onto the region IR before Metal; it
+  was accepted 2026-12-18 (items 1-4a; Metal approved as second backend) and
+  implementation starts with 3.5a-1.
 - `Stitch` and `FAMILY` remain the semantic graph and the scheduler input.
 - The interpreter remains the correctness oracle; every lowering is
   differential-tested against it.
@@ -146,11 +149,20 @@ slower but uses 8-64x less memory at those sizes. LayerNorm requires
 `cols >= 128` and `rows * cols >= 131072` (region wins 1.06-1.80x there).
 Recorded in `performance.md`. Multi-output region capture is refused with
 `UnsupportedKernel` for now, so `CompiledStep` stays on the composed backward
-path, and the composed path remains the oracle and fallback. 678 tests pass;
-the S=4096 composed baseline still needs a host with >29 GiB of memory.
+path, and the composed path remains the oracle and fallback. 678 tests pass.
+The 24 GiB development host cannot measure the predicted ~29.27 GiB composed
+S=4096 training baseline; that point is recorded as predicted/unmeasured with
+the measured S=256-2048 curve and fitted scaling as evidence (do not chase it
+with swap), pending a larger-memory host.
 
-Remaining work is the Stage 3 S=4096 gate measurement, tiled/vectorized region
-matmul, and Stage 4 dynamic shapes.
+Approved sequence from 2026-12-18: **3.5a-1** (CPU-local region Matmul schedule
+and isolated attention measurement) -> **3.5a-2** (legacy group builders on the
+region IR) -> **3.5b** (route composed groups through the region lowering) ->
+**3.5c** (delete the Kernel lowering and second backend surface) -> thin
+static-shape **Metal spike on the Region IR** (proving the IR lowers twice and
+shaping async buffer/program abstractions before symbolic shapes) -> **Stage 4**
+(symbolic shapes + KV cache designed across CPU and Metal). No Metal code is
+written before the spike stage.
 
 ## Carried-over debts and the IR contract
 
@@ -411,16 +423,49 @@ still fall back. A forward-only checkpoint is not Stage 3 completion.
 training, measured against the composed path (scores alone are 256 MiB and
 4 GiB at batch 8, 8 heads, float32). Stage 3 completes only when the fused
 backward gate passes; this is the memory number that justifies the stage.
+Measured on the 24 GiB host through S=2048 (6.0-45.2x lower peak, training time
+crossover at S=2048); the ~29 GiB composed S=4096 training baseline is
+predicted/unmeasured on this host and is not chased with swap — it needs a
+larger-memory host.
+
+### Stage 3.5: single lowering IR (accepted 2026-12-18)
+
+The contract is [the single lowering IR contract](single-ir-contract.md).
+Goal: fold the legacy `Kernel` stages onto the region IR so each backend has
+one lowering surface; C-local schedule first, no speculative cross-backend
+schedule descriptor. Slices:
+
+1. **3.5a-1** — CPU-local region `Matmul` schedule (cache tiling + threaded
+   work mapping including nested `parallel` axes); measure attention
+   forward/training in isolation.
+2. **3.5a-2** — region builders for legacy elementwise/reduce/matmul/write/copy
+   groups, prologue/epilogue expressions, multi-output/`keep`; no switch.
+3. **3.5b** — route composed groups through the region lowering under A/B.
+4. **3.5c** — delete the `Kernel` lowering and legacy backend protocol/session
+   surface; one lowering/runner remains.
+
+**Gate:** numeric parity (bit-identical for order-preserving schedules; tight
+rtol/atol vs the float64/interpreter oracle for named order-changing
+variants), unchanged or better named-workload numbers and compiled coverage,
+and one backend lowering entry. No Metal code in 3.5.
+
+### Metal second-backend spike (approved 2026-12-18)
+
+After 3.5c and before Stage 4, a thin static-shape Apple Silicon Metal lowering
+on the Region IR (at least elementwise + matmul + one fused region) proves the
+IR lowers twice and forces `Buffer`/memory-space/`Program.replay` abstractions to
+face async command buffers before Stage 4. No Metal code starts before 3.5c.
 
 ### Stage 4: symbolic and dynamic shapes
 
-**Goal:** incremental decode without recompiling per step.
+**Goal:** incremental decode without recompiling per step, designed across CPU
+and Metal (so async buffers/command buffers are not retrofitted).
 
 - Support symbolic dimensions through the iteration IR and kernel cache key.
 - Carry a KV cache with an appending sequence dimension.
 
-**Acceptance:** cached decode matches recompute bit-for-bit; the kernel cache
-does not grow per decode step.
+**Acceptance:** cached decode matches recompute within the recorded oracle
+tolerance; the kernel cache does not grow per decode step.
 
 **Gate:** decode launches and compile count per generated token on a named
 generation workload.
@@ -436,7 +481,7 @@ Stage order is fixed, but each stage matters when a workload pulls it:
 | Attention score memory dominates at long sequence | Stage 3 |
 | bf16 or mixed precision is requested | cast kind, explicit dtype promotion |
 | KV-cache decode becomes a named workload | Stage 4 |
-| A second backend is requested | prove the IR lowers twice before adding scaffolding |
+| Second backend (Apple Silicon Metal approved 2026-12-18) | prove the IR lowers twice: thin static-shape Metal spike after 3.5c, before Stage 4 |
 | Dozens of distinct structural gaps appear | revisit the granularity of the IR |
 
 ## Non-goals

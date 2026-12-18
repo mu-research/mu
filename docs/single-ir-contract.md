@@ -2,8 +2,10 @@
 
 ## Status
 
-Proposed 2026-12-18. Not implemented; no code starts until this contract is
-reviewed and accepted. Follows
+Accepted 2026-12-18 after review (items 1-4a approved; Apple Silicon Metal
+approved as the intended second backend, with a thin static-shape spike on the
+region IR after 3.5c and before Stage 4). Not implemented yet; implementation
+starts with **3.5a-1** (CPU-local region Matmul schedule). Follows
 [the contract template](design-contract-template.md).
 
 ## Problem
@@ -95,8 +97,12 @@ stops having its own kernel language on the backend side.
     optional per-element epilogue expression evaluated on the accumulator
     before the single store; both are ordinary `Elem` trees over the same loop
     axes.
-  - loop/matmul schedule choices (tiles, thread count, generic vs tuned) are a
-    schedule descriptor on the region program, not a second IR.
+  - the `Region` IR itself stays declarative (axis kind/tile, buffer address
+    space). Schedule choices (tiles, thread count, generic vs tuned) are
+    **C-backend-local** for now, in the C region lowering/tuner; no shared
+    cross-backend schedule descriptor is built while only one lowering exists.
+    A shared schedule abstraction is promoted only after a second lowering
+    exists and proves which annotations both targets need.
   - copy/view materialization is a region program (one input, one contiguous
     output, strided loads) lowered by the same region entry point.
 - The backend protocol exposes one lowering/plan surface for regions (with
@@ -144,7 +150,9 @@ stops having its own kernel language on the backend side.
 - **Plan/compile:** one plan kind and one source path; planner and executor
   classify groups through the same route.
 - **Schedule/selection:** `should_fuse_region` remains the one selection seam;
-  `Kernel`-style generic vs tuned matmul is a schedule variant of `Region`.
+  the C backend's generic-vs-tuned matmul and loop threading live inside its
+  region lowering/tuner and are not duplicated per pattern or builder. Any
+  shared schedule descriptor waits for the second lowering.
 
 ## Deletion rule
 
@@ -167,9 +175,24 @@ No performance claim without a before/after number on a named workload.
 - **Numeric parity:** differential tests against the interpreter for every
   legacy group form, including broadcast, dtypes, batched/transposed matmul,
   prologue/epilogue, reduction axes/epilogue, write, copy views, `keep` and
-  multi-output. C region outputs match the current `Kernel` outputs bit-for-bit
-  where the schedule order is preserved; any signed-off tolerance is recorded
-  with the reason.
+  multi-output.
+  - Schedules that only reorder tile traversal or split rows while preserving
+    per-output `k` accumulation order stay **bit-identical** to serial; this is
+    a strict bug/race detector and the existing `test_stage2_lowering.py` /
+    `test_matmul_threads.py` checks stay.
+  - A named schedule variant that intentionally changes floating-point
+    evaluation order (SIMD `k`-reduction, FMA contraction, later Metal) is
+    gated by tight `rtol`/`atol` against the float64/interpreter oracle, with
+    the tolerance and worst observed error recorded. It does not weaken the
+    bit-identical tests for order-preserving schedules.
+  - Cross-backend comparisons use the oracle tolerance, never bit-identity to a
+    CPU generic loop.
+- **S=4096 gate on this host:** the 24 GiB development host cannot run the
+  predicted ~29.27 GiB composed training baseline; do not chase it with swap.
+  The measured S=256-2048 peak curve (6.0-45.2x lower), the fitted composed
+  quadratic law, and linear fused scaling are recorded as the evidence;
+  S=4096 stays marked predicted/unmeasured on this host until a larger-memory
+  host measures it.
 - **Behavior/coverage:** full suite green; `tests/test_compilation_coverage.py`
   still reports zero interpreter groups where it did; architecture and backend
   seam tests stay green (updated only to the one-IR protocol).
@@ -185,33 +208,53 @@ No performance claim without a before/after number on a named workload.
 
 ## Stages
 
-1. **3.5a — Region expressiveness (no behavior switch).** Add the generic
-   `Matmul` operand/epilogue expressions and schedule descriptor, region
-   builders for every legacy group form (elementwise, reduce, write, matmul,
-   copy), and multi-output/`keep` support. Differential tests against the
-   interpreter and against the current C `Kernel` source outputs; no default
-   path changes yet. Gate: full suite green; all existing group forms build as
-   regions; launches/time unchanged because nothing is switched.
-2. **3.5b — Route composed groups through the region lowering (A/B).** Build a
+1. **3.5a-1 — CPU-local region `Matmul` schedule (performance only).** Fix the
+   C region `Matmul` lowering to use cache tiling and threaded work mapping
+   (including nested `parallel` axes / tile work, not only the top-level axis),
+   with the schedule kept C-backend-local in the tuner/emitter. Measure the
+   attention forward and training speedup in isolation against the recorded
+   Stage 3C numbers at S=256/1024/2048, and keep order-preserving schedules
+   bit-identical (tolerance gate only for a named order-changing variant).
+   Gate: full suite green; attention forward/training time improved or
+   unchanged, launches/peak/no numeric drift within the recorded contract;
+   record before/after in `performance.md`.
+2. **3.5a-2 — Region builders for legacy groups (no behavior switch).** Add
+   generic `Matmul` operand/epilogue expressions, region builders for every
+   legacy group form (elementwise, reduction, matmul, write/PAD, copy),
+   multi-output/`keep` support, and differential tests against the interpreter
+   and the current C `Kernel` outputs. Gate: full suite green; all existing
+   group forms build as regions with launches/time unchanged because nothing is
+   switched.
+3. **3.5b — Route composed groups through the region lowering (A/B).** Build a
    composed group's region program in the scheduler/executor route, plan it in
    the session, execute it through the region runner, and capture it through the
    unified call shape. Keep the `Kernel` lowering only as the A/B reference
    during this stage. Gate: same suite + coverage; named-workload numbers
-   unchanged or better; bit-identical (or signed-off tolerance) outputs;
+   unchanged or better; order-preserving outputs bit-identical (named
+   order-changing variants tolerance-checked against the oracle);
    capture/replay and session plan-source identity hold.
-3. **3.5c — Delete the second IR and backend surface.** Remove `Kernel` lowering
+4. **3.5c — Delete the second IR and backend surface.** Remove `Kernel` lowering
    and old protocol/session methods and update docs (`architecture`,
    `lowering-ir`, `region-ir`, this contract) to one execution IR. Gate:
    suite green with no `Kernel` lowering references in backend/protocol paths;
-   named workloads unchanged from 3.5b; one-lowering count proven; then a
-   second backend, when requested, implements one region lowering.
+   named workloads unchanged from 3.5b; one-lowering-count proven.
+5. **Metal spike (approved second backend, after 3.5c and before Stage 4).**
+   A thin static-shape Apple Silicon Metal lowering on `Region` IR (at least
+   elementwise + matmul + one fused region) proves the IR/lowering seam twice
+   and forces `Buffer`/memory-space/program-replay abstractions to face async
+   command buffers before Stage 4 symbolic shapes and KV-cache decode are
+   designed.
+6. **Stage 4** designs symbolic dimensions and KV-cache decode once across CPU
+   and Metal rather than retrofitting async buffers later.
 
-No stage starts before the previous stage's gate is green.
+No stage starts before the previous stage's gate is green. No Metal code is
+written during 3.5a-c.
 
 ## Non-goals
 
 - No new fused patterns, mask kinds, ops, or model features.
-- No GPU work and no second-backend scaffolding in this migration.
+- No GPU/Metal code or second-backend scaffolding in the 3.5 migration itself;
+  the thin Metal spike is the separate approved stage after 3.5c.
 - No symbolic/dynamic shapes (Stage 4).
 - No replacement of the interpreter oracle, the composed semantic path, or
   `Tensor.softmax`.
@@ -229,7 +272,11 @@ No stage starts before the previous stage's gate is green.
   deletion rule applies.
 - The C backend's schedule and threading choices stay backend-internal; the
   contract unifies the IR and protocol, not the schedule policy of every
-  target.
+  target. A shared schedule descriptor is deliberately deferred until the
+  Metal lowering shows what both need.
+- The 24 GiB host cannot measure the ~29 GiB composed S=4096 training
+  baseline; that point is recorded as predicted/unmeasured with the measured
+  S=2048 crossover as evidence until a larger host is available.
 - Multi-output capture may be delivered in 3.5a/b; until then its explicit
   `UnsupportedKernel` refusal stays and callers use the composed path.
 - The migration is one-time plumbing; it intentionally does not promise new
