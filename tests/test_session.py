@@ -11,9 +11,12 @@ import pytest
 
 from mu.backends import NeedsTuning
 from mu.backends.c import plan as c_plan
+from mu.backends.c import runtime as c_runtime
 from mu.backends.c import tune
+from mu.backends.c.region import lower_region
+from mu.region_groups import build_region
 from mu.backends.c.lower import lower
-from mu.executor.interpreter import Executor, ReplayCache
+from mu.executor.interpreter import CompileSession, Executor, ReplayCache
 from mu.executor.plan import Planner
 from mu.kernel_ir import UnsupportedKernel, build_kernel
 from mu.scheduler import Scheduler
@@ -104,16 +107,16 @@ def test_session_replay_stats_unchanged(tmp_path, monkeypatch):
 
 
 def test_session_unsupported_group_falls_back(monkeypatch):
-    orig = c_plan.plan_group
+    orig = c_runtime.plan_region
     calls = {"n": 0}
 
-    def flaky(nodes, terminal, resolve):
+    def flaky(region):
         calls["n"] += 1
         if calls["n"] == 1:
             raise UnsupportedKernel("injected")
-        return orig(nodes, terminal, resolve)
+        return orig(region)
 
-    monkeypatch.setattr(c_plan, "plan_group", flaky)
+    monkeypatch.setattr(c_runtime, "plan_region", flaky)
     (node,) = _mixed()
     (res, ex) = _realize(Stitch(node))
     ref = Executor(Stitch(node)).run()
@@ -124,6 +127,7 @@ def test_session_unsupported_group_falls_back(monkeypatch):
 def test_session_tuning_need_falls_back_to_legacy(monkeypatch):
 
     monkeypatch.setenv("MU_TUNE", "1")
+    monkeypatch.setenv("MU_LEGACY_KERNEL", "1")
     monkeypatch.setattr(tune, "_MATMUL_TUNE_MIN_WORK", 1)
     shape_key = (2, 2, 2, "float", 32)
     tune._TILE_CHOICE_CACHE.pop(shape_key, None)
@@ -149,3 +153,79 @@ def test_session_sum_and_views_covered(tmp_path, monkeypatch):
     assert res.data == pytest.approx([27.0])
     # One mixed ADD+SUM group (the permute is address math, not a kernel).
     assert ex.stats["c_launches"] == 1
+
+
+def test_session_region_plan_source_identity():
+    from mu.executor.routing import GroupKeys, MatmulRoute, route_group
+
+    (node,) = _mixed()
+    stitch = Stitch(node)
+    groups = Scheduler(stitch).schedule()
+    ex = Executor(stitch)
+    values = {}
+    for n in stitch.topo_sort():
+        values[n] = n.value if n.op is Op.CONST else ex._execute_node(n, values)
+    planned = Planner(ex)._plan_values(stitch.topo_sort())
+    plan_resolve = lambda n: ex._resolve_for_kernel(n, planned)  # noqa: E731
+    session = CompileSession()
+    Planner(ex).plan_into(groups, frozenset(), None, session)
+    assert session.plans
+    sources = {plan["source"] for _kind, plan in session.plans.values()}
+    consumers = {}
+    for n in stitch.topo_sort():
+        for inp in n.inputs:
+            consumers.setdefault(inp, []).append(n)
+    expected = set()
+    for candidate in groups:
+        compute = [n for n in candidate.nodes if n.op not in (Op.INPUT, Op.CONST)]
+        route = route_group(compute)
+        terminals = ex._group_terminals(candidate, compute, consumers, frozenset())
+        if isinstance(route, MatmulRoute):
+            finals = [t for t in terminals if t not in route.pro_set]
+            assert len(finals) == 1
+        pos = {n: i for i, n in enumerate(compute)}
+        pos_pro = {n: i for i, n in enumerate(route.prologue)} if route else {}
+        keys = GroupKeys(route, compute, None)
+        for t in terminals:
+            sub, _kind, _key = keys.terminal(t, pos, pos_pro)
+            region = build_region(sub, t, plan_resolve)
+            expected.add(lower_region(region))
+    assert expected <= sources
+
+
+def test_default_region_route_matches_legacy_kernel_ab(tmp_path, monkeypatch):
+    monkeypatch.setenv("MU_KERNEL_CACHE", str(tmp_path))
+
+    def run(legacy):
+        if legacy:
+            monkeypatch.setenv("MU_LEGACY_KERNEL", "1")
+        else:
+            monkeypatch.delenv("MU_LEGACY_KERNEL", raising=False)
+        a = Tensor(
+            [
+                [0.5, -1.0, 2.0, 0.25],
+                [1.5, 0.0, -0.5, 1.0],
+                [-0.25, 0.75, 1.25, -1.5],
+            ]
+        )
+        b = Tensor(
+            [
+                [1.0, 2.0, -1.0],
+                [0.5, -0.5, 2.0],
+                [-0.75, 1.5, 0.25],
+                [2.0, 0.0, -0.5],
+            ]
+        )
+        t = Tensor([[0.25, -0.5, 1.0], [1.0, 0.5, -0.25], [-0.5, 1.5, 0.0]])
+        h = (a * 0.5).matmul(b) + 1.0
+        loss = ((h - t) * (h - t)).sum() / 9.0
+        stitch = Stitch(loss.node)
+        ex = Executor(stitch)
+        out = ex.run_candidates(Scheduler(stitch).schedule(), backend="c")
+        return out.buffer.to_list(), dict(ex.stats), ex.peak_live_bytes
+
+    r_out, r_stats, r_peak = run(False)
+    l_out, l_stats, l_peak = run(True)
+    assert r_out == l_out
+    assert r_stats == l_stats
+    assert r_peak == l_peak

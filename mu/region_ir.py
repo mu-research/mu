@@ -101,14 +101,21 @@ class Axis:
     tile: int | None = None
 
     def __post_init__(self) -> None:
-        _name(self.name, "axis")
-        _positive("axis extent", self.extent)
+        if not isinstance(self.name, str) or not self.name:
+            raise ValueError(f"axis needs a non-empty string name, got {self.name!r}")
+        extent = self.extent
+        if type(extent) is not int or extent <= 0:
+            if isinstance(extent, bool) or not isinstance(extent, int) or extent <= 0:
+                raise ValueError(f"axis extent must be a positive int, got {extent!r}")
         if self.kind not in AXIS_KINDS:
             raise ValueError(
                 f"axis kind must be one of {AXIS_KINDS}, got {self.kind!r}"
             )
-        if self.tile is not None:
-            _positive("axis tile", self.tile)
+        tile = self.tile
+        if tile is not None and (
+            isinstance(tile, bool) or not isinstance(tile, int) or tile <= 0
+        ):
+            raise ValueError(f"axis tile must be a positive int, got {tile!r}")
 
 
 @dataclass(frozen=True)
@@ -123,20 +130,28 @@ class Buffer:
     offset: int = 0
 
     def __post_init__(self) -> None:
-        _name(self.name, "buffer")
+        if not isinstance(self.name, str) or not self.name:
+            raise ValueError(f"buffer needs a non-empty string name, got {self.name!r}")
         if len(self.shape) != len(self.strides):
             raise ValueError("buffer shape and strides ranks differ")
         for dim in self.shape:
-            _non_negative("buffer dim", dim)
+            if isinstance(dim, bool) or not isinstance(dim, int) or dim < 0:
+                raise ValueError(f"buffer dim must be a non-negative int, got {dim!r}")
         for stride in self.strides:
             if isinstance(stride, bool) or not isinstance(stride, int):
                 raise ValueError(f"buffer stride must be an int, got {stride!r}")
-        _dtype(self.dtype)
+        dtype = self.dtype
+        if not (hasattr(dtype, "kind") and hasattr(dtype, "bits")):
+            raise TypeError(f"dtype must be a DType-like object, got {dtype!r}")
         if self.space not in BUFFER_SPACES:
             raise ValueError(
                 f"buffer space must be one of {BUFFER_SPACES}, got {self.space!r}"
             )
-        _non_negative("buffer offset", self.offset)
+        offset = self.offset
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+            raise ValueError(
+                f"buffer offset must be a non-negative int, got {offset!r}"
+            )
 
     @property
     def numel(self) -> int:
@@ -155,7 +170,10 @@ class Index:
 
     def __post_init__(self) -> None:
         for axis, stride in self.terms:
-            _name(axis, "index axis")
+            if not isinstance(axis, str) or not axis:
+                raise ValueError(
+                    f"index axis needs a non-empty string name, got {axis!r}"
+                )
             if isinstance(stride, bool) or not isinstance(stride, int):
                 raise ValueError(f"index stride must be an int, got {stride!r}")
         if isinstance(self.offset, bool) or not isinstance(self.offset, int):
@@ -170,7 +188,9 @@ class Const:
     def __post_init__(self) -> None:
         if isinstance(self.value, bool) or not isinstance(self.value, (int, float)):
             raise TypeError(f"Const value must be int or float, got {self.value!r}")
-        _dtype(self.dtype)
+        dtype = self.dtype
+        if not (hasattr(dtype, "kind") and hasattr(dtype, "bits")):
+            raise TypeError(f"dtype must be a DType-like object, got {dtype!r}")
 
 
 @dataclass(frozen=True)
@@ -186,7 +206,8 @@ class Ref:
     name: str
 
     def __post_init__(self) -> None:
-        _name(self.name, "ref")
+        if not isinstance(self.name, str) or not self.name:
+            raise ValueError(f"ref needs a non-empty string name, got {self.name!r}")
 
 
 @dataclass(frozen=True)
@@ -201,7 +222,9 @@ class Elem:
         arity = 1 if self.op in UNARY_ELEM_OPS else 2
         if len(self.args) != arity:
             raise ValueError(f"{self.op.name} needs {arity} args, got {len(self.args)}")
-        _dtype(self.dtype)
+        dtype = self.dtype
+        if not (hasattr(dtype, "kind") and hasattr(dtype, "bits")):
+            raise TypeError(f"dtype must be a DType-like object, got {dtype!r}")
 
 
 @dataclass(frozen=True)
@@ -210,7 +233,8 @@ class Let:
     value: Const | Load | Ref | Elem
 
     def __post_init__(self) -> None:
-        _name(self.name, "let")
+        if not isinstance(self.name, str) or not self.name:
+            raise ValueError(f"let needs a non-empty string name, got {self.name!r}")
 
 
 @dataclass(frozen=True)
@@ -239,7 +263,10 @@ class Reduce:
     acc_dtype: Any
 
     def __post_init__(self) -> None:
-        _name(self.name, "reduce result")
+        if not isinstance(self.name, str) or not self.name:
+            raise ValueError(
+                f"reduce result needs a non-empty string name, got {self.name!r}"
+            )
         if self.kind not in REDUCE_KINDS:
             raise ValueError(
                 f"reduce kind must be one of {REDUCE_KINDS}, got {self.kind!r}"
@@ -254,8 +281,12 @@ class Reduce:
                 raise ValueError(
                     f"reduce axis must have kind 'reduction', got {ax.kind!r}"
                 )
-        _dtype(self.dtype)
-        _dtype(self.acc_dtype, "acc_dtype")
+        dtype = self.dtype
+        if not (hasattr(dtype, "kind") and hasattr(dtype, "bits")):
+            raise TypeError(f"dtype must be a DType-like object, got {dtype!r}")
+        acc_dtype = self.acc_dtype
+        if not (hasattr(acc_dtype, "kind") and hasattr(acc_dtype, "bits")):
+            raise TypeError(f"acc_dtype must be a DType-like object, got {acc_dtype!r}")
 
 
 @dataclass(frozen=True)
@@ -300,7 +331,8 @@ class Matmul:
 
     def __post_init__(self) -> None:
         for name, value in (("m", self.m), ("n", self.n), ("k", self.k)):
-            _positive(name, value)
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise ValueError(f"{name} must be a positive int, got {value!r}")
         for name, strides in (
             ("a_strides", self.a_strides),
             ("b_strides", self.b_strides),
@@ -311,7 +343,9 @@ class Matmul:
             for stride in strides:
                 if isinstance(stride, bool) or not isinstance(stride, int):
                     raise ValueError(f"{name} entries must be ints, got {stride!r}")
-        _dtype(self.acc_dtype, "acc_dtype")
+        acc_dtype = self.acc_dtype
+        if not (hasattr(acc_dtype, "kind") and hasattr(acc_dtype, "bits")):
+            raise TypeError(f"acc_dtype must be a DType-like object, got {acc_dtype!r}")
         for name, expr in (
             ("a_expr", self.a_expr),
             ("b_expr", self.b_expr),
@@ -344,18 +378,18 @@ class Region:
     n_outputs: int = 1
 
     def __post_init__(self) -> None:
-        _name(self.name, "region")
+        if not isinstance(self.name, str) or not self.name:
+            raise ValueError(f"region needs a non-empty string name, got {self.name!r}")
+        n_outputs = self.n_outputs
         if (
-            isinstance(self.n_outputs, bool)
-            or not isinstance(self.n_outputs, int)
-            or self.n_outputs <= 0
+            isinstance(n_outputs, bool)
+            or not isinstance(n_outputs, int)
+            or n_outputs <= 0
         ):
+            raise ValueError(f"n_outputs must be a positive int, got {n_outputs!r}")
+        if self.buffers and n_outputs > len(self.buffers):
             raise ValueError(
-                f"n_outputs must be a positive int, got {self.n_outputs!r}"
-            )
-        if self.buffers and self.n_outputs > len(self.buffers):
-            raise ValueError(
-                f"n_outputs {self.n_outputs} exceeds {len(self.buffers)} buffers"
+                f"n_outputs {n_outputs} exceeds {len(self.buffers)} buffers"
             )
         seen: set[str] = set()
         for buf in self.buffers:

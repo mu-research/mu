@@ -12,6 +12,7 @@ import math
 from typing import Any
 
 from mu import regions as _regions
+from mu.region_groups import build_region
 from mu.region_match import AttentionMatch, BackwardMatch
 from mu.backends import default_backend
 from mu.dim import is_contiguous, strides_for_shape
@@ -38,7 +39,7 @@ from .program import Call, CopyCall, Program
 from .slots import assign_from_calls, group_terminals
 from .plan import Planner
 from .replay import ReplayCache
-from .routing import GroupKeys, MatmulRoute, route_group
+from .routing import GroupKeys, MatmulRoute, legacy_kernel_path, route_group
 from .session import CompileSession
 
 __all__ = ["CompileSession", "Executor", "ReplayCache", "materialize_view"]
@@ -301,6 +302,7 @@ class Executor:
                     else None
                 )
                 keys = GroupKeys(route, compute, fingerprint)
+                use_region = not legacy_kernel_path()
                 group_entries = []
                 for terminal in terminals:
                     sub, kind, key = keys.terminal(terminal, pos, pos_pro)
@@ -313,11 +315,19 @@ class Executor:
                             replay.plans[key] = cc
                             replay.misses += 1
                     else:
-                        cc = self.backend.compile_group(
-                            sub,
-                            terminal,
-                            lambda n: self._resolve_for_kernel(n, values),
-                        )
+                        if use_region:
+                            region = build_region(
+                                sub,
+                                terminal,
+                                lambda n: self._resolve_for_kernel(n, values),
+                            )
+                            cc = self.backend.compile_region(region)
+                        else:
+                            cc = self.backend.compile_group(
+                                sub,
+                                terminal,
+                                lambda n: self._resolve_for_kernel(n, values),
+                            )
                         if replay is not None and key is not None:
                             replay.plans[key] = cc
                             replay.misses += 1

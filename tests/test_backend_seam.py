@@ -23,9 +23,9 @@ def test_executor_uses_the_injected_backend():
         def __init__(self):
             self.calls = []
 
-        def plan_group(self, nodes, terminal, resolve_input):
-            self.calls.append("plan_group")
-            return super().plan_group(nodes, terminal, resolve_input)
+        def plan_region(self, region):
+            self.calls.append("plan_region")
+            return super().plan_region(region)
 
     a = Tensor([[1.0, 2.0], [3.0, 4.0]])
     b = Tensor([[5.0, 6.0], [7.0, 8.0]])

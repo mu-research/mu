@@ -117,7 +117,8 @@ def test_build_kernel_matmul_rejects():
         )
 
 
-def test_tile_choice_is_cached():
+def test_tile_choice_is_cached(monkeypatch):
+    monkeypatch.setenv("MU_LEGACY_KERNEL", "1")
     a = Tensor([[1.0, 2.0], [3.0, 4.0]])
     b = Tensor([[5.0, 6.0], [7.0, 8.0]])
     stitch = Stitch((a.matmul(b)).node)
@@ -165,6 +166,7 @@ def _pop_tune_keys(shape_key):
 
 def test_default_tiles_when_tuning_disabled(monkeypatch):
     monkeypatch.delenv("MU_TUNE", raising=False)
+    monkeypatch.setenv("MU_LEGACY_KERNEL", "1")
     a, b = _large_pair(64, 32, 512, seed=0)
     shape_key = (64, 32, 512, "float", 32)
     _pop_tune_keys(shape_key)
@@ -179,6 +181,7 @@ def test_default_tiles_when_tuning_disabled(monkeypatch):
 
 def test_tuning_runs_when_opted_in(monkeypatch):
     monkeypatch.setenv("MU_TUNE", "1")
+    monkeypatch.setenv("MU_LEGACY_KERNEL", "1")
     a, b = _large_pair(48, 48, 500, seed=1)
     shape_key = (48, 48, 500, "float", 32)
     _pop_tune_keys(shape_key)

@@ -4,7 +4,16 @@ import ctypes
 from typing import Any
 
 from mu.device import CpuAllocator, CpuDevice
-from mu.kernel_ir import KernelBuffer, bound_input_nodes as _bound_input_nodes
+from types import SimpleNamespace
+
+from mu.kernel_ir import (
+    KernelBuffer,
+    UnsupportedKernel,
+    bound_input_nodes as _bound_input_nodes,
+)
+from mu.region_ir import For as RegionFor
+from mu.region_ir import Matmul as RegionMatmul
+from mu.region_ir import Reduce as RegionReduce
 from mu.storage import Buffer, View
 
 from .group import lower_group
@@ -134,11 +143,29 @@ def compile_group(
     return CompiledKernel(kernel, compile_source(source), allocator=allocator)
 
 
+def _region_stats_info(stmts):
+    matmul_k = None
+    has_reduce = False
+    for st in stmts:
+        if isinstance(st, RegionMatmul) and matmul_k is None:
+            matmul_k = st.k
+        elif isinstance(st, RegionReduce):
+            has_reduce = True
+        elif isinstance(st, RegionFor):
+            sub_k, sub_red = _region_stats_info(st.body)
+            if matmul_k is None:
+                matmul_k = sub_k
+            has_reduce = has_reduce or sub_red
+    return matmul_k, has_reduce
+
+
 class _RegionKernel:
     """Kernel-shaped shim so a Region reuses CompiledKernel.
 
     The region convention is buffers[0] = output, buffers[1:] = inputs in
-    bind order; the C emitter emits the same parameter order.
+    bind order; the C emitter emits the same parameter order. Legacy stats
+    fields (`write`, `matmul`, `reduce`) are shims so executor byte accounting
+    stays identical to the Kernel path during the A/B slice.
     """
 
     def __init__(self, region):
@@ -149,6 +176,42 @@ class _RegionKernel:
         self.inputs = [
             KernelBuffer(buf, buf.shape, buf.strides, 0) for buf in region.buffers[1:]
         ]
+        self.write: Any
+        self.matmul: Any
+        self.reduce: Any
+        if region.name == "write":
+            self.write = True
+            self.matmul = None
+            self.reduce = None
+            return
+        if region.name == "reduction":
+            self.write = None
+            self.matmul = None
+            self.reduce = True
+            return
+        if region.name == "matmul":
+            stmts = region.body
+            while len(stmts) == 1 and isinstance(stmts[0], RegionFor):
+                stmts = stmts[0].body
+            if stmts and isinstance(stmts[0], RegionMatmul):
+                matmul_k = stmts[0].k
+            else:
+                matmul_k, _ = _region_stats_info(region.body)
+            self.write = None
+            self.matmul = SimpleNamespace(k=matmul_k) if matmul_k is not None else None
+            self.reduce = None
+            return
+        matmul_k, has_reduce = _region_stats_info(region.body)
+        self.write = None
+        self.matmul = SimpleNamespace(k=matmul_k) if matmul_k is not None else None
+        self.reduce = True if has_reduce and self.matmul is None else None
+
+
+def plan_region(region, *, matmul_schedule: str = "tuned"):
+    """Lower one single-output region without compiling, for session bundling."""
+    if region.n_outputs != 1:
+        raise UnsupportedKernel("multi-output region cannot be session-planned yet")
+    return _RegionKernel(region), lower_region(region, matmul_schedule=matmul_schedule)
 
 
 def compile_region(

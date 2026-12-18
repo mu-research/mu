@@ -38,13 +38,13 @@ storage          -> dim, dtype
 stitch           -> dim, dtype
 region_ir        -> stitch
 region_builders  -> dim, dtype, region_ir, regions, stitch
-region_groups    -> dim, dtype, kernel_ir, region_ir
+region_groups    -> dim, dtype, kernel_ir, region_ir, stitch
 region_match     -> regions, stitch
 scheduler        -> stitch, dim, region_match
 kernel_ir        -> stitch, dim
 backends         -> kernel_ir, region_ir, storage, stitch, device
 executor         -> stitch, storage, kernel_ir, backends, scheduler, dim,
-                    region_builders, region_match, regions
+                    region_builders, region_groups, region_match, regions
 device           -> storage
 tensor           -> dim, dtype, storage, stitch, scheduler, executor, backends,
                     region_match

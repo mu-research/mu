@@ -10,7 +10,22 @@ from mu.backends.c.region import lower_region
 from mu.backends.c.runtime import compile_source
 from mu.dtype import dtypes
 from mu.region_builders import attention_backward_region, attention_region
-from mu.region_ir import Buffer, Index, Matmul, Region
+from mu.region_ir import (
+    Axis,
+    Buffer,
+    Const,
+    Elem,
+    For,
+    Index,
+    Let,
+    Load,
+    Matmul,
+    Reduce,
+    Ref,
+    Region,
+    Store,
+)
+from mu.stitch import Op
 
 F32 = dtypes.float32
 
@@ -187,3 +202,206 @@ def test_backward_query_tile_axis_is_serial():
     # body[0] = bh parallel; body[0].body[1] = query-tile loop.
     assert region.body[0].axis.kind == "parallel"
     assert region.body[0].body[1].axis.kind == "serial"
+
+
+def _flat_elementwise_region():
+    x = Buffer("in0", (4, 6, 8), (48, 8, 1), F32)
+    out = Buffer("out", (4, 6, 8), (48, 8, 1), F32)
+    idx = (("i0", 48), ("i1", 8), ("i2", 1))
+    leaf = (
+        Let(
+            "t",
+            Elem(Op.ADD, (Load(x, Index(idx)), Const(1.0, F32)), F32),
+        ),
+        Store(out, Index(idx), Ref("t")),
+    )
+    body = (
+        For(
+            Axis("i0", 4),
+            (For(Axis("i1", 6), (For(Axis("i2", 8), leaf),)),),
+        ),
+    )
+    return Region("elementwise", buffers=(out, x), body=body)
+
+
+def _flat_reduction_region():
+    x = Buffer("in0", (4, 6, 5), (30, 5, 1), F32)
+    out = Buffer("out", (4, 6), (6, 1), F32)
+    red = Reduce(
+        "red",
+        Op.SUM,
+        Axis("i2", 5, kind="reduction"),
+        Load(x, Index((("i0", 30), ("i1", 5), ("i2", 1)))),
+        F32,
+        F32,
+    )
+    leaf = (
+        red,
+        Let(
+            "e",
+            Elem(Op.MUL, (Ref("red"), Const(2.0, F32)), F32),
+        ),
+        Store(out, Index((("i0", 6), ("i1", 1))), Ref("e")),
+    )
+    body = (For(Axis("i0", 4), (For(Axis("i1", 6), leaf),)),)
+    return Region("reduction", buffers=(out, x), body=body)
+
+
+def _flat_batched_matmul_region():
+    a = Buffer("a", (2, 4, 3), (12, 3, 1), F32)
+    b = Buffer("b", (2, 3, 5), (15, 5, 1), F32)
+    c = Buffer("c", (2, 4, 5), (20, 5, 1), F32)
+    stage = Matmul(
+        a,
+        b,
+        c,
+        4,
+        5,
+        3,
+        Index((("b0", 12),)),
+        Index((("b0", 15),)),
+        Index((("b0", 20),)),
+        (3, 1),
+        (5, 1),
+        (5, 1),
+        F32,
+    )
+    return Region(
+        "matmul",
+        buffers=(c, a, b),
+        body=(For(Axis("b0", 2, kind="parallel"), (stage,)),),
+    )
+
+
+@pytest.mark.skipif(
+    platform.system() != "Darwin", reason="GCD threading is Darwin-only"
+)
+@pytest.mark.parametrize("kind", ["elementwise", "reduction"])
+def test_flat_region_threading_matches_serial_and_threads(monkeypatch, kind):
+    if kind == "elementwise":
+        region = _flat_elementwise_region()
+        x = [float(i % 7) for i in range(4 * 6 * 8)]
+        expected_in = x
+        want_out = [v + 1.0 for v in expected_in]
+        out_shape = (4, 6, 8)
+    else:
+        region = _flat_reduction_region()
+        x = [float((i % 5) - 2) for i in range(4 * 6 * 5)]
+        want_out = []
+        for r in range(4):
+            for c in range(6):
+                base = (r * 6 + c) * 5
+                want_out.append(sum(x[base : base + 5]) * 2.0)
+        out_shape = (4, 6)
+    inputs = {"in0": x, "out": [0.0] * region.buffers[0].numel}
+    monkeypatch.setenv("MU_THREADS", "1")
+    serial, serial_src = _run(region, inputs, "tuned")
+    assert "dispatch_apply_f" not in serial_src
+    monkeypatch.setenv("MU_THREADS", "4")
+    monkeypatch.setenv("MU_THREAD_MIN_ELEMS", "1")
+    threaded, threaded_src = _run(region, inputs, "tuned")
+    assert "dispatch_apply_f(4," in threaded_src
+    assert threaded == serial
+    assert serial["out"] == pytest.approx(want_out)
+    assert len(serial["out"]) == int(np.prod(out_shape))
+
+
+@pytest.mark.skipif(
+    platform.system() != "Darwin", reason="GCD threading is Darwin-only"
+)
+def test_matmul_row_split_threading_matches_serial(monkeypatch):
+    rng = np.random.default_rng(11)
+    m, n, k = 16, 8, 12
+    region = _matmul_region(m, n, k, (k, 1), (n, 1), (n, 1))
+    a = rng.standard_normal((m, k)).astype(np.float32)
+    b = rng.standard_normal((k, n)).astype(np.float32)
+    c = rng.standard_normal((m, n)).astype(np.float32)
+    inputs = {
+        "a": a.reshape(-1).tolist(),
+        "b": b.reshape(-1).tolist(),
+        "c": c.reshape(-1).tolist(),
+    }
+    monkeypatch.setenv("MU_THREADS", "1")
+    serial, serial_src = _run(region, inputs, "tuned")
+    assert "dispatch_apply_f" not in serial_src
+    monkeypatch.setenv("MU_THREADS", "2")
+    monkeypatch.setenv("MU_THREAD_MIN_WORK", "1")
+    threaded, threaded_src = _run(region, inputs, "tuned")
+    assert "dispatch_apply_f(2," in threaded_src
+    assert threaded == serial
+    want = c.astype(np.float64) + a.astype(np.float64) @ b.astype(np.float64)
+    assert np.allclose(
+        np.asarray(serial["c"]).reshape(m, n), want, rtol=1e-4, atol=1e-5
+    )
+
+
+@pytest.mark.skipif(
+    platform.system() != "Darwin", reason="GCD threading is Darwin-only"
+)
+def test_batched_matmul_parallel_axis_threads_and_matches_serial(monkeypatch):
+    rng = np.random.default_rng(12)
+    region = _flat_batched_matmul_region()
+    a = rng.standard_normal((2, 4, 3)).astype(np.float32)
+    b = rng.standard_normal((2, 3, 5)).astype(np.float32)
+    c = rng.standard_normal((2, 4, 5)).astype(np.float32)
+    inputs = {
+        "a": a.reshape(-1).tolist(),
+        "b": b.reshape(-1).tolist(),
+        "c": c.reshape(-1).tolist(),
+    }
+    monkeypatch.setenv("MU_THREADS", "1")
+    serial, serial_src = _run(region, inputs, "tuned")
+    assert "dispatch_apply_f" not in serial_src
+    monkeypatch.setenv("MU_THREADS", "2")
+    threaded, threaded_src = _run(region, inputs, "tuned")
+    assert "dispatch_apply_f(2," in threaded_src
+    assert threaded == serial
+    want = c.astype(np.float64) + np.einsum("bij,bjk->bik", a, b)
+    assert np.allclose(
+        np.asarray(serial["c"]).reshape(2, 4, 5), want, rtol=1e-4, atol=1e-5
+    )
+
+
+def test_lower_region_cache_respects_thread_env(monkeypatch):
+    region = _flat_batched_matmul_region()
+    monkeypatch.setenv("MU_THREADS", "1")
+    serial = lower_region(region, matmul_schedule="tuned")
+    assert "dispatch_apply_f" not in serial
+    monkeypatch.setenv("MU_THREADS", "2")
+    threaded = lower_region(region, matmul_schedule="tuned")
+    assert "dispatch_apply_f(2," in threaded
+    assert threaded != serial
+    # Same immutable content and knobs reuse the cached source.
+    assert lower_region(region, matmul_schedule="tuned") == threaded
+    monkeypatch.setenv("MU_THREADS", "1")
+    assert lower_region(region, matmul_schedule="tuned") == serial
+
+
+def test_matmul_schedule_dispatch_selects_by_buffer_space():
+    global_region = _matmul_region(8, 4, 12, (12, 1), (4, 1), (4, 1))
+    global_src = lower_region(global_region, matmul_schedule="tuned")
+    assert "mu_mm_tile" in global_src
+    assert "mu_mm_nc" in global_src
+
+    a = Buffer("a", (4, 8), (8, 1), F32)
+    b = Buffer("b", (8, 4), (4, 1), F32)
+    c = Buffer("c", (4, 4), (4, 1), F32, space="scratchpad")
+    stage = Matmul(
+        a,
+        b,
+        c,
+        4,
+        4,
+        8,
+        Index(),
+        Index(),
+        Index(),
+        (8, 1),
+        (4, 1),
+        (4, 1),
+        F32,
+    )
+    scratch_region = Region("shared", buffers=(a, b), scratch=(c,), body=(stage,))
+    scratch_src = lower_region(scratch_region, matmul_schedule="tuned")
+    assert "mu_mm_tile" not in scratch_src
+    assert "mu_mm_acc00" in scratch_src

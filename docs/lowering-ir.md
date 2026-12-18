@@ -1,7 +1,7 @@
 # Lowering IR roadmap
 
 Status: **decision recorded 2026-11-08. Stages 0-3C are implemented; the
-single-IR migration (3.5) is accepted; 3.5a-1 and 3.5a-2 are implemented. Apple Silicon Metal
+single-IR migration (3.5) is accepted; 3.5a-1, 3.5a-2, and 3.5b are implemented. Apple Silicon Metal
 is the approved second backend, with a thin static-shape spike after 3.5c and
 before Stage 4.** Each stage is gated on a named workload and a measured
 number, in that order.
@@ -165,7 +165,14 @@ S=1024; see `performance.md`) -> **3.5a-2** (legacy group builders on the
 region IR; implemented 2026-12-18 in `mu/region_groups.py`: elementwise,
 multi-axis reduction, batched/strided matmul with prologue/epilogue and
 overwrite store, PAD write, copy, elementwise multi-output and keep-terminal
-parity; no route switch; 717 tests) -> **3.5b** (route composed groups through the region lowering) ->
+parity; no route switch; 717 tests) -> **3.5b** (route composed groups through
+the region lowering; implemented 2026-12-18: direct Region builders without a
+`Kernel` round-trip, bounded content-keyed lowering memo, C-local matmul
+schedule dispatch — 4x4 register tiles for scratchpad fused stages, tile-buffer
+for global composed matmuls — bit-identical A/B outputs/stats, region ~parity
+on `tiny-lm`/`t1`, ~12% faster on `t2`, composed attention 1.2-1.7x faster;
+741 tests; see `performance.md`; legacy `Kernel` lowering remains only behind
+`MU_LEGACY_KERNEL=1` for the A/B reference) ->
 **3.5c** (delete the Kernel lowering and second backend surface) -> thin
 static-shape **Metal spike on the Region IR** (proving the IR lowers twice and
 shaping async buffer/program abstractions before symbolic shapes) -> **Stage 4**

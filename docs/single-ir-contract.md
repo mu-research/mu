@@ -4,9 +4,9 @@
 
 Accepted 2026-12-18 after review (items 1-4a approved; Apple Silicon Metal
 approved as the intended second backend, with a thin static-shape spike on the
-region IR after 3.5c and before Stage 4). **3.5a-1** and **3.5a-2** are
-implemented; next is **3.5b** (route composed groups through the region
-lowering under A/B). Follows
+region IR after 3.5c and before Stage 4). **3.5a-1**, **3.5a-2**, and
+**3.5b** are implemented; next is **3.5c** (delete the legacy Kernel lowering
+and second backend surface). Follows
 [the contract template](design-contract-template.md).
 
 ## Problem
@@ -226,14 +226,17 @@ No performance claim without a before/after number on a named workload.
    write/PAD, copy, elementwise multi-output, and keep-terminal tests;
    differential/bit-identical tests against the interpreter and current C
    `Kernel` outputs. No default route switched.
-3. **3.5b — Route composed groups through the region lowering (A/B).** Build a
-   composed group's region program in the scheduler/executor route, plan it in
-   the session, execute it through the region runner, and capture it through the
-   unified call shape. Keep the `Kernel` lowering only as the A/B reference
-   during this stage. Gate: same suite + coverage; named-workload numbers
-   unchanged or better; order-preserving outputs bit-identical (named
-   order-changing variants tolerance-checked against the oracle);
-   capture/replay and session plan-source identity hold.
+3. **3.5b — Route composed groups through the region lowering (A/B).**
+   Implemented 2026-12-18: direct `Region` builders in `mu/region_groups.py`
+   (no `Kernel` round-trip), `plan_region`/`compile_region` route under
+   `MU_LEGACY_KERNEL=1` A/B, content-keyed lowering memo, and a C-local matmul
+   schedule dispatch (scratchpad fused stages use the 4x4 register schedule;
+   global composed matmuls use the tile-buffer schedule; tuned/generic remain
+   bit-identical). Gate evidence: 741 tests, ruff/mypy clean; A/B losses and
+   stats bit-identical, launches/peak unchanged; `tiny-lm`/`t1` within ~1% of
+   legacy and `t2` ~12% faster; composed attention 1.2-1.7x faster than the
+   legacy-composed baseline. Keep `MU_LEGACY_KERNEL=1` only as the A/B
+   reference until 3.5c.
 4. **3.5c — Delete the second IR and backend surface.** Remove `Kernel` lowering
    and old protocol/session methods and update docs (`architecture`,
    `lowering-ir`, `region-ir`, this contract) to one execution IR. Gate:

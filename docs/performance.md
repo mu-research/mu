@@ -496,6 +496,65 @@ seq=16 is not tile-divisible), `t2` 133.97 -> 131.72 ms/step (launches
 68 -> 52, peak 9469952 -> 6815744 B; throughput within host noise on this
 block but fewer launches and lower peak). Losses are unchanged.
 
+### Stage 3.5b: composed groups through the region lowering (2026-12-18)
+
+Composed scheduled groups (elementwise, reduction with prologue/epilogue,
+matmul with batched/strided operands and prologue/epilogue, `PAD` write, and
+copy/view materialization) now build `Region` programs directly in
+`mu/region_groups.py` and plan/execute through `plan_region` / `compile_region`.
+`MU_LEGACY_KERNEL=1` keeps the legacy `Kernel` path only as the A/B reference;
+it is removed in 3.5c. `Region` construction for a group no longer round-trips
+through `Kernel`, and the C lowering memoizes emitted source by immutable
+region content plus the thread knobs (the compiler artifact key remains the
+content hash of that source).
+
+**Schedule finding and fix (C-backend-local, same Region IR).** The 4x4
+register-tiled matmul schedule is needed for scratchpad-tiled fused stages but
+was 1.2-2.0x slower than the legacy emitter on global composed matmuls
+(isolated median, same inputs, interleaved: `(512,64)@(64,64)` 0.065 legacy vs
+0.079 micro; `(64,512)@(512,64)` 0.057 vs 0.113; `(512,128)@(128,64)` 0.127 vs
+0.180; `(1024,128)@(128,512)` 1.059 vs 1.058). A tile-buffer schedule matches
+legacy on those small/medium global shapes (0.97-1.03x), is 0.51x (about 2x
+faster) on the large threaded `(1024,128)@(128,512)` shape, and was slower for
+fused attention (forward S=256: 9.50 vs 6.60 ms; S=1024: 123.25 vs 88.79 ms).
+The C emitter therefore dispatches on buffer space: scratchpad stages use the
+4x4 register schedule, global composed stages use the tile-buffer schedule.
+Tuned and generic schedules remain bit-identical, and literal rendering plus
+per-op dtype rounding match the legacy C semantics (A/B losses are
+bit-identical, not just within tolerance).
+
+**Named workloads.** Method: `bench/compare.py run-one` in fresh processes,
+paired alternating region (`MU_LEGACY_KERNEL` unset) vs legacy
+(`MU_LEGACY_KERNEL=1`), medians of 4 pairs for `tiny-lm`/`t1` and 2 for `t2`.
+
+| workload | region warm ms/step | legacy warm | region cold | legacy cold | launches | peak live | loss |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `tiny-lm` | 17.41 | 17.21 | 178.1 | 173.9 | 45 / 45 | 114688 / 114688 | identical |
+| `t1` | 11.81 | 11.69 | 240.7 | 236.1 | 23 / 23 | 917504 / 917504 | identical |
+| `t2` | 103.96 | 118.73 | 537.4 | 613.8 | 52 / 52 | 6815744 / 6815744 | identical |
+
+Composed groups are on par with legacy on `tiny-lm`/`t1` (within ~1% host and
+planning noise) and ~12% faster on `t2`; this is the expected parity for
+degenerate regions, whose fusion policy is unchanged. The remaining ~1% is
+Python planning/Region-construction overhead, not C kernel execution.
+
+**Attention core with composed groups on the region lowering**
+(`bench/region.py --min-seq 1 --runs 2`, same method as 3.5a-1; composed is the
+legacy-recorded 3.5a-1 baseline, region is the current session):
+
+| S | forward composed 3c | forward composed 3.5b | forward region | train composed 3c | train composed 3.5b | train region |
+|---|---:|---:|---:|---:|---:|---:|
+| 256 | 12.84 | 10.37 | 6.60 | 42.17 | 32.06 | 22.87 |
+| 512 | 50.41 | 39.09 | 24.16 | 172.86 | 115.92 | 88.72 |
+| 1024 | 192.12 | 149.18 | 88.79 | 783.63 | 466.93 | 332.37 |
+| 2048 | 746.91 | 612.49 | 354.89 | 5210.76 | 3015.80 | 1372.67 |
+
+Composed attention improves 1.2-1.7x over the legacy composed baseline because
+the unified tile-buffer/row-thread schedule is faster on its global matmuls;
+fused attention keeps its 3.5a-1 speed, launches (1 forward, 4 training), and
+peak live bytes (4/8/16/32 MiB forward, 20/40/80/160 MiB training). Full suite:
+741 tests pass, ruff/mypy clean, differential parity and A/B stats equal.
+
 ## Reading the numbers
 
 

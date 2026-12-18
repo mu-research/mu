@@ -28,6 +28,9 @@ class CBackend:
     def compile_region(self, region, allocator=None):
         return runtime.compile_region(region, allocator=allocator)
 
+    def plan_region(self, region):
+        return runtime.plan_region(region)
+
     def plan_group(self, nodes, terminal, resolve_input):
         return plan.plan_group(nodes, terminal, resolve_input)
 

@@ -5,8 +5,15 @@ fused group, a reduction's prologue/output, or a matmul's prologue/final.
 Keeping it here is what stops the execute and plan paths from drifting.
 """
 
+import os
+
 from mu.kernel_ir import UnsupportedKernel, split_matmul_group, split_reduction_group
 from mu.stitch import FAMILY
+
+
+def legacy_kernel_path() -> bool:
+    """Temporary 3.5b A/B switch: use the legacy Kernel lowering."""
+    return os.environ.get("MU_LEGACY_KERNEL", "0") == "1"
 
 
 class ReductionRoute:

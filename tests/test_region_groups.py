@@ -4,8 +4,10 @@ import numpy as np
 import pytest
 
 from mu.backends.c.lower import lower
+from mu.backends.c.region import lower_region
 from mu.backends.c.runtime import (
     CompiledKernel,
+    _RegionKernel,
     compile_group,
     compile_region,
     compile_source,
@@ -16,6 +18,7 @@ from mu.dtype import dtypes
 from mu.executor.interpreter import Executor, materialize_view
 from mu.kernel_ir import build_kernel
 from mu.region_groups import (
+    build_region,
     copy_region,
     elementwise_multi_region,
     region_from_kernel,
@@ -263,3 +266,93 @@ def test_keep_prologue_terminal_builds_regions():
         c_out = compile_group(sub, terminal, resolve).run(ex._bind_buffers(sub, values))
         region_out = compile_region(region).run([kb.buffer for kb in kernel.inputs])
         assert region_out.to_list() == c_out.to_list()
+
+
+def test_write_region_direct_matches_kernel_conversion():
+    x = Tensor([[1.0, 2.0], [3.0, 4.0]])
+    node = Node(op=Op.PAD, inputs=[x.node], shape=(2, 4), dtype=x.dtype, arg=(1, 1))
+    pad = Tensor(node=node, shape=(2, 4), dtype=x.dtype)
+    stitch = Stitch(pad.node)
+    compute, ex, values, resolve = _group_parts(stitch, pad.node)
+    direct = build_region(compute, pad.node, resolve)
+    kernel = build_kernel(compute, pad.node, resolve)
+    converted = region_from_kernel(kernel)
+    assert lower_region(direct) == lower_region(converted)
+    inputs = [kb.buffer for kb in kernel.inputs]
+    assert (
+        compile_region(direct).run(inputs).to_list()
+        == compile_region(converted).run(inputs).to_list()
+        == [0.0, 1.0, 2.0, 0.0, 0.0, 3.0, 4.0, 0.0]
+    )
+    rk = _RegionKernel(direct)
+    assert rk.write is not None and rk.matmul is None and rk.reduce is None
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda rng: (
+            Tensor(rng.standard_normal((3, 4)).tolist()) * 2.0
+            + Tensor(rng.standard_normal((3, 4)).tolist())
+        ),
+        lambda rng: Tensor(rng.standard_normal((3, 4)).tolist()).permute(1, 0).exp(),
+        lambda rng: Tensor([[1, 2], [3, 4]]) + Tensor([[5, 6], [7, 8]]) * 2,
+        lambda rng: Tensor(rng.standard_normal((3, 4, 2)).tolist()).sum(dim=1),
+        lambda rng: Tensor(rng.standard_normal((3, 4, 2)).tolist()).max(dim=2),
+        lambda rng: Tensor(rng.standard_normal((3, 4, 2)).tolist()).sum(),
+        lambda rng: (Tensor(rng.standard_normal((2, 4)).tolist()) * 2.0).sum(dim=0),
+        lambda rng: Tensor([[1.0, 2.0], [3.0, 4.0]]).sum(dim=()),
+        lambda rng: Tensor([]).sum(),
+        lambda rng: Tensor(rng.standard_normal((4, 6)).tolist()).matmul(
+            Tensor(rng.standard_normal((6, 5)).tolist())
+        ),
+        lambda rng: Tensor(rng.standard_normal((2, 4, 6)).tolist()).matmul(
+            Tensor(rng.standard_normal((2, 6, 5)).tolist())
+        ),
+        lambda rng: Tensor(rng.standard_normal((4, 6)).tolist()).matmul(
+            Tensor(rng.standard_normal((5, 6)).tolist()).permute(1, 0)
+        ),
+        lambda rng: (
+            (Tensor(rng.standard_normal((4, 6)).tolist()) * 2.0).matmul(
+                Tensor(rng.standard_normal((6, 5)).tolist())
+            )
+            * 3.0
+        ),
+        lambda rng: (lambda x: x.matmul(x))(
+            Tensor(rng.standard_normal((4, 4)).tolist())
+        ),
+    ],
+)
+def test_direct_region_builder_matches_kernel_conversion(make):
+    rng = np.random.default_rng(9)
+    t = make(rng)
+    stitch = Stitch(t.node)
+    compute, ex, values, resolve = _group_parts(stitch, t.node)
+    direct = build_region(compute, t.node, resolve)
+    kernel = build_kernel(compute, t.node, resolve)
+    converted = region_from_kernel(kernel)
+    assert direct == converted
+    assert lower_region(direct) == lower_region(converted)
+    inputs = [kb.buffer for kb in kernel.inputs]
+    assert (
+        compile_region(direct).run(inputs).to_list()
+        == compile_region(converted).run(inputs).to_list()
+    )
+    rk = _RegionKernel(direct)
+    assert (rk.write is not None) == (kernel.write is not None)
+    assert (rk.reduce is not None) == (kernel.reduce is not None)
+    assert (rk.matmul is not None) == (kernel.matmul is not None)
+    if kernel.matmul is not None:
+        assert rk.matmul.k == kernel.matmul.k
+
+
+def test_direct_batched_matmul_marks_batch_axes_parallel():
+    rng = np.random.default_rng(10)
+    t = Tensor(rng.standard_normal((2, 4, 6)).tolist()).matmul(
+        Tensor(rng.standard_normal((2, 6, 5)).tolist())
+    )
+    stitch = Stitch(t.node)
+    compute, ex, values, resolve = _group_parts(stitch, t.node)
+    region = build_region(compute, t.node, resolve)
+    assert region.name == "matmul"
+    assert region.body[0].axis.kind == "parallel"

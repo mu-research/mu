@@ -7,11 +7,12 @@ and roots) so planning stays out of the executor core without a base class.
 from mu.backends import NeedsTuning
 from mu.dim import is_contiguous, is_one, strides_for_shape
 from mu.kernel_ir import UnsupportedKernel
+from mu.region_groups import build_region
 from mu.stitch import FAMILY, Op
 from mu.storage import Handle, View
 
 from .fingerprint import _fingerprint_group
-from .routing import GroupKeys, MatmulRoute, route_group
+from .routing import GroupKeys, MatmulRoute, legacy_kernel_path, route_group
 from .session import _PlannedBase
 
 
@@ -169,6 +170,7 @@ class Planner:
                         continue
                 pos = {n: i for i, n in enumerate(compute)}
                 pos_pro = {n: i for i, n in enumerate(route.prologue)} if route else {}
+                use_region = not legacy_kernel_path()
                 for t in terminals:
                     sub, _kind, key = keys.terminal(t, pos, pos_pro)
                     if key is None:
@@ -177,7 +179,11 @@ class Planner:
                         continue
                     if key in session.compiled or key in session.plans:
                         continue
-                    kernel, source = self.ex.backend.plan_group(sub, t, resolve)
+                    if use_region:
+                        region = build_region(sub, t, resolve)
+                        kernel, source = self.ex.backend.plan_region(region)
+                    else:
+                        kernel, source = self.ex.backend.plan_group(sub, t, resolve)
                     session.plans[key] = (
                         "kernel",
                         {"kernel": kernel, "source": source},
