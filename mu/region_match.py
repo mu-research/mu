@@ -2,14 +2,14 @@
 
 Matches the chain the composed attention path builds: optional scale MUL, QK
 matmul, optional additive-mask ADD, softmax (MAX, SUB, EXP, SUM, DIV), PV
-matmul, with views between. A match is returned only when the descriptor passes
-`should_fuse_region`; otherwise the scheduler groups normally.
+matmul, with views between. Matching is structural and backend-neutral; the
+scheduler (forward) and autograd backward seam apply the policy predicate
+`regions.should_fuse_region(desc, backend=...)` to choose a match.
 """
 
 from dataclasses import dataclass
 
-from mu import regions
-from mu.regions import AttentionRegion, MaskSpec
+from mu.regions import AttentionRegion, LayerNormRegion, MaskSpec
 from mu.stitch import FAMILY, Op
 
 __all__ = [
@@ -36,6 +36,7 @@ class AttentionMatch:
     seq: int
     head_dim: int
     scale: float
+    desc: AttentionRegion
 
 
 @dataclass(frozen=True)
@@ -66,6 +67,7 @@ class LayerNormMatch:
     rows: int
     cols: int
     eps: float
+    desc: LayerNormRegion
 
 
 def _is_view(node) -> bool:
@@ -204,10 +206,6 @@ def _match_chain(pv, cons_map, topo, keep):
         dtype="float32",
         mask=mask_spec,
     )
-    if not regions.should_fuse_region(
-        desc, single_consumer=True, keep=False, backend="c"
-    ):
-        return None
     ordered = tuple(n for n in topo if n in group)
     return AttentionMatch(
         nodes=ordered,
@@ -221,6 +219,7 @@ def _match_chain(pv, cons_map, topo, keep):
         seq=seq,
         head_dim=head_dim,
         scale=scale,
+        desc=desc,
     )
 
 
@@ -385,11 +384,7 @@ def _match_layernorm(final, cons_map, topo, keep, used):
     for boundary in boundaries:
         if not _f32(boundary):
             return None
-    desc = regions.LayerNormRegion(rows=rows, cols=cols, eps=eps_val, dtype="float32")
-    if not regions.should_fuse_region(
-        desc, single_consumer=True, keep=False, backend="c"
-    ):
-        return None
+    desc = LayerNormRegion(rows=rows, cols=cols, eps=eps_val, dtype="float32")
     ordered = tuple(n for n in topo if n in group)
     return LayerNormMatch(
         nodes=ordered,
@@ -400,6 +395,7 @@ def _match_layernorm(final, cons_map, topo, keep, used):
         rows=rows,
         cols=cols,
         eps=eps_val,
+        desc=desc,
     )
 
 

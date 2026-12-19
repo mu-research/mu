@@ -310,7 +310,7 @@ executor, and multi-output region runner (`Region.n_outputs = 3`). `bench/region
 `(B, H, S, D) = (8, 8, S, 64)` with zero inputs and `loss = (out * dout).sum()`:
 groups, launches, executor peak live bytes, and warm time (min of 3 runs after
 one warmup, session planning). Composed disables `should_fuse_region`;
-region uses the default policy and `grad_expressions(..., fuse_regions=True)`.
+region uses the default policy and `grad_expressions(..., backend="c")`.
 Caller-owned `q`, `k`, `v`, and `dout` are excluded from peak live bytes, as in
 the other tables; all inputs are contiguous, so there are no untracked view
 copies in this workload.

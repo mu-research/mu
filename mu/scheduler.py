@@ -6,6 +6,7 @@ absorb single-consumer elementwise epilogues. Groups never mix matmuls and
 reductions.
 """
 
+from mu import regions
 from mu.region_match import match_backward, match_regions
 from mu.stitch import FAMILY, Op
 
@@ -13,8 +14,9 @@ __all__ = ["KernelCandidate", "Scheduler"]
 
 
 class Scheduler:
-    def __init__(self, stitch):
+    def __init__(self, stitch, backend="c"):
         self.stitch = stitch
+        self.backend = backend
 
     def schedule(self, keep=frozenset()):
         """Group elementwise chains; views are transparent (never grouped).
@@ -51,6 +53,13 @@ class Scheduler:
                 backward_nodes.add(n)
         match_nodes = [n for n in nodes if n not in backward_nodes]
         for match in match_regions(match_nodes, keep):
+            if not regions.should_fuse_region(
+                match.desc,
+                single_consumer=True,
+                keep=False,
+                backend=self.backend,
+            ):
+                continue
             group = list(match.nodes)
             groups.append(group)
             region_by_id[id(group)] = match

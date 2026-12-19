@@ -69,8 +69,11 @@ accumulator (for example `double`, which Metal does not have).
   workload justifies it.
 - The composed attention path stays as the correctness oracle, the fallback for
   unsupported patterns, and the training path until 3B lands.
-- Selection goes through one predicate, `should_fuse_region(desc, backend)`.
-  There is no `if S > N` scattered through the scheduler, route, or emitter.
+- Selection goes through one predicate, `should_fuse_region(desc, backend)`,
+  applied by the scheduler for forward candidates and by the autograd backward
+  seam with the active backend. Structural matching in `mu/region_match.py`
+  is backend-neutral; there is no `if S > N` scattered through the matcher,
+  scheduler, route, or emitter.
 
 ### IR node set
 
@@ -190,9 +193,11 @@ all measured on the development host:
 
 ## Single sources of truth
 
-- **Region legality**: one predicate decides whether a group is a region
-  candidate; scheduler, route, and planner call it.
-- **Fusion policy**: one `should_fuse_region(desc, backend)`; no duplicated
+- **Region legality**: structural matchers return backend-neutral candidates
+  with descriptors; they do not apply cost policy. Route and planner consume
+  already-selected candidates.
+- **Fusion policy**: one `should_fuse_region(desc, backend)` called by the
+  scheduler and backward region seam with the active backend; no duplicated
   thresholds.
 - **Mask semantics**: one `MaskSpec` normalizer (`none`, `additive`, `causal`);
   `Tensor.softmax` stays the composed definition.

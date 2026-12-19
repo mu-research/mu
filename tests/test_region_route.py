@@ -227,7 +227,7 @@ def _backward_core(
         scores = scores + Tensor(mask_np.tolist(), **kwargs)
     out = scores.softmax(dim=3).matmul(v)
     loss = out.sum()
-    grads = grad_expressions(loss, targets=targets, fuse_regions=fuse)
+    grads = grad_expressions(loss, targets=targets, backend="c" if fuse else None)
     roots = [loss.node] + [g.node for g in grads.values()]
     stitch = Stitch(roots)
     groups = Scheduler(stitch).schedule()
@@ -277,7 +277,7 @@ def test_fused_backward_route_partial_targets():
     v = Tensor(v_np.tolist(), requires_grad=True)
     out = ((q * 0.5).matmul(k.permute(0, 1, 3, 2)).softmax(dim=3)).matmul(v)
     loss = out.sum()
-    grads = grad_expressions(loss, targets=[q], fuse_regions=True)
+    grads = grad_expressions(loss, targets=[q], backend="c")
     roots = [loss.node, grads[q.node].node]
     stitch = Stitch(roots)
     groups = Scheduler(stitch).schedule()
@@ -338,7 +338,7 @@ def test_backward_region_fallbacks_stay_composed(monkeypatch):
         if mask is not None:
             scores = scores + mask
         loss = scores.softmax(dim=3).matmul(v).sum()
-        grads = grad_expressions(loss, fuse_regions=fuse)
+        grads = grad_expressions(loss, backend="c" if fuse else None)
         stitch = Stitch([loss.node] + [g.node for g in grads.values()])
         return Scheduler(stitch).schedule(), grads
 
@@ -420,7 +420,55 @@ def test_fused_backward_capture_refused():
     ]
     out = ((q * 0.5).matmul(k.permute(0, 1, 3, 2)).softmax(dim=3)).matmul(v)
     loss = out.sum()
-    grads = grad_expressions(loss, fuse_regions=True)
+    grads = grad_expressions(loss, backend="c")
     stitch = Stitch([loss.node] + [g.node for g in grads.values()])
     with pytest.raises(UnsupportedKernel, match="multi-output"):
         Executor(stitch).capture(Scheduler(stitch).schedule())
+
+
+def test_structural_matcher_is_policy_free(monkeypatch):
+    from mu.region_match import AttentionMatch, match_attention
+
+    out, _ = _core()
+    topo = Stitch(out.node).topo_sort()
+    monkeypatch.setattr(regions, "should_fuse_region", lambda *a, **k: False)
+    matches = match_attention(topo)
+    assert matches and isinstance(matches[0], AttentionMatch)
+    assert isinstance(matches[0].desc, regions.AttentionRegion)
+    groups = Scheduler(Stitch(out.node)).schedule()
+    assert not any(getattr(g, "region", None) is not None for g in groups)
+
+
+def test_scheduler_selects_region_by_backend():
+    out, _ = _core()
+    stitch = Stitch(out.node)
+    assert any(
+        getattr(g, "region", None) is not None
+        for g in Scheduler(stitch, backend="c").schedule()
+    )
+    assert not any(
+        getattr(g, "region", None) is not None
+        for g in Scheduler(stitch, backend="metal").schedule()
+    )
+
+
+def test_backward_region_selection_uses_backend_policy():
+    from mu.tensor.autograd import grad_expressions
+
+    def run(backend):
+        rng = np.random.default_rng(16)
+        q, k, v = [
+            Tensor(
+                rng.standard_normal((1, 1, S, D)).astype(np.float32).tolist(),
+                requires_grad=True,
+            )
+            for _ in range(3)
+        ]
+        out = ((q * 0.5).matmul(k.permute(0, 1, 3, 2)).softmax(dim=3)).matmul(v)
+        loss = out.sum()
+        grads = grad_expressions(loss, backend=backend)
+        stitch = Stitch([loss.node] + [g.node for g in grads.values()])
+        return _has_backward_region(Scheduler(stitch, backend=backend).schedule())
+
+    assert run("c") is True
+    assert run("metal") is False

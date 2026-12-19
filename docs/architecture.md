@@ -40,14 +40,14 @@ region_ir        -> stitch
 region_builders  -> dim, dtype, region_ir, regions, stitch
 region_groups    -> dim, dtype, kernel_ir, region_ir, stitch
 region_match     -> regions, stitch
-scheduler        -> stitch, dim, region_match
+scheduler        -> stitch, dim, region_match, regions
 kernel_ir        -> stitch, dim
 backends         -> kernel_ir, region_ir, storage, stitch, device
 executor         -> stitch, storage, kernel_ir, backends, scheduler, dim,
                     region_builders, region_groups, region_match, regions
 device           -> storage
 tensor           -> dim, dtype, storage, stitch, scheduler, executor, backends,
-                    region_match
+                    region_match, regions
 nn               -> tensor
 ```
 
@@ -64,7 +64,9 @@ Single-file layers stay flat (`dim.py`, `dtype.py`, `storage.py`, `stitch.py`,
 - **`mu/scheduler.py`** — fuses groups into `KernelCandidate`s. Views never
   schedule. Reductions absorb single-consumer producers. Matmuls absorb
   single-consumer epilogues. Groups never mix matmul and reduction; relaxing
-  that is part of the [Lowering IR](#lowering-ir) migration.
+  that is part of the [Lowering IR](#lowering-ir) migration. It also selects
+  structurally matched fused regions through `regions.should_fuse_region` for
+  the active backend.
 - **`mu/kernel_ir.py`** — one typed kernel description: `Kernel` covers fused
   elementwise chains, reductions, matmul, and the `narrow` adjoint write. Built
   by `build_kernel`. See [Lowering IR](#lowering-ir).

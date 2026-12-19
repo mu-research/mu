@@ -63,7 +63,7 @@ def run_point(
         else:
             dout = _zeros(b, h, s, d)
             loss = (out * dout).sum()
-            grads = grad_expressions(loss, fuse_regions=region)
+            grads = grad_expressions(loss, backend="c" if region else None)
             roots = [loss.node] + [g.node for g in grads.values()]
         stitch = Stitch(roots)
         candidates = Scheduler(stitch).schedule()

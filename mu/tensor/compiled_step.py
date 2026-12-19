@@ -112,7 +112,7 @@ class CompiledStep:
             grad_nodes = tuple(nodes)
         roots = [loss.node] + [u.node for u in updates] + list(grad_nodes)
         stitch = Stitch(roots)
-        candidates = Scheduler(stitch).schedule(keep=grad_nodes)
+        candidates = Scheduler(stitch, backend=self.backend).schedule(keep=grad_nodes)
         program = Executor(stitch).capture(candidates, keep=grad_nodes)
         for node in data_nodes:
             if node not in program.input_slots:
@@ -204,7 +204,9 @@ class CompiledStep:
     def _normal_step(self, inputs):
         self.optimizer.zero_grad()
         loss = self.loss_fn(*inputs)
-        loss.backward(targets=[p.node for p in self.optimizer.params])
+        loss.backward(
+            backend=self.backend, targets=[p.node for p in self.optimizer.params]
+        )
         if self.grad_transform is not None:
             transformed = self._transform_grads([p.grad for p in self.optimizer.params])
             for param, grad in zip(self.optimizer.params, transformed):

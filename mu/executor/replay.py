@@ -20,7 +20,7 @@ class ReplayCache:
     def run(self, stitch, backend="c"):
         from .interpreter import Executor  # lazy: no import cycle at module load
 
-        groups = Scheduler(stitch).schedule()
+        groups = Scheduler(stitch, backend=backend).schedule()
         ex = Executor(stitch)
         out = ex.run_candidates(groups, backend=backend, replay=self)
         return out, ex

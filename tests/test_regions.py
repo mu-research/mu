@@ -1,8 +1,7 @@
-"""Stage 3.0 region contract: mask/descriptor validation and legality.
+"""Region contract: mask/descriptor validation, legality, and policy.
 
-No fused region is implemented yet, so `should_fuse_region` must keep selecting
-the composed path even for a legal descriptor. These tests pin the rules the
-scheduler, route, and planner will share in Stage 3A.
+These tests pin the one `should_fuse_region(desc, backend)` policy seam that the
+scheduler and backward seam apply to structurally matched candidates.
 """
 
 import pytest

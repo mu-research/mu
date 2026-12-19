@@ -29,8 +29,9 @@ LAYERS: dict[str, tuple[str, ...]] = {
         "executor",
         "scheduler",
         "region_match",
+        "regions",
     ),
-    "scheduler": ("stitch", "dim", "region_match"),
+    "scheduler": ("stitch", "dim", "region_match", "regions"),
     "kernel_ir": ("stitch", "dim"),
     "backends": ("kernel_ir", "region_ir", "storage", "stitch", "device"),
     "executor": (

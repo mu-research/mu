@@ -4,8 +4,10 @@ These types fix the contract the scheduler, executor, and planner share;
 [the region contract](../docs/region-ir.md) records the rules.
 
 `should_fuse_region` is the one selection seam: legality plus the measured
-Stage 3C thresholds. Below the thresholds the composed path is selected, so
-short workloads do not regress; unsupported shapes always fall back.
+Stage 3C thresholds, called with the active backend by the scheduler (forward)
+and backward seam. Structural matchers are backend-neutral. Below the
+thresholds the composed path is selected, so short workloads do not regress;
+unsupported shapes always fall back.
 """
 
 from dataclasses import dataclass, field
