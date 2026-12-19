@@ -101,7 +101,6 @@ def test_compiled_step_falls_back_on_shape_change():
 
 def test_compiled_step_with_view_materialization():
     from mu.nn import Parameter
-    from mu.executor.program import CopyCall
 
     def loss_fn(x, p):
         v = x.permute(1, 0).reshape(6)  # non-contiguous -> copy
@@ -126,7 +125,7 @@ def test_compiled_step_with_view_materialization():
     compiled = [step(x) for _ in range(3)]
 
     assert step._fallback is False
-    assert any(isinstance(c.artifact, CopyCall) for c in step.program.calls)
+    assert any(c.artifact.region.name == "copy" for c in step.program.calls)
     assert compiled == pytest.approx(normal, rel=1e-6, abs=1e-6)
 
 

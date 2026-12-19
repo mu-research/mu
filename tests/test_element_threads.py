@@ -1,4 +1,4 @@
-"""GCD threading for elementwise and reduction kernels: parity and threshold."""
+"""GCD threading for composed elementwise/reduction regions: parity and threshold."""
 
 import os
 import sys
@@ -6,12 +6,10 @@ import sys
 import numpy as np
 import pytest
 
-from mu.backends.c import tune
-from mu.backends.c.group import lower_group
-from mu.backends.c.lower import lower
-from mu.backends.c.runtime import CompiledKernel, compile_source
+from mu.backends.c.region import lower_region
+from mu.backends.c.runtime import compile_region
 from mu.executor.interpreter import Executor
-from mu.kernel_ir import build_kernel
+from mu.region_groups import build_region
 from mu.scheduler import Scheduler
 from mu.stitch import FAMILY, Op, Stitch
 from mu.storage import Handle
@@ -43,15 +41,16 @@ def _values(ex, stitch):
     return values
 
 
-def _kernel_and_buffers(t):
+def _region_and_buffers(t):
     stitch = Stitch(t.node)
     groups = Scheduler(stitch).schedule()
     assert len(groups) == 1
     compute = [n for n in groups[0].nodes if n.op not in (Op.INPUT, Op.CONST)]
     ex = Executor(stitch)
     values = _values(ex, stitch)
-    kernel = build_kernel(compute, t.node, lambda n: ex._resolve_for_kernel(n, values))
-    return kernel, ex._bind_buffers(compute, values)
+    resolve = lambda n: ex._resolve_for_kernel(n, values)  # noqa: E731
+    region = build_region(compute, t.node, resolve)
+    return region, ex._bind_buffers(compute, values)
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="GCD threading is Darwin-only")
@@ -78,17 +77,20 @@ def _kernel_and_buffers(t):
         ),
     ],
 )
-def test_threaded_element_and_reduction_bit_identical(make):
+def test_threaded_element_and_reduction_bit_identical(make, monkeypatch):
     rng = np.random.default_rng(0)
     t = make(rng)
-    kernel, buffers = _kernel_and_buffers(t)
-    serial_src = lower(kernel)
-    threaded_src = lower(kernel, threads=4)
+    region, buffers = _region_and_buffers(t)
+    monkeypatch.setenv("MU_THREADS", "1")
+    serial_src = lower_region(region)
     assert "dispatch_apply_f" not in serial_src
+    serial = compile_region(region)
+    monkeypatch.setenv("MU_THREADS", "4")
+    monkeypatch.setenv("MU_THREAD_MIN_ELEMS", "1")
+    threaded_src = lower_region(region)
     assert threaded_src.count("void kernel(") == 1
     assert "dispatch_apply_f(4," in threaded_src
-    serial = CompiledKernel(kernel, compile_source(serial_src))
-    threaded = CompiledKernel(kernel, compile_source(threaded_src))
+    threaded = compile_region(region)
     want = serial.run(buffers).to_list()
     got = threaded.run(buffers).to_list()
     assert got == want
@@ -97,32 +99,26 @@ def test_threaded_element_and_reduction_bit_identical(make):
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="GCD threading is Darwin-only")
-def test_element_threshold_keeps_small_serial():
-    os.environ["MU_THREADS"] = "4"
+def test_element_threshold_keeps_small_serial(monkeypatch):
+    monkeypatch.setenv("MU_THREADS", "4")
     a = Tensor([[1.0, 2.0], [3.0, 4.0]])
     b = Tensor([[1.0, 1.0], [1.0, 1.0]])
     t = a + b
-    kernel, _ = _kernel_and_buffers(t)
-    stitch = Stitch(t.node)
-    groups = Scheduler(stitch).schedule()
-    ex = Executor(stitch)
-    values = _values(ex, stitch)
-    resolve = lambda n: ex._resolve_for_kernel(n, values)  # noqa: E731
-    os.environ.pop("MU_THREAD_MIN_ELEMS", None)
-    assert tune.element_thread_count(kernel) == 1
-    _, src = lower_group(groups[0].nodes, t.node, resolve)
-    assert "dispatch_apply_f" not in src
-
-    os.environ["MU_THREAD_MIN_ELEMS"] = "1"
-    assert tune.element_thread_count(kernel) == 2
-    _, src = lower_group(groups[0].nodes, t.node, resolve)
-    assert "dispatch_apply_f" in src
+    region, buffers = _region_and_buffers(t)
+    monkeypatch.delenv("MU_THREAD_MIN_ELEMS", raising=False)
+    assert "dispatch_apply_f" not in lower_region(region)
+    monkeypatch.setenv("MU_THREAD_MIN_ELEMS", "1")
+    src = lower_region(region)
+    assert "dispatch_apply_f(2," in src
+    got = compile_region(region).run(buffers).to_list()
+    ref = Executor(Stitch(t.node)).run().data
+    assert got == pytest.approx(ref)
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="GCD threading is Darwin-only")
-def test_threaded_capture_and_replay():
-    os.environ["MU_THREADS"] = "4"
-    os.environ["MU_THREAD_MIN_ELEMS"] = "1"
+def test_threaded_capture_and_replay(monkeypatch):
+    monkeypatch.setenv("MU_THREADS", "4")
+    monkeypatch.setenv("MU_THREAD_MIN_ELEMS", "1")
     rng = np.random.default_rng(1)
     a = Tensor(rng.standard_normal((32, 32)).tolist())
     b = Tensor(rng.standard_normal((32, 32)).tolist())

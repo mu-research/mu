@@ -15,13 +15,13 @@ Stitch graph (Node / Op)
 Scheduler (fused groups)
    │  build
    ▼
-Kernel IR
+Region IR (composed and fused)
    │  lower
    ▼
 C backend  ──►  Device (compile / load / allocate)
                      │
                      ▼
-              compiled kernel ──► buffers
+              compiled region ──► buffers
 ```
 
 ## Layers
@@ -38,12 +38,11 @@ storage          -> dim, dtype
 stitch           -> dim, dtype
 region_ir        -> stitch
 region_builders  -> dim, dtype, region_ir, regions, stitch
-region_groups    -> dim, dtype, kernel_ir, region_ir, stitch
+region_groups    -> dim, dtype, region_ir, stitch
 region_match     -> regions, stitch
 scheduler        -> stitch, dim, region_match, regions
-kernel_ir        -> stitch, dim
-backends         -> kernel_ir, region_ir, storage, stitch, device
-executor         -> stitch, storage, kernel_ir, backends, scheduler, dim,
+backends         -> region_ir, storage, stitch, device
+executor         -> stitch, storage, region_ir, backends, scheduler, dim,
                     region_builders, region_groups, region_match, regions
 device           -> storage
 tensor           -> dim, dtype, storage, stitch, scheduler, executor, backends,
@@ -52,7 +51,8 @@ nn               -> tensor
 ```
 
 Single-file layers stay flat (`dim.py`, `dtype.py`, `storage.py`, `stitch.py`,
-`scheduler.py`, `kernel_ir.py`). Multi-file layers are packages (`tensor/`,
+`scheduler.py`, `region_ir.py`, `region_groups.py`, `region_match.py`,
+`region_builders.py`, `regions.py`). Multi-file layers are packages (`tensor/`,
 `executor/`, `nn/`, `backends/`, `device/`).
 
 ## The pieces
@@ -63,17 +63,27 @@ Single-file layers stay flat (`dim.py`, `dtype.py`, `storage.py`, `stitch.py`,
   `Stitch`, and the `FAMILY` map (view / elementwise / reduction / heavy).
 - **`mu/scheduler.py`** — fuses groups into `KernelCandidate`s. Views never
   schedule. Reductions absorb single-consumer producers. Matmuls absorb
-  single-consumer epilogues. Groups never mix matmul and reduction; relaxing
-  that is part of the [Lowering IR](#lowering-ir) migration. It also selects
+  single-consumer epilogues. Groups never mix matmul and reduction; multi-stage
+  fusion is expressed as an explicit fused region (see
+  [Lowering IR](#lowering-ir)). It also selects
   structurally matched fused regions through `regions.should_fuse_region` for
   the active backend.
-- **`mu/kernel_ir.py`** — one typed kernel description: `Kernel` covers fused
-  elementwise chains, reductions, matmul, and the `narrow` adjoint write. Built
-  by `build_kernel`. See [Lowering IR](#lowering-ir).
+- **`mu/region_ir.py`** — the one execution IR: `Region` programs over loop
+  nests, affine indices, loads/stores, elementwise ops, reductions, and matmul
+  composites. It also owns the single bind-order helper
+  (`bound_input_nodes`) and `UnsupportedKernel`. See
+  [Lowering IR](#lowering-ir).
+- **`mu/region_groups.py`** — direct builders from scheduled semantic groups to
+  `Region` programs (elementwise, reductions, matmul with prologue/epilogue,
+  write/`PAD`, copy), plus the matmul/reduction split helpers.
+- **`mu/region_builders.py`** — fused-region builders for attention and
+  LayerNorm; `mu/region_match.py` holds structural matching and `mu/regions.py`
+  the selection descriptors and policy seam.
 - **`mu/backends/c/`** — C implementation of the backend protocol:
-  `render` (C types and expressions), `lower` (IR to C), `plan` (lower without
-  compiling, for bundling), `runtime` (compile/load/allocate/launch),
-  `tune` (matmul tiles and threads), and `backend` (`CBackend`).
+  `render` (C type tables and dtype checks), `region` (Region IR to C, with C-local
+  matmul schedules and threading), `runtime` (`CompiledRegion`,
+  `plan_region`/`compile_region`, bundling, compile/load/allocate/launch), and
+  `backend` (`CBackend`).
 - **`mu/device/`** — the device seam (`CpuAllocator`, `CpuCompiler`,
   `CpuDevice`). Backends lower code; the device compiles, loads, and allocates.
 - **`mu/executor/`** — the reference interpreter (`interpreter.py`), planning
@@ -115,20 +125,22 @@ graph. Unsupported graphs fall back to the normal loop.
 
 ## Lowering IR
 
-The semantic graph is uniform (one `Op`, `FAMILY`, `Stitch`, `Scheduler`).
-Lowering has one `Kernel` covering fused elementwise chains, reductions,
-matmul, and the `narrow` adjoint write. Matmul lowers through a tuned schedule
-(default) or a generic composite. There is no per-kind kernel description or
-per-kind compile/plan/route path left. The remaining ceiling is general
-cross-kind fusion and symbolic shapes.
+The semantic graph is uniform (one `Op`, `FAMILY`, `Stitch`, `Scheduler`) and
+lowering has one execution IR: `Region` in `mu/region_ir.py`. Composed groups
+lower to degenerate regions (simple loops, global buffers, one reduction or
+matmul stage); fused attention and LayerNorm build multi-stage regions. Both
+plan and execute through `plan_region`/`compile_region` and one
+`CompiledRegion` runner. Matmul lowers through C-local schedule variants
+(register-tiled for scratchpad fused stages, tile-buffer for global composed
+stages) or a generic composite; the schedules stay backend-local inside the
+one region lowering. The legacy `Kernel` IR and its lowering/runtime surface
+were deleted in Stage 3.5c. The remaining ceiling is general cross-kind fusion
+and symbolic shapes.
 
-The target is a general fused-region / iteration-level IR: loop nests, index
-expressions, loads and stores, reductions, and matmul as a composite. It is a
-general IR, not a typed stage per pattern; specializations such as attention
-are schedules or registered lowerings behind it, with the composed path as the
-fallback. `Stitch` stays the semantic graph; new capability composes on the IR
-instead of adding a per-kind slice. See the
-[Lowering IR roadmap](lowering-ir.md) for the decision, stages, and gates.
+`Stitch` stays the semantic graph; the composed path stays the oracle and
+fallback; new capability composes on the region IR instead of adding a
+per-kind slice. See the [Lowering IR roadmap](lowering-ir.md) for the decision,
+stages, and gates.
 
 ## Seams
 
@@ -137,7 +149,7 @@ These boundaries are intentionally stable and should not be changed casually:
 - symbolic dimensions (`dim`)
 - storage and views (`storage`)
 - node identity (`stitch`)
-- the lowering IR (`kernel_ir`) — target: one iteration-level IR (see
+- the lowering IR (`region_ir`) — one iteration-level `Region` IR (see
   [Lowering IR](#lowering-ir))
 - the device boundary (`device`)
 - realization policy (`executor`, `tensor`)
@@ -150,6 +162,7 @@ Changes here require updating the plan and measuring the effect.
 1. `mu/tensor/core.py` — the public API.
 2. `mu/stitch.py` — how ops are represented.
 3. `mu/scheduler.py` — how groups form.
-4. `mu/kernel_ir.py` and `mu/backends/c/lower.py` — how groups become C.
+4. `mu/region_ir.py`, `mu/region_groups.py`, and `mu/backends/c/region.py` —
+   how groups become regions and C.
 5. `mu/device/cpu.py` and `mu/backends/c/runtime.py` — compile, load, launch.
 6. `mu/executor/interpreter.py` — the oracle and the execution loop.

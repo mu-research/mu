@@ -5,7 +5,7 @@ Structural pin for `docs/notes/CODE_ORGANIZATION.md` Debt 1.
 
 import numpy as np
 
-from mu.backends import Backend, NeedsTuning
+from mu.backends import Backend
 from mu.backends import c as c_backend
 from mu.executor.interpreter import Executor
 from mu.scheduler import Scheduler
@@ -15,7 +15,6 @@ from mu.tensor.core import Tensor
 
 def test_c_backend_implements_the_protocol():
     assert isinstance(c_backend.CBackend(), Backend)
-    assert issubclass(NeedsTuning, Exception)
 
 
 def test_executor_uses_the_injected_backend():

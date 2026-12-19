@@ -16,7 +16,6 @@ import os
 import sys
 from typing import Any
 
-from mu.kernel_ir import UnsupportedKernel
 from mu.region_ir import (
     Axis,
     For,
@@ -34,6 +33,7 @@ from mu.region_ir import (
     Region,
     Store,
     UNARY_ELEM_OPS,
+    UnsupportedKernel,
 )
 from mu.stitch import Op
 
@@ -122,17 +122,19 @@ def _thread_want() -> int:
     return want if want > 1 else 1
 
 
+def _matmul_min_work() -> int:
+    try:
+        return int(os.environ.get("MU_THREAD_MIN_WORK", str(_MATMUL_MIN_WORK_DEFAULT)))
+    except ValueError:
+        return _MATMUL_MIN_WORK_DEFAULT
+
+
 def _matmul_region_threads(st: Matmul, want: int | None = None) -> int:
     if want is None:
         want = _thread_want()
     if want <= 1:
         return 1
-    try:
-        min_work = int(
-            os.environ.get("MU_THREAD_MIN_WORK", str(_MATMUL_MIN_WORK_DEFAULT))
-        )
-    except ValueError:
-        min_work = _MATMUL_MIN_WORK_DEFAULT
+    min_work = _matmul_min_work()
     if st.m * st.n * st.k < min_work or st.m <= 1:
         return 1
     return min(want, st.m)
@@ -1227,6 +1229,15 @@ def _lower_region(region: Region, matmul_schedule: str) -> str:
         if _thread_count(total_tasks, want) <= 1:
             parallel_axes = []
             thread_body = None
+        elif region.name == "matmul":
+            stmts = thread_body
+            while len(stmts) == 1 and isinstance(stmts[0], For):
+                stmts = stmts[0].body
+            if stmts and isinstance(stmts[0], Matmul):
+                st = stmts[0]
+                if total_tasks * st.m * st.n * st.k < _matmul_min_work():
+                    parallel_axes = []
+                    thread_body = None
     if not parallel_axes:
         threaded = _try_flat_threaded(region) or _try_matmul_threaded(region)
         if threaded is not None:

@@ -18,7 +18,7 @@ LAYERS: dict[str, tuple[str, ...]] = {
     "stitch": ("dim", "dtype"),
     "region_ir": ("stitch",),
     "region_builders": ("dim", "dtype", "region_ir", "regions", "stitch"),
-    "region_groups": ("dim", "dtype", "kernel_ir", "region_ir", "stitch"),
+    "region_groups": ("dim", "dtype", "region_ir", "stitch"),
     "region_match": ("regions", "stitch"),
     "regions": (),
     "tensor": (
@@ -32,12 +32,11 @@ LAYERS: dict[str, tuple[str, ...]] = {
         "regions",
     ),
     "scheduler": ("stitch", "dim", "region_match", "regions"),
-    "kernel_ir": ("stitch", "dim"),
-    "backends": ("kernel_ir", "region_ir", "storage", "stitch", "device"),
+    "backends": ("region_ir", "storage", "stitch", "device"),
     "executor": (
         "stitch",
         "storage",
-        "kernel_ir",
+        "region_ir",
         "backends",
         "scheduler",
         "dim",

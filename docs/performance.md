@@ -79,9 +79,8 @@ With `uv`, use `uv run python bench/compare.py ...`.
 - `COLD=1` clears the kernel cache before the run.
 - `run-all` runs every mode in a subprocess with `COLD=1`, reports wall time
   and peak RSS (via `wait4`), and prints JSON.
-- `MU_TUNE=1` opts into a timed matmul tile search. It is off by default and is
-  not on the first-use path; default tiles are 16x16x16, which the search also
-  selects on the reference shapes.
+- Matmul uses the C-local region schedule by default; the reference matmul
+  schedule remains available for bit-identical differential checks in tests.
 
 Stage 3.0 attention baseline and fused probe:
 
@@ -128,8 +127,8 @@ Min of 7 warm runs, `MU_TUNE` off, same host:
 
 Reference workloads are unchanged within noise: `tiny-lm` 17.49 ms/step and 53
 forward launches, `t1` 23, `t2` 92; forward peak live and losses identical.
-The emitted C is golden-pinned in `tests/test_matmul_nd.py`; no out-read is
-asserted in `tests/test_epilogue_store.py`.
+Epilogue-before-store structure (including no `out` read) is asserted in
+`tests/test_epilogue_store.py`.
 
 These are measurements from the development host, not assertions checked by
 CI. They move with the compiler, kernel cache state, thermal state, and host.
@@ -554,6 +553,30 @@ the unified tile-buffer/row-thread schedule is faster on its global matmuls;
 fused attention keeps its 3.5a-1 speed, launches (1 forward, 4 training), and
 peak live bytes (4/8/16/32 MiB forward, 20/40/80/160 MiB training). Full suite:
 741 tests pass, ruff/mypy clean, differential parity and A/B stats equal.
+
+### Stage 3.5c: legacy Kernel lowering deleted (2026-12-19)
+
+The legacy `Kernel` IR and backend surface (`mu/kernel_ir.py`,
+`mu/backends/c/lower.py`, `group.py`, `plan.py`, `tune.py`) are deleted.
+Composed and fused groups both build and lower `Region` programs; one
+`CompiledRegion` runner and one `"region"` plan kind remain. This slice is a
+deletion, so the target is unchanged named-workload behavior.
+
+Method: `uv run python bench/report.py tiny-lm t1 t2` (warm, one sample per
+workload on this host; same workload definitions and cache setup as 3.5b).
+
+| workload | warm ms/step | forward launches | forward peak live bytes | loss trace |
+|---|---:|---:|---:|---|
+| `tiny-lm` | 16.18 | 45 | 114688 | 4.1723 -> 3.8856 |
+| `t1` | 11.47 | 23 | 917504 | 2.0099 -> 1.9929 |
+| `t2` | 100.53 | 52 | 6815744 | 2.0823 -> 2.0684 |
+
+Compared with the 3.5b paired medians (`tiny-lm` 17.41, `t1` 11.81, `t2`
+103.96 ms/step), warm times are within host noise and the deletion adds no
+launch or peak-live change; launches (45/23/52), peak live, and loss traces are
+identical. Full suite: 724 tests pass; ruff check/format and mypy are clean.
+(The test count drops from 741 because obsolete legacy-`Kernel` tests were
+ported to region equivalents and consolidated, not skipped or weakened.)
 
 ## Reading the numbers
 

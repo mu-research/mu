@@ -8,10 +8,10 @@ from mu.backends import default_backend
 class _PlannedBase:
     """Stand-in for a not-yet-computed buffer in session planning.
 
-    Kernel IR and lowering only read a base's dtype plus the
-    shape/strides/offset carried alongside, so planning can build sources
-    identical to the execution path's without running anything. Never holds
-    data; never reaches run().
+    Region lowering only reads a base's dtype plus the shape/strides/offset
+    carried alongside, so planning can build sources identical to the
+    execution path's without running anything. Never holds data; never reaches
+    run().
     """
 
     __slots__ = ("dtype",)
@@ -31,8 +31,8 @@ class CompileSession:
     `Executor.plan_into`), `compile()`, then execute (via
     `run_candidates` with this session). Compiled artifacts persist on
     the session, so reusing one across steps serves warm steps with no
-    further compilation. Unplanned keys always fall back to the legacy
-    per-group path at execution, so a session can never break a run.
+    further compilation. Unplanned keys fall back to direct region compilation
+    at execution, so a session can never break a run.
     """
 
     def __init__(self, backend=None):
@@ -59,8 +59,8 @@ class CompileSession:
         for key, kind, plan in pending:
             func = funcs[by_source[plan["source"]]]
             cc: Any
-            if kind == "kernel":
-                cc = self.backend.build_fused(plan["kernel"], lib, func=func)
+            if kind == "region":
+                cc = self.backend.build_region(plan["region"], lib, func=func)
             else:
                 raise ValueError(f"unknown plan kind {kind!r}")
             self.compiled[key] = cc

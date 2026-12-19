@@ -109,7 +109,7 @@ downward:
 - `mu/tensor/` — public `Tensor` API and autograd
 - `mu/stitch/` — the semantic graph
 - `mu/scheduler/` — fusion into kernel groups
-- `mu/kernel_ir.py` and `mu/backends/` — kernel IR, C lowering, and runtime
+- `mu/region_ir.py` and `mu/backends/` — region IR, C lowering, and runtime
 - `mu/executor/` — reference interpreter and replay
 - `mu/device/` — compile, load, and allocate
 - `mu/nn/` — layers, losses, and optimizers

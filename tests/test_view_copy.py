@@ -1,7 +1,7 @@
 """Compiled strided copy for non-contiguous view materialization.
 
 The interpreter still uses `storage.materialize` (the oracle); the C path
-uses `backends.c.compile_copy`. They must agree element for element.
+uses a region copy call. They must agree element for element.
 """
 
 import numpy as np

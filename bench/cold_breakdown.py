@@ -5,9 +5,9 @@ Env: REF_BATCH (default 32), REF_STEPS (default 5)
 
 Measurement only; no behavior changes. Runs the reference training loop with
 a fresh kernel cache while patching the C backend in-process to split cold
-time into clang subprocess / ctypes load / source I/O / kernel-IR build +
-lowering / execution. Groups by kernel kind (fused, matmul, sum) and reports
-unique-kernel counts, so Phase 10 knows which lever matters.
+time into clang subprocess / ctypes load / source I/O / region build +
+lowering / execution. Groups by region kind and reports unique-kernel counts,
+so Phase 10 knows which lever matters.
 
 Numbers are a snapshot of one machine/compiler; rerun for a fresh baseline.
 Cold is bimodal on macOS (per-file dylib scan: ~80 ms base, 3.1 s stalls),
@@ -30,10 +30,9 @@ sys.path.insert(0, REPO)
 CACHE = os.path.join(tempfile.gettempdir(), "mu_cold_breakdown")
 shutil.rmtree(CACHE, ignore_errors=True)
 os.environ["MU_KERNEL_CACHE"] = CACHE
-os.environ.setdefault("MU_TUNE", "0")
 
 import bench.compare as B  # noqa: E402
-from mu.backends.c import runtime, tune  # noqa: E402
+from mu.backends.c import runtime  # noqa: E402
 from mu.executor.interpreter import CompileSession, Executor, ReplayCache  # noqa: E402
 from mu.scheduler import Scheduler  # noqa: E402
 from mu.stitch import Stitch  # noqa: E402
@@ -130,20 +129,20 @@ def timed_cdll(*a, **k):
         T["cs_load"] += time.perf_counter() - t0
 
 
-def wrap(module, name, kind):
+def wrap(module, name):
     orig = getattr(module, name)
 
-    def inner(nodes, terminal, resolve, *a, **k):
+    def inner(region, *a, **k):
         prev = current["kind"], current["shape"]
-        current["kind"], current["shape"] = kind, _shape(terminal)
+        current["kind"], current["shape"] = region.name, _shape(region.buffers[0])
         cs0 = T["cs_wall"]
         t0 = time.perf_counter()
         try:
-            return orig(nodes, terminal, resolve, *a, **k)
+            return orig(region, *a, **k)
         finally:
             wall = time.perf_counter() - t0
             T["buildlower"] += wall - (T["cs_wall"] - cs0)
-            _rec(kind)["wall"] += wall
+            _rec(region.name)["wall"] += wall
             current["kind"], current["shape"] = prev
 
     return inner
@@ -152,8 +151,8 @@ def wrap(module, name, kind):
 runtime.compile_source = timed_cs  # type: ignore[misc]
 subprocess.run = timed_run
 ctypes.CDLL = timed_cdll  # type: ignore[misc, assignment]
-runtime.compile_group = wrap(runtime, "compile_group", "kernel")
-tune.compile_matmul_kernel = wrap(tune, "compile_matmul_kernel", "matmul")
+runtime.compile_region = wrap(runtime, "compile_region")
+runtime.plan_region = wrap(runtime, "plan_region")
 
 orig_bundle = runtime.bundle_and_load
 bundle_sources_per_call: list = []

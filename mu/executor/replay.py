@@ -4,7 +4,7 @@ from mu.scheduler import Scheduler
 
 
 class ReplayCache:
-    """Skips Kernel IR build and compilation for structurally identical graphs.
+    """Skips Region build/lowering and compilation for structurally identical graphs.
 
     Records per-group compiled artifacts on first run; on later runs with a
     matching fingerprint, rebinds fresh buffers and reruns without rebuilding.

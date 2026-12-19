@@ -8,9 +8,9 @@ the register accumulator and stores once; these tests pin both the structure
 import numpy as np
 import pytest
 
-from mu.backends.c.lower import lower
+from mu.backends.c.region import lower_region
 from mu.executor.interpreter import Executor
-from mu.kernel_ir import build_kernel
+from mu.region_groups import build_region
 from mu.scheduler import Scheduler
 from mu.stitch import Op, Stitch
 from mu.tensor.core import Tensor
@@ -25,10 +25,9 @@ def _lower_for(t):
             values[node] = ex._execute_node(node, values)
     groups = Scheduler(stitch).schedule()
     cand = next(g for g in groups if t.node in g.nodes)
-    kernel = build_kernel(
-        list(cand.nodes), t.node, lambda n: ex._resolve_for_kernel(n, values)
-    )
-    return kernel, lower(kernel)
+    compute = [n for n in cand.nodes if n.op not in (Op.INPUT, Op.CONST)]
+    region = build_region(compute, t.node, lambda n: ex._resolve_for_kernel(n, values))
+    return region, lower_region(region)
 
 
 def _run_c(t):

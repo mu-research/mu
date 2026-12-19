@@ -353,6 +353,7 @@ def test_batched_matmul_parallel_axis_threads_and_matches_serial(monkeypatch):
     serial, serial_src = _run(region, inputs, "tuned")
     assert "dispatch_apply_f" not in serial_src
     monkeypatch.setenv("MU_THREADS", "2")
+    monkeypatch.setenv("MU_THREAD_MIN_WORK", "1")
     threaded, threaded_src = _run(region, inputs, "tuned")
     assert "dispatch_apply_f(2," in threaded_src
     assert threaded == serial
@@ -368,6 +369,7 @@ def test_lower_region_cache_respects_thread_env(monkeypatch):
     serial = lower_region(region, matmul_schedule="tuned")
     assert "dispatch_apply_f" not in serial
     monkeypatch.setenv("MU_THREADS", "2")
+    monkeypatch.setenv("MU_THREAD_MIN_WORK", "1")
     threaded = lower_region(region, matmul_schedule="tuned")
     assert "dispatch_apply_f(2," in threaded
     assert threaded != serial
@@ -375,6 +377,19 @@ def test_lower_region_cache_respects_thread_env(monkeypatch):
     assert lower_region(region, matmul_schedule="tuned") == threaded
     monkeypatch.setenv("MU_THREADS", "1")
     assert lower_region(region, matmul_schedule="tuned") == serial
+
+
+@pytest.mark.skipif(
+    platform.system() != "Darwin", reason="GCD threading is Darwin-only"
+)
+def test_batched_matmul_thread_threshold_uses_total_work(monkeypatch):
+    region = _flat_batched_matmul_region()
+    # 2 batch tasks * 4 * 5 * 3 = 120 MACs total; per-batch work is 60.
+    monkeypatch.setenv("MU_THREADS", "2")
+    monkeypatch.setenv("MU_THREAD_MIN_WORK", "100")
+    assert "dispatch_apply_f" in lower_region(region, matmul_schedule="tuned")
+    monkeypatch.setenv("MU_THREAD_MIN_WORK", "121")
+    assert "dispatch_apply_f" not in lower_region(region, matmul_schedule="tuned")
 
 
 def test_matmul_schedule_dispatch_selects_by_buffer_space():

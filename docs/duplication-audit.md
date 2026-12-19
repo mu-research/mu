@@ -3,6 +3,9 @@
 Status: measured 2026-11-11, after the `PAD` fold (`7253c93`). Scope: `mu/`
 source. This page records where the same decision is implemented more than
 once, which of those are deliberate separations, and which should be collapsed.
+Historical: written before Stage 3.5; the `Kernel` IR (`kernel_ir.py`),
+`lower.py`, `plan.py`, `tune.py`, `CopyCall`, and separate compiled runners were
+deleted in 3.5c. Current architecture is in [Architecture](architecture.md).
 
 ## Why this matters
 

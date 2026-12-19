@@ -4,15 +4,16 @@
 
 Accepted 2026-12-18 after review (items 1-4a approved; Apple Silicon Metal
 approved as the intended second backend, with a thin static-shape spike on the
-region IR after 3.5c and before Stage 4). **3.5a-1**, **3.5a-2**, and
-**3.5b** are implemented; next is **3.5c** (delete the legacy Kernel lowering
-and second backend surface). Follows
-[the contract template](design-contract-template.md).
+region IR after 3.5c and before Stage 4). **3.5a-1**, **3.5a-2**, **3.5b**,
+and **3.5c** are implemented: `Region` is the one execution IR and the legacy
+`Kernel` lowering/backend surface is deleted. Next is the thin static-shape
+Metal spike. Follows [the contract template](design-contract-template.md).
 
 ## Problem
 
-The semantic graph, autograd, scheduler, and fusion policy are shared, but
-there are still **two compiled execution IRs** underneath them:
+The semantic graph, autograd, scheduler, and fusion policy are shared. Before
+3.5c there were **two compiled execution IRs** underneath them (kept here as
+the historical problem statement):
 
 | Path | Semantic input | Execution IR | C lowering | Backend entry |
 |---|---|---|---|---|
@@ -29,14 +30,15 @@ is now the prerequisite before a second hardware target is added.
 
 ## Evidence
 
-- Two execution IRs and two backend pipelines are live today:
+- Before 3.5c, two execution IRs and two backend pipelines were live:
   - `mu/kernel_ir.py` / `mu/backends/c/lower.py` / `compile_group` /
     `plan_group` / `Executor._execute_candidate` legacy branch;
   - `mu/region_ir.py` / `mu/backends/c/region.py` / `compile_region` /
     `Executor._execute_region`;
-  - `mu/backends/c/runtime.py` has separate `CompiledKernel`, `CompiledCopy`,
-    and `CompiledMultiKernel` runners; `mu/backends/protocol.py` exposes both
-    `compile_group`/`plan_group` and `compile_region`.
+  - `mu/backends/c/runtime.py` had separate `CompiledKernel`, `CompiledCopy`,
+    and `CompiledMultiKernel` runners; `mu/backends/protocol.py` exposed both
+    `compile_group`/`plan_group` and `compile_region`. All of the legacy names
+    were deleted in 3.5c.
 - The composed path must remain reachable on every backend (fallback for
   unsupported masks/dtypes/patterns and the oracle comparison), so the second
   lowering is not optional for a new target.
@@ -46,7 +48,7 @@ is now the prerequisite before a second hardware target is added.
   unification must preserve those numbers, not assume the region path's current
   scalar schedules are sufficient for composed groups.
 - Existing tests pin behavior but not a single lowering: `tests/test_session.py`
-  compares planned/compiled sources for `Kernel`; `tests/test_region_route.py`
+  compares planned/compiled sources for the region path; `tests/test_region_route.py`
   pins region route and capture; `tests/test_program.py` and
   `tests/test_compiled_step.py` pin capture/replay; `tests/test_backend_seam.py`
   pins the protocol boundary.
@@ -140,9 +142,9 @@ stops having its own kernel language on the backend side.
 ## Single sources of truth
 
 - **Execution IR:** `mu/region_ir.py` only; `mu/kernel_ir.py` and its lowering
-  are migrated into region builders/emitters and then deleted.
-- **Lowering entry:** one region entry per backend (the C emitter's schedule
-  variants live inside the one region lowering, not in a second module path).
+  were migrated into region builders/emitters and deleted in 3.5c.
+- **Lowering entry:** one region entry per backend (`mu/backends/c/region.py`'s
+  `lower_region`; schedule variants live inside it, not in a second module).
 - **Bind order:** region buffers — outputs first, then inputs in binding order —
   with one helper used by executor, planner, and runtime.
 - **Runner:** one compiled-region runner shape; copy and multi-output are
@@ -157,17 +159,15 @@ stops having its own kernel language on the backend side.
 
 ## Deletion rule
 
-When the region-only path passes the A/B gates below, delete in the same
-change window: `mu/kernel_ir.py` (or reduce it to nothing if absorbed into the
-region builder), `mu/backends/c/lower.py`'s Kernel emitters,
-`mu/backends/c/plan.py` if it only serves `Kernel`, the `compile_group` /
-`plan_group` / `build_fused` / legacy copy protocol methods, `CompiledCopy` /
-`CompiledKernel` duplication, and the legacy branch of
-`Executor._execute_candidate`; the session plan kind stays `"region"` or the
-surviving single kind.
-No temporary flag may keep both lowering paths alive after parity is measured.
-Schedule variants of the single region lowering are allowed; a second IR is
-not.
+Completed in 3.5c (2026-12-19). Deleted: `mu/kernel_ir.py`,
+`mu/backends/c/lower.py`, `mu/backends/c/group.py`, `mu/backends/c/plan.py`,
+`mu/backends/c/tune.py`, the `compile_group` / `plan_group` / `build_fused` /
+legacy copy protocol methods, `CompiledCopy` / `CompiledKernel` /
+`CompiledMultiKernel` duplication, `CopyCall`, and the legacy branch of
+`Executor._execute_candidate`. The session plan kind is `"region"`; the one
+runner is `CompiledRegion`. No temporary flag keeps a second lowering path
+alive. Schedule variants of the single region lowering are allowed; a second
+IR is not.
 
 ## Metric and proof
 
@@ -237,11 +237,12 @@ No performance claim without a before/after number on a named workload.
    legacy and `t2` ~12% faster; composed attention 1.2-1.7x faster than the
    legacy-composed baseline. Keep `MU_LEGACY_KERNEL=1` only as the A/B
    reference until 3.5c.
-4. **3.5c — Delete the second IR and backend surface.** Remove `Kernel` lowering
-   and old protocol/session methods and update docs (`architecture`,
-   `lowering-ir`, `region-ir`, this contract) to one execution IR. Gate:
-   suite green with no `Kernel` lowering references in backend/protocol paths;
-   named workloads unchanged from 3.5b; one-lowering-count proven.
+4. **3.5c — Delete the second IR and backend surface.** Implemented
+   2026-12-19: removed `Kernel` lowering and old protocol/session methods;
+   docs (`architecture`, `lowering-ir`, `region-ir`, this contract) updated to
+   one execution IR. Gate: 722 tests green with no `Kernel` lowering references
+   in backend/protocol paths; named workloads unchanged from 3.5b (see
+   `performance.md`); one lowering entry and one runner shape proven.
 5. **Metal spike (approved second backend, after 3.5c and before Stage 4).**
    A thin static-shape Apple Silicon Metal lowering on `Region` IR (at least
    elementwise + matmul + one fused region) proves the IR/lowering seam twice
@@ -281,8 +282,8 @@ written during 3.5a-c.
 - The 24 GiB host cannot measure the ~29 GiB composed S=4096 training
   baseline; that point is recorded as predicted/unmeasured with the measured
   S=2048 crossover as evidence until a larger host is available.
-- Multi-output capture may be delivered in 3.5a/b; until then its explicit
-  `UnsupportedKernel` refusal stays and callers use the composed path.
+- Multi-output capture remains an explicit `UnsupportedKernel` refusal and
+  callers use the composed path (unchanged through 3.5c).
 - The migration is one-time plumbing; it intentionally does not promise new
   speedups on its own. The payoff is one lowering/IR/runtime surface per
   backend and `kinds + backends` instead of `2 IRs × backends`.

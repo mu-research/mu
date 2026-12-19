@@ -20,6 +20,8 @@ from typing import Any
 from mu.stitch import Op
 
 __all__ = [
+    "UnsupportedKernel",
+    "bound_input_nodes",
     "AXIS_KINDS",
     "BUFFER_SPACES",
     "ELEM_OPS",
@@ -43,6 +45,31 @@ __all__ = [
     "Matmul",
     "Region",
 ]
+
+
+class UnsupportedKernel(Exception):
+    """A region/group cannot be compiled to a kernel (yet)."""
+
+
+def bound_input_nodes(nodes):
+    """External inputs in bind order for a scheduled group or Region build.
+
+    One helper owns this order for the executor, planner, and runtime: a
+    Region's buffers are `outputs first, then inputs in this order`.
+    """
+    in_group = set(nodes)
+    seen = set()
+    ordered = []
+    for n in nodes:
+        for inp in n.inputs:
+            if inp in in_group or inp in seen:
+                continue
+            seen.add(inp)
+            if inp.op is Op.CONST:
+                continue
+            ordered.append(inp)
+    return ordered
+
 
 AXIS_KINDS = ("serial", "parallel", "reduction")
 BUFFER_SPACES = ("global", "scratchpad")

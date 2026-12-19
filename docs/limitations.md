@@ -95,7 +95,7 @@ Add a family entry and `Op` member in `mu/stitch.py`, a shape rule in
 `ShapeInference`, a dtype rule through `mu/dtype.py`, a reference implementation
 in `mu/executor/interpreter.py`, and a gradient rule in `Tensor._vjp` (or an
 explicit deferral). Add differential and gradcheck tests. If it needs a compiled
-kernel, add a kernel builder, C lowering, and runtime support.
+kernel, add a region builder and C lowering support.
 
 ### How do I reproduce the benchmarks?
 

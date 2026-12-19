@@ -5,7 +5,7 @@ Adding an accelerator means adding an implementation, not editing the
 executor (`tests/test_backend_seam.py` pins this seam).
 """
 
-from mu.backends.protocol import Backend, NeedsTuning
+from mu.backends.protocol import Backend
 
 _default_backend: Backend | None = None
 
@@ -20,4 +20,4 @@ def default_backend() -> Backend:
     return _default_backend
 
 
-__all__ = ["Backend", "NeedsTuning", "default_backend"]
+__all__ = ["Backend", "default_backend"]

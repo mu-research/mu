@@ -11,10 +11,10 @@ import ctypes
 
 import pytest
 
-from mu.backends.c.lower import lower
-from mu.backends.c.runtime import CompiledKernel, compile_source
+from mu.backends.c.runtime import compile_region
 from mu.device import CpuAllocator, CpuCompiler, CpuDevice
 from mu.executor.interpreter import Executor
+from mu.region_groups import build_region
 from mu.scheduler import Scheduler
 from mu.storage import Buffer
 from mu.stitch import Op, Stitch
@@ -105,12 +105,10 @@ def test_injected_allocator_routes_output_allocation():
     ex = Executor(stitch)
     compute = [n for n in groups[0].nodes if n.op not in (Op.INPUT, Op.CONST)]
     values = _values_for(ex, stitch)
-    from mu.kernel_ir import build_kernel
-
-    kernel = build_kernel(
-        list(groups[0].nodes), out.node, lambda n: ex._resolve_for_kernel(n, values)
+    region = build_region(
+        compute, out.node, lambda n: ex._resolve_for_kernel(n, values)
     )
-    cc = CompiledKernel(kernel, compile_source(lower(kernel)), allocator=alloc)
+    cc = compile_region(region, allocator=alloc)
     assert cc._allocator is alloc
     buf = cc.run(ex._bind_buffers(compute, values))
     assert seen == [buf.nbytes]

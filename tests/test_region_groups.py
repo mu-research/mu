@@ -1,28 +1,20 @@
-"""Region builders for legacy composed groups (Stage 3.5a-2, no route switch)."""
+"""Region builders for scheduled composed groups (differential vs interpreter)."""
 
 import numpy as np
 import pytest
 
-from mu.backends.c.lower import lower
-from mu.backends.c.region import lower_region
-from mu.backends.c.runtime import (
-    CompiledKernel,
-    _RegionKernel,
-    compile_group,
-    compile_region,
-    compile_source,
-)
-from mu.executor.routing import route_group
-from mu.executor.slots import group_terminals
+from mu.backends.c.runtime import compile_region
 from mu.dtype import dtypes
 from mu.executor.interpreter import Executor, materialize_view
-from mu.kernel_ir import build_kernel
+from mu.executor.routing import route_group
+from mu.executor.slots import group_terminals
 from mu.region_groups import (
     build_region,
     copy_region,
     elementwise_multi_region,
-    region_from_kernel,
 )
+from mu.region_ir import For, Reduce
+from mu.region_ir import UnsupportedKernel
 from mu.scheduler import Scheduler
 from mu.stitch import Node, Op, Stitch
 from mu.storage import Handle, View
@@ -58,21 +50,27 @@ def _group_parts(stitch, terminal):
     return compute, ex, values, resolve
 
 
-def _check(t, *, generic=False, exact=True):
+def _find(stmts, kind):
+    for st in stmts:
+        if isinstance(st, kind):
+            return st
+        if isinstance(st, For):
+            found = _find(st.body, kind)
+            if found is not None:
+                return found
+    return None
+
+
+def _check(t, *, generic=False):
     stitch = Stitch(t.node)
     compute, ex, values, resolve = _group_parts(stitch, t.node)
-    kernel = build_kernel(compute, t.node, resolve)
-    region = region_from_kernel(kernel)
-    inputs = [kb.buffer for kb in kernel.inputs]
-    c_out = compile_group(compute, t.node, resolve).run(
-        ex._bind_buffers(compute, values)
-    )
-    region_out = compile_region(region).run(inputs)
+    region = build_region(compute, t.node, resolve)
+    inputs = ex._bind_buffers(compute, values)
+    compiled = compile_region(region)
+    region_out = compiled.run(inputs)
     if generic:
         generic_out = compile_region(region, matmul_schedule="generic").run(inputs)
         assert generic_out.to_list() == region_out.to_list()
-    if exact:
-        assert region_out.to_list() == c_out.to_list()
     ref = Executor(Stitch(t.node)).run()
     assert np.allclose(
         np.asarray(region_out.to_list(), dtype=np.float64),
@@ -80,10 +78,10 @@ def _check(t, *, generic=False, exact=True):
         rtol=1e-4,
         atol=1e-5,
     )
-    return region, region_out.to_list()
+    return region, region_out.to_list(), compiled
 
 
-def test_elementwise_region_matches_kernel():
+def test_elementwise_region_matches_interpreter():
     rng = np.random.default_rng(0)
     a = Tensor(rng.standard_normal((3, 5)).tolist())
     b = Tensor(rng.standard_normal((3, 5)).tolist())
@@ -106,7 +104,19 @@ def test_elementwise_int_region():
     _check(a + b * a)
 
 
-def test_reduction_regions_match_kernel():
+def test_elementwise_int_division_rejected():
+    a = Tensor([[4, 6]])
+    b = Tensor([[2, 3]])
+    t = a / b
+    stitch = Stitch(t.node)
+    compute, ex, values, resolve = _group_parts(stitch, t.node)
+    with pytest.raises(UnsupportedKernel, match="division"):
+        build_region(compute, t.node, resolve)
+    out = Executor(stitch).run_candidates(Scheduler(stitch).schedule(), backend="c")
+    assert out.data == pytest.approx([2.0, 2.0])
+
+
+def test_reduction_regions_match_interpreter():
     rng = np.random.default_rng(2)
     a = Tensor(rng.standard_normal((3, 4, 2)).tolist())
     _check(a.sum(dim=1))
@@ -117,21 +127,56 @@ def test_reduction_regions_match_kernel():
     _check(a.max(dim=0))
 
 
-def test_reduction_explicit_acc_dtype_region():
-    rng = np.random.default_rng(3)
-    a = Tensor(rng.standard_normal((4, 5)).tolist())
-    out = a.sum(dim=1)
-    stitch = Stitch(out.node)
-    compute, ex, values, resolve = _group_parts(stitch, out.node)
-    for dtype in (dtypes.float32, dtypes.float64):
-        kernel = build_kernel(compute, out.node, resolve)
-        kernel.acc_dtype = dtype
-        region = region_from_kernel(kernel)
-        c_out = CompiledKernel(kernel, compile_source(lower(kernel))).run(
-            ex._bind_buffers(compute, values)
+def test_reduction_region_numeric_metadata():
+    a = Tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
+    region, _, compiled = _check(a.sum(dim=1))
+    red = _find(region.body, Reduce)
+    assert red is not None and red.acc_dtype is dtypes.float64
+    assert compiled.reduce is not None
+    assert compiled.matmul is None and compiled.write is None
+
+
+def test_reduction_empty_axis_and_empty_axes():
+    _check(Tensor([]).sum())
+    _check(Tensor([[1.0, 2.0], [3.0, 4.0]]).sum(dim=()))
+
+
+def test_reduction_dtype_changing_epilogue_rejected():
+    a = Tensor([[1.0, 2.0], [3.0, 4.0]])
+    t = a.sum(dim=1).eq(0.0)
+    stitch = Stitch(t.node)
+    compute, ex, values, resolve = _group_parts(stitch, t.node)
+    with pytest.raises(UnsupportedKernel, match="preserve dtype"):
+        build_region(compute, t.node, resolve)
+    out = Executor(stitch).run_candidates(Scheduler(stitch).schedule(), backend="c")
+    assert out.data == [False, False]
+
+
+def test_reduction_axes_mismatch_rejected():
+    t = Tensor([[1.0, 2.0], [3.0, 4.0]]).sum()
+    t.node.arg = (0, 1, 2)
+    stitch = Stitch(t.node)
+    group = _group_for(stitch, t.node)
+    compute = [n for n in group.nodes if n.op not in (Op.INPUT, Op.CONST)]
+    with pytest.raises(ValueError, match="axes"):
+        build_region(
+            compute,
+            t.node,
+            lambda n: (_ for _ in ()).throw(AssertionError("unreachable")),
         )
-        region_out = compile_region(region).run([kb.buffer for kb in kernel.inputs])
-        assert region_out.to_list() == c_out.to_list()
+
+
+def test_max_empty_axis_rejected():
+    t = Tensor([]).max()
+    stitch = Stitch(t.node)
+    group = _group_for(stitch, t.node)
+    compute = [n for n in group.nodes if n.op not in (Op.INPUT, Op.CONST)]
+    with pytest.raises(UnsupportedKernel, match="empty"):
+        build_region(
+            compute,
+            t.node,
+            lambda n: (_ for _ in ()).throw(AssertionError("unreachable")),
+        )
 
 
 @pytest.mark.parametrize(
@@ -178,15 +223,31 @@ def test_reduction_explicit_acc_dtype_region():
             Tensor(rng.standard_normal((4, 4)).tolist())
         ),
         lambda rng: Tensor([[1, 2], [3, 4]]).matmul(Tensor([[5, 6], [7, 8]])) + 1,
+        lambda rng: (
+            Tensor(rng.standard_normal((4, 6)).tolist()).matmul(
+                Tensor(rng.standard_normal((6, 5)).tolist())
+            )
+            * 2.0
+            + 1.0
+        ),
     ],
 )
-def test_matmul_regions_match_kernel_and_generic(make):
+def test_matmul_regions_match_interpreter_and_generic(make):
     rng = np.random.default_rng(4)
-    t = make(rng)
-    _check(t, generic=True)
+    _check(make(rng), generic=True)
 
 
-def test_write_region_matches_kernel():
+def test_matmul_bool_rejected():
+    a = Tensor([[True, False], [False, True]])
+    b = Tensor([[True, True], [False, False]])
+    t = a.matmul(b)
+    stitch = Stitch(t.node)
+    compute, ex, values, resolve = _group_parts(stitch, t.node)
+    with pytest.raises(UnsupportedKernel, match="bool"):
+        build_region(compute, t.node, resolve)
+
+
+def test_write_region_matches_interpreter():
     x = Tensor([[1.0, 2.0], [3.0, 4.0]])
     node = Node(
         op=Op.PAD,
@@ -198,14 +259,13 @@ def test_write_region_matches_kernel():
     pad = Tensor(node=node, shape=(2, 4), dtype=x.dtype)
     stitch = Stitch(pad.node)
     compute, ex, values, resolve = _group_parts(stitch, pad.node)
-    kernel = build_kernel(compute, pad.node, resolve)
-    region = region_from_kernel(kernel)
-    c_out = compile_group(compute, pad.node, resolve).run(
-        ex._bind_buffers(compute, values)
-    )
-    region_out = compile_region(region).run([kb.buffer for kb in kernel.inputs])
-    assert region_out.to_list() == c_out.to_list()
+    region = build_region(compute, pad.node, resolve)
+    compiled = compile_region(region)
+    inputs = ex._bind_buffers(compute, values)
+    region_out = compiled.run(inputs)
     assert region_out.to_list() == [0.0, 1.0, 2.0, 0.0, 0.0, 3.0, 4.0, 0.0]
+    assert compiled.write is not None
+    assert compiled.matmul is None and compiled.reduce is None
 
 
 def test_copy_region_matches_materialize():
@@ -229,10 +289,9 @@ def test_elementwise_multi_output_region():
     ex = Executor(stitch)
     values = _values(ex, stitch)
     resolve = lambda n: ex._resolve_for_kernel(n, values)  # noqa: E731
-    # Use nodes in the group and both the interior and final terminal.
     region = elementwise_multi_region(compute, [y.node, z.node], resolve)
     assert region.n_outputs == 2
-    inputs = [kb.buffer for kb in build_kernel(compute, z.node, resolve).inputs]
+    inputs = ex._bind_buffers(compute, values)
     outs = compile_region(region).run(inputs)
     assert len(outs) == 2
     ref_y = Executor(Stitch(y.node)).run()
@@ -261,89 +320,10 @@ def test_keep_prologue_terminal_builds_regions():
     assert len(terminals) >= 1
     for terminal in terminals:
         sub = route.prologue if terminal in route.pro_set else compute
-        kernel = build_kernel(sub, terminal, resolve)
-        region = region_from_kernel(kernel)
-        c_out = compile_group(sub, terminal, resolve).run(ex._bind_buffers(sub, values))
-        region_out = compile_region(region).run([kb.buffer for kb in kernel.inputs])
-        assert region_out.to_list() == c_out.to_list()
-
-
-def test_write_region_direct_matches_kernel_conversion():
-    x = Tensor([[1.0, 2.0], [3.0, 4.0]])
-    node = Node(op=Op.PAD, inputs=[x.node], shape=(2, 4), dtype=x.dtype, arg=(1, 1))
-    pad = Tensor(node=node, shape=(2, 4), dtype=x.dtype)
-    stitch = Stitch(pad.node)
-    compute, ex, values, resolve = _group_parts(stitch, pad.node)
-    direct = build_region(compute, pad.node, resolve)
-    kernel = build_kernel(compute, pad.node, resolve)
-    converted = region_from_kernel(kernel)
-    assert lower_region(direct) == lower_region(converted)
-    inputs = [kb.buffer for kb in kernel.inputs]
-    assert (
-        compile_region(direct).run(inputs).to_list()
-        == compile_region(converted).run(inputs).to_list()
-        == [0.0, 1.0, 2.0, 0.0, 0.0, 3.0, 4.0, 0.0]
-    )
-    rk = _RegionKernel(direct)
-    assert rk.write is not None and rk.matmul is None and rk.reduce is None
-
-
-@pytest.mark.parametrize(
-    "make",
-    [
-        lambda rng: (
-            Tensor(rng.standard_normal((3, 4)).tolist()) * 2.0
-            + Tensor(rng.standard_normal((3, 4)).tolist())
-        ),
-        lambda rng: Tensor(rng.standard_normal((3, 4)).tolist()).permute(1, 0).exp(),
-        lambda rng: Tensor([[1, 2], [3, 4]]) + Tensor([[5, 6], [7, 8]]) * 2,
-        lambda rng: Tensor(rng.standard_normal((3, 4, 2)).tolist()).sum(dim=1),
-        lambda rng: Tensor(rng.standard_normal((3, 4, 2)).tolist()).max(dim=2),
-        lambda rng: Tensor(rng.standard_normal((3, 4, 2)).tolist()).sum(),
-        lambda rng: (Tensor(rng.standard_normal((2, 4)).tolist()) * 2.0).sum(dim=0),
-        lambda rng: Tensor([[1.0, 2.0], [3.0, 4.0]]).sum(dim=()),
-        lambda rng: Tensor([]).sum(),
-        lambda rng: Tensor(rng.standard_normal((4, 6)).tolist()).matmul(
-            Tensor(rng.standard_normal((6, 5)).tolist())
-        ),
-        lambda rng: Tensor(rng.standard_normal((2, 4, 6)).tolist()).matmul(
-            Tensor(rng.standard_normal((2, 6, 5)).tolist())
-        ),
-        lambda rng: Tensor(rng.standard_normal((4, 6)).tolist()).matmul(
-            Tensor(rng.standard_normal((5, 6)).tolist()).permute(1, 0)
-        ),
-        lambda rng: (
-            (Tensor(rng.standard_normal((4, 6)).tolist()) * 2.0).matmul(
-                Tensor(rng.standard_normal((6, 5)).tolist())
-            )
-            * 3.0
-        ),
-        lambda rng: (lambda x: x.matmul(x))(
-            Tensor(rng.standard_normal((4, 4)).tolist())
-        ),
-    ],
-)
-def test_direct_region_builder_matches_kernel_conversion(make):
-    rng = np.random.default_rng(9)
-    t = make(rng)
-    stitch = Stitch(t.node)
-    compute, ex, values, resolve = _group_parts(stitch, t.node)
-    direct = build_region(compute, t.node, resolve)
-    kernel = build_kernel(compute, t.node, resolve)
-    converted = region_from_kernel(kernel)
-    assert direct == converted
-    assert lower_region(direct) == lower_region(converted)
-    inputs = [kb.buffer for kb in kernel.inputs]
-    assert (
-        compile_region(direct).run(inputs).to_list()
-        == compile_region(converted).run(inputs).to_list()
-    )
-    rk = _RegionKernel(direct)
-    assert (rk.write is not None) == (kernel.write is not None)
-    assert (rk.reduce is not None) == (kernel.reduce is not None)
-    assert (rk.matmul is not None) == (kernel.matmul is not None)
-    if kernel.matmul is not None:
-        assert rk.matmul.k == kernel.matmul.k
+        region = build_region(sub, terminal, resolve)
+        region_out = compile_region(region).run(ex._bind_buffers(sub, values))
+        ref = Executor(Stitch(terminal)).run()
+        assert np.allclose(region_out.to_list(), ref.data, rtol=1e-4, atol=1e-5)
 
 
 def test_direct_batched_matmul_marks_batch_axes_parallel():
@@ -356,3 +336,26 @@ def test_direct_batched_matmul_marks_batch_axes_parallel():
     region = build_region(compute, t.node, resolve)
     assert region.name == "matmul"
     assert region.body[0].axis.kind == "parallel"
+
+
+def test_build_region_rejects_terminal_not_in_group():
+    a = Tensor([1.0, 2.0])
+    b = Tensor([3.0, 4.0])
+    out = a + b
+    stitch = Stitch(out.node)
+    ex = Executor(stitch)
+    with pytest.raises(ValueError, match="terminal"):
+        build_region([], out.node, lambda n: ex._resolve_for_kernel(n, {}))
+
+
+def test_compiled_region_metadata_for_kinds():
+    a = Tensor([[1.0, 2.0], [3.0, 4.0]])
+    b = Tensor([[5.0, 6.0], [7.0, 8.0]])
+    _, _, mm = _check(a.matmul(b), generic=True)
+    assert mm.matmul is not None and mm.matmul.k == 2
+    assert mm.reduce is None and mm.write is None
+    _, _, red = _check(a.sum(dim=1))
+    assert red.reduce is not None
+    assert red.matmul is None and red.write is None
+    _, _, elem = _check(a + b)
+    assert elem.write is None and elem.matmul is None and elem.reduce is None

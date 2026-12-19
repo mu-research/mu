@@ -407,7 +407,7 @@ def test_fused_backward_gradcheck(monkeypatch):
 
 
 def test_fused_backward_capture_refused():
-    from mu.kernel_ir import UnsupportedKernel
+    from mu.region_ir import UnsupportedKernel
     from mu.tensor.autograd import grad_expressions
 
     rng = np.random.default_rng(15)

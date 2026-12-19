@@ -1,10 +1,11 @@
-"""Stage 1 S1.2: the unified reduction runtime and capture path."""
+"""Reduction capture/replay and symbolic rejection through the region path."""
 
 import pytest
 
 from mu.dim import Var
 from mu.executor.interpreter import Executor
-from mu.kernel_ir import UnsupportedKernel, build_kernel
+from mu.region_groups import build_region
+from mu.region_ir import UnsupportedKernel
 from mu.scheduler import Scheduler
 from mu.stitch import Stitch
 from mu.tensor.core import Tensor
@@ -27,4 +28,4 @@ def test_unified_reduction_rejects_symbolic_shape():
     b = Tensor([1.0]).expand(Var("B"))
     node = b.sum().node
     with pytest.raises(UnsupportedKernel, match="symbolic"):
-        build_kernel([node], node, lambda n: ("buf", b.buffer, (Var("B"),), (1,), 0))
+        build_region([node], node, lambda n: ("buf", b.buffer, (Var("B"),), (1,), 0))

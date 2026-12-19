@@ -13,13 +13,13 @@ autograd, and a compiled C backend with zero runtime dependencies.
 
 ## Understand the system
 
-- [Architecture](architecture.md) — graph, scheduler, kernel IR, C backend,
+- [Architecture](architecture.md) — graph, scheduler, region IR, C backend,
   device seam.
 - [Lowering IR roadmap](lowering-ir.md) — target IR, staged migration, gates.
 - [Fused-region IR contract](region-ir.md) — Stage 3 descriptor, legality, and
   gates.
-- [Single lowering IR contract](single-ir-contract.md) — accepted migration of
-  composed `Kernel` groups onto the region IR (starts 3.5a-1).
+- [Single lowering IR contract](single-ir-contract.md) — completed migration of
+  composed groups onto the one region IR (3.5a-1 through 3.5c).
 - [Duplication audit](duplication-audit.md) — where one decision is implemented
   more than once, which copies are deliberate, and the collapse order.
 - [Performance](performance.md) — workloads, commands, measured numbers, and
@@ -82,7 +82,7 @@ Python floats and `zeros`/`ones`/`randn` default to float32. `dtypes` defines
 ### Errors
 
 Shape, dtype, and rank errors raise `ValueError` or `TypeError` at graph-build
-time. Unsupported compiled kernels raise `mu.kernel_ir.UnsupportedKernel`; the
+time. Unsupported compiled regions raise `mu.region_ir.UnsupportedKernel`; the
 executor falls back to the interpreter where it can.
 
 ## Project layout

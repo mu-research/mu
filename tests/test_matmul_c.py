@@ -1,12 +1,12 @@
-"""Phase 6 (matmul hot path): tiled C matmul vs interpreter vs NumPy."""
+"""Matmul C path: tiled region lowering vs interpreter vs NumPy."""
 
 import numpy as np
 import pytest
 
-from mu.backends.c import tune
-from mu.backends.c.lower import lower
+from mu.backends.c.region import lower_region
 from mu.executor.interpreter import Executor
-from mu.kernel_ir import UnsupportedKernel, build_kernel
+from mu.region_groups import build_region
+from mu.region_ir import UnsupportedKernel
 from mu.scheduler import Scheduler
 from mu.stitch import Op, Stitch
 from mu.storage import Handle
@@ -99,7 +99,7 @@ def test_matmul_bool_falls_back_to_interp():
     assert out.data == [1, 1, 0, 0]
 
 
-def test_build_kernel_matmul_rejects():
+def test_build_region_matmul_rejects():
     from mu.dim import Var
 
     a = Tensor([[1.0, 2.0]])
@@ -107,34 +107,14 @@ def test_build_kernel_matmul_rejects():
     stitch = Stitch((a.matmul(b)).node)
     (node,) = [n for n in stitch.topo_sort() if n.op is Op.MATMUL]
     with pytest.raises(ValueError, match="terminal"):
-        build_kernel([], node, lambda n: None)
+        build_region([], node, lambda n: None)
     bv = Var("B")
     with pytest.raises(UnsupportedKernel, match="symbolic"):
-        build_kernel(
+        build_region(
             [node],
             node,
             lambda n: ("buf", None, (bv, 1), (1, 1), 0),
         )
-
-
-def test_tile_choice_is_cached(monkeypatch):
-    monkeypatch.setenv("MU_LEGACY_KERNEL", "1")
-    a = Tensor([[1.0, 2.0], [3.0, 4.0]])
-    b = Tensor([[5.0, 6.0], [7.0, 8.0]])
-    stitch = Stitch((a.matmul(b)).node)
-    groups = Scheduler(stitch).schedule()
-    ex = Executor(stitch)
-    shape_key = (2, 2, 2, "float", 32)
-    tune._TILE_CHOICE_CACHE.pop(shape_key, None)
-    tune._MATMUL_TUNE_LOG.pop(shape_key, None)
-    try:
-        ex.run_candidates(groups, backend="c")
-        first = tune._TILE_CHOICE_CACHE[shape_key]
-        ex.run_candidates(groups, backend="c")
-        assert tune._TILE_CHOICE_CACHE[shape_key] == first
-    finally:
-        tune._TILE_CHOICE_CACHE.pop(shape_key, None)
-        tune._MATMUL_TUNE_LOG.pop(shape_key, None)
 
 
 def test_w2_end_to_end_compiled():
@@ -151,83 +131,30 @@ def test_w2_end_to_end_compiled():
     assert ex.stats["c_launches"] == 1
 
 
-def _large_pair(m, n, k, seed):
-    rng = np.random.default_rng(seed)
-    a = (rng.standard_normal((m, k), dtype=np.float32) * 0.1).astype(np.float32)
-    b = (rng.standard_normal((k, n), dtype=np.float32) * 0.1).astype(np.float32)
-    assert m * n * k >= tune._MATMUL_TUNE_MIN_WORK
-    return a, b
-
-
-def _pop_tune_keys(shape_key):
-    tune._TILE_CHOICE_CACHE.pop(shape_key, None)
-    tune._MATMUL_TUNE_LOG.pop(shape_key, None)
-
-
-def test_default_tiles_when_tuning_disabled(monkeypatch):
-    monkeypatch.delenv("MU_TUNE", raising=False)
-    monkeypatch.setenv("MU_LEGACY_KERNEL", "1")
-    a, b = _large_pair(64, 32, 512, seed=0)
-    shape_key = (64, 32, 512, "float", 32)
-    _pop_tune_keys(shape_key)
-    try:
-        out, _ = realize_c(Tensor(a.tolist()).matmul(Tensor(b.tolist())))
-        assert_close(out, a @ b)
-        assert tune._TILE_CHOICE_CACHE[shape_key] == tune._MATMUL_DEFAULT_TILES
-        assert tune._MATMUL_TUNE_LOG[shape_key]["skipped"] == "tuning disabled"
-    finally:
-        _pop_tune_keys(shape_key)
-
-
-def test_tuning_runs_when_opted_in(monkeypatch):
-    monkeypatch.setenv("MU_TUNE", "1")
-    monkeypatch.setenv("MU_LEGACY_KERNEL", "1")
-    a, b = _large_pair(48, 48, 500, seed=1)
-    shape_key = (48, 48, 500, "float", 32)
-    _pop_tune_keys(shape_key)
-    try:
-        out, _ = realize_c(Tensor(a.tolist()).matmul(Tensor(b.tolist())))
-        assert_close(out, a @ b)
-        entry = tune._MATMUL_TUNE_LOG[shape_key]
-        assert "times" in entry and entry["winner"] in tune._MATMUL_TILE_CHOICES
-    finally:
-        _pop_tune_keys(shape_key)
-
-
-def _bool_float_pair():
+def test_bool_matmul_falls_back_and_float_compiles():
     rng = np.random.default_rng(7)
-    a = (rng.random((4, 4)) < 0.5).tolist()
-    b = (rng.standard_normal((4, 4)) * 0.5).tolist()
-    return np.asarray(a, dtype=np.float64), np.asarray(b, dtype=np.float64)
+    a_bool = (rng.random((4, 4)) < 0.5).astype(np.float64)
+    b = rng.standard_normal((4, 4)) * 0.5
+    t_bool = Tensor(a_bool.astype(bool).tolist()).matmul(Tensor(b.tolist()))
+    out_b, ex = realize_c(t_bool)
+    assert ex.stats["c_launches"] == 1
+    assert_close(out_b, a_bool.astype(bool).astype(np.float64) @ b)
 
-
-def _matmul_source(t):
-    stitch = Stitch(t.node)
-    groups = Scheduler(stitch).schedule()
-    ex = Executor(stitch)
+    t_float = Tensor(b.tolist()).matmul(Tensor(b.tolist()))
+    out_f, ex_f = realize_c(t_float)
+    assert ex_f.stats["c_launches"] == 1
+    assert_close(out_f, b @ b)
+    stitch = Stitch(t_float.node)
+    group = Scheduler(stitch).schedule()[0]
+    ex2 = Executor(stitch)
     values = {}
     for n in stitch.topo_sort():
         if n.op is Op.INPUT:
             values[n] = Handle(node=n, shape=n.shape, dtype=n.dtype, buffer=n.value)
         elif n.op is Op.CONST:
             values[n] = n.value
-    compute = [n for n in groups[0].nodes if n.op not in (Op.INPUT, Op.CONST)]
-    kernel = build_kernel(compute, t.node, lambda n: ex._resolve_for_kernel(n, values))
-    return lower(kernel)
-
-
-def test_bool_and_float_matmul_lower_differently():
-    a_f, b_f = _bool_float_pair()
-    bool_src = _matmul_source(
-        Tensor(a_f.astype(bool).tolist()).matmul(Tensor(b_f.tolist()))
+    compute = [n for n in group.nodes if n.op not in (Op.INPUT, Op.CONST)]
+    region = build_region(
+        compute, t_float.node, lambda n: ex2._resolve_for_kernel(n, values)
     )
-    float_src = _matmul_source(Tensor(b_f.tolist()).matmul(Tensor(b_f.tolist())))
-    assert bool_src != float_src
-
-    out_b, ex = realize_c(
-        Tensor(a_f.astype(bool).tolist()).matmul(Tensor(b_f.tolist()))
-    )
-    assert_close(out_b, a_f.astype(bool).astype(np.float64) @ b_f)
-    assert ex.stats["c_launches"] == 1
-    out_f, _ = realize_c(Tensor(b_f.tolist()).matmul(Tensor(b_f.tolist())))
-    assert_close(out_f, b_f @ b_f)
+    assert "mu_mm_tile" in lower_region(region)

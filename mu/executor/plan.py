@@ -4,15 +4,14 @@
 and roots) so planning stays out of the executor core without a base class.
 """
 
-from mu.backends import NeedsTuning
 from mu.dim import is_contiguous, is_one, strides_for_shape
-from mu.kernel_ir import UnsupportedKernel
 from mu.region_groups import build_region
+from mu.region_ir import UnsupportedKernel
 from mu.stitch import FAMILY, Op
 from mu.storage import Handle, View
 
 from .fingerprint import _fingerprint_group
-from .routing import GroupKeys, MatmulRoute, legacy_kernel_path, route_group
+from .routing import GroupKeys, MatmulRoute, route_group
 from .session import _PlannedBase
 
 
@@ -28,7 +27,7 @@ class Planner:
         INPUT nodes use their real buffers; views mirror `_execute_view`
         address math onto placeholder bases; computed nodes get fresh
         contiguous placeholders. Anything unmodelable raises and the
-        session builder falls back to the legacy per-group path.
+        session builder falls back to direct per-group compilation.
         """
         values = {}
         for node in topo:
@@ -121,12 +120,10 @@ class Planner:
     def plan_into(self, candidates, keep, replay, session):
         """Register plannable C groups of this graph into a session.
 
-        Planning is static (no execution, no compilation): identical
-        sources to the legacy per-group path. Groups that already hit
-        `replay` or the session, need tuning buffers, or resist static
-        planning are skipped; execution serves them through the legacy
-        path with identical stats. Any planning failure degrades to
-        registering nothing, never to a wrong artifact.
+        Planning is static (no execution, no compilation). Groups that already
+        hit `replay` or the session, or resist static planning, are skipped;
+        execution compiles them directly with identical stats. Any planning
+        failure degrades to registering nothing, never to a wrong artifact.
         """
         consumers: dict = {}
         for node in self.ex.stitch.topo_sort():
@@ -170,7 +167,6 @@ class Planner:
                         continue
                 pos = {n: i for i, n in enumerate(compute)}
                 pos_pro = {n: i for i, n in enumerate(route.prologue)} if route else {}
-                use_region = not legacy_kernel_path()
                 for t in terminals:
                     sub, _kind, key = keys.terminal(t, pos, pos_pro)
                     if key is None:
@@ -179,22 +175,13 @@ class Planner:
                         continue
                     if key in session.compiled or key in session.plans:
                         continue
-                    if use_region:
-                        region = build_region(sub, t, resolve)
-                        kernel, source = self.ex.backend.plan_region(region)
-                    else:
-                        kernel, source = self.ex.backend.plan_group(sub, t, resolve)
+                    region = build_region(sub, t, resolve)
+                    planned_region, source = self.ex.backend.plan_region(region)
                     session.plans[key] = (
-                        "kernel",
-                        {"kernel": kernel, "source": source},
+                        "region",
+                        {"region": planned_region, "source": source},
                     )
-                # Views-only or exotic groups stay on the legacy path.
-            except (
-                UnsupportedKernel,
-                NeedsTuning,
-                KeyError,
-                TypeError,
-                ValueError,
-            ):
+                # Views-only or exotic groups fall back to direct compilation.
+            except (UnsupportedKernel, KeyError, TypeError, ValueError):
                 continue
         return session

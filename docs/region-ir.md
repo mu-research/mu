@@ -5,11 +5,13 @@ CPU region IR, C lowering, fused LayerNorm and attention builders, the
 scheduler matchers, route, and policy are in place (both attention and
 LayerNorm run through the region route); the composed path remains the
 fallback. The CPU region schedule threads a top-level `parallel` axis on macOS
-(GCD), elementwise/reduction `Kernel` groups are now threaded too, and the
-Matmul stage uses 4-wide j-block accumulators with hoisted base indices; tiles
-and scratchpad are honored by the IR but not yet used for blocking.
-Capture/replay records region calls and their view copies and replays them
-through `CompiledKernel.run_into`. Stage 3B is wired: the attention backward
+(GCD), composed elementwise/reduction groups are threaded too, and the
+Matmul stage uses 4-wide j-block accumulators with hoisted base indices; the
+C-local tiled matmul schedule is used for scratchpad fused stages and the
+tile-buffer schedule for global composed stages. Stage 3.5c deleted the legacy
+`Kernel` lowering: `Region` is the only execution IR for composed and fused
+groups. Capture/replay records region calls and their view copies and replays
+them through `CompiledRegion.run_into`. Stage 3B is wired: the attention backward
 region (`attention_backward_region`: dq/dk/dv from q/k/v/dout and the forward
 output, tiled softmax recompute, no S x S scratch, `n_outputs=3`) is selected by
 the autograd seam, routed through a multi-output runner, and matches composed
@@ -41,9 +43,10 @@ and head, because each stage is its own kernel. Measured on `(B, H, S, D) =
 | forward | 2.05 | 528 MiB | 8.22 GiB |
 | forward + backward | 7.31 | 1.84 GiB | 29.27 GiB |
 
-The current `Kernel` holds one stage (fused, reduce, matmul, or write) and the
-scheduler never mixes matmul and reduction, so `matmul -> softmax -> matmul`
-cannot be expressed at all. This is a capability ceiling, not just a cost.
+Before Stage 3, the `Kernel` held one stage (fused, reduce, matmul, or write)
+and the scheduler never mixed matmul and reduction, so
+`matmul -> softmax -> matmul` could not be expressed at all. This is a
+capability ceiling, not just a cost.
 
 ## Decision
 
@@ -56,8 +59,8 @@ parallel annotations (and tile factors), and buffers carry an address space
 (`global` or `scratchpad`). Nothing CPU-specific is baked in. The CPU backend
 treats every buffer as `global` and every annotated axis as serial; a GPU
 backend maps the same annotations to grid/threadgroup/simdgroup and shared
-memory. Numeric policy is explicit too: `Kernel.acc_dtype` and the region
-descriptor's `dtype`, `acc_dtype`, and `stat_dtype` select storage,
+memory. Numeric policy is explicit too: the region stage's `acc_dtype` and the
+region descriptor's `dtype`, `acc_dtype`, and `stat_dtype` select storage,
 accumulation, and softmax-stat dtypes, so a backend never inherits a hardcoded
 accumulator (for example `double`, which Metal does not have).
 
@@ -65,8 +68,8 @@ accumulator (for example `double`, which Metal does not have).
   **region builders**; there is no typed `Attention` stage. LayerNorm lands
   first as the cheaper validation, so generality is proven rather than
   declared.
-- The existing `Kernel` stages stay. They migrate to regions only if a measured
-  workload justifies it.
+- The existing composed stages were folded onto the region IR in 3.5 (measured
+  in [Performance](performance.md)); no separate `Kernel` IR remains.
 - The composed attention path stays as the correctness oracle, the fallback for
   unsupported patterns, and the training path until 3B lands.
 - Selection goes through one predicate, `should_fuse_region(desc, backend)`,
@@ -125,7 +128,7 @@ multi-output runner that allocates every output and passes outputs then inputs
 in the emitter's buffer order. The scheduler groups the marker output nodes of
 one call; a graph that needs only a subset of the outputs (for example a
 restricted `targets` list) still runs the kernel and stores the present ones.
-Session kind stays `kernel`, and `CompiledStep` remains on the composed path
+Session kind is `region`, and `CompiledStep` remains on the composed path
 because multi-output region capture is refused with `UnsupportedKernel` for
 now; forward region capture/replay is unchanged.
 
@@ -250,7 +253,8 @@ backward that matches the composed reference and gradcheck.
 
 ## Non-goals
 
-- Replacing the existing `Kernel` stages in Stage 3.
+- Adding typed per-pattern stages; the composed stages were folded onto the one
+  `Region` IR in Stage 3.5.
 - A general compiler beyond the tested region scope.
 - Bool/padding/window masks, cross-attention, GQA, dropout, RoPE, KV cache, or
   GPU.
