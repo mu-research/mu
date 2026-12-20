@@ -1,15 +1,11 @@
-"""N-D batched matmul: B1 is interp + shape + VJP (no kernel changes).
-
-The unified matmul stage handles N-D shapes; these tests keep the
-interpreter parity and add compiled-source coverage.
-"""
+"""N-D batched matmul: interpreter parity, compiled region coverage, and VJP."""
 
 import numpy as np
 import pytest
 
 from mu.executor.interpreter import Executor, ReplayCache
 from mu.scheduler import Scheduler
-from mu.stitch import Op, Stitch
+from mu.stitch import Stitch
 from mu.tensor.core import Tensor
 from tests.gradcheck import gradcheck
 
@@ -94,97 +90,6 @@ def test_matmul_nd_epilogue_compiles_to_c():
         (a @ b) * 2.0,
         rtol=1e-4,
     )
-
-
-def _canonical_kernel(extra=None):
-    from mu.dim import strides_for_shape
-    from mu.kernel_ir import build_kernel
-
-    a = Tensor([[1.0, 2.0], [3.0, 4.0]])
-    b = Tensor([[5.0, 6.0], [7.0, 8.0]])
-    t = a.matmul(b) if extra is None else extra(a.matmul(b))
-    stitch = Stitch(t.node)
-    cand = Scheduler(stitch).schedule()[0]
-    nodes = [n for n in cand.nodes if n.op not in (Op.INPUT, Op.CONST)]
-
-    def resolve(n):
-        if n.op is Op.INPUT:
-            return ("buf", n.value, n.shape, tuple(strides_for_shape(n.shape)), 0)
-        if n.op is Op.CONST:
-            return ("lit", n.value, n.dtype.kind, n.dtype.bits)
-        raise AssertionError(n.op)
-
-    return build_kernel(nodes, t.node, resolve)
-
-
-def test_matmul_2d_source_byte_identical():
-    """Rank-2 must emit exactly the old C; the disk cache keys on source."""
-    from mu.backends.c.lower import lower
-
-    assert lower(_canonical_kernel()) == _PLAIN_2D_SOURCE
-    assert lower(_canonical_kernel(lambda t: t * 2.0)) == _EPILOGUE_2D_SOURCE
-
-
-_PLAIN_2D_SOURCE = """#include <stdint.h>
-#include <math.h>
-
-void kernel(float *restrict out, float *restrict in0, float *restrict in1) {
-  for (int64_t i = 0; i < 2; ++i) {
-    for (int64_t j = 0; j < 2; ++j) {
-      out[i * 2 + j] = 0;
-    }
-  }
-  for (int64_t i0 = 0; i0 < 2; i0 += 16) {
-    for (int64_t j0 = 0; j0 < 2; j0 += 16) {
-      for (int64_t k0 = 0; k0 < 2; k0 += 16) {
-        for (int64_t i = i0; i < ((i0 + 16) < 2 ? (i0 + 16) : 2); ++i) {
-          for (int64_t j = j0; j < ((j0 + 16) < 2 ? (j0 + 16) : 2); ++j) {
-            float acc = out[i * 2 + j];
-            for (int64_t kk = k0; kk < ((k0 + 16) < 2 ? (k0 + 16) : 2); ++kk) {
-              acc += (float)in0[(i*2) + (kk*1)] * (float)in1[(kk*2) + (j*1)];
-            }
-            out[i * 2 + j] = (float)acc;
-          }
-        }
-      }
-    }
-  }
-}
-"""
-
-_EPILOGUE_2D_SOURCE = """#include <stdint.h>
-#include <math.h>
-
-void kernel(float *restrict out, float *restrict in0, float *restrict in1) {
-  for (int64_t i = 0; i < 2; ++i) {
-    for (int64_t j = 0; j < 2; ++j) {
-      out[i * 2 + j] = 0;
-    }
-  }
-  for (int64_t i0 = 0; i0 < 2; i0 += 16) {
-    for (int64_t j0 = 0; j0 < 2; j0 += 16) {
-      for (int64_t k0 = 0; k0 < 2; k0 += 16) {
-        for (int64_t i = i0; i < ((i0 + 16) < 2 ? (i0 + 16) : 2); ++i) {
-          for (int64_t j = j0; j < ((j0 + 16) < 2 ? (j0 + 16) : 2); ++j) {
-            float acc = out[i * 2 + j];
-            for (int64_t kk = k0; kk < ((k0 + 16) < 2 ? (k0 + 16) : 2); ++kk) {
-              acc += (float)in0[(i*2) + (kk*1)] * (float)in1[(kk*2) + (j*1)];
-            }
-            out[i * 2 + j] = (float)acc;
-          }
-        }
-      }
-    }
-  }
-  for (int64_t i = 0; i < 2; ++i) {
-    for (int64_t j = 0; j < 2; ++j) {
-      float acc = out[i * 2 + j];
-      float t0 = (acc * 2.0);
-      out[i * 2 + j] = (float)t0;
-    }
-  }
-}
-"""
 
 
 def test_matmul_nd_gradcheck():

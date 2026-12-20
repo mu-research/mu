@@ -564,7 +564,7 @@ class Tensor(Handle):
         if backend == "interp":
             values = Executor(stitch).run()
         else:
-            candidates = Scheduler(stitch).schedule()
+            candidates = Scheduler(stitch, backend=backend).schedule()
             values = Executor(stitch).run_candidates(candidates, backend=backend)
         if len(roots) == 1:
             values = {roots[0]: values}

@@ -15,14 +15,17 @@ deciding whether to use it.
   can be added, but none is implemented.
 - macOS and Linux only. Windows is not supported.
 - A system C compiler (`cc`, `gcc`, or `clang`) is required at run time.
-- Matmul threading (`MU_THREADS`) uses GCD row splitting on macOS only;
-  other platforms run the portable serial kernel.
+- Matmul, elementwise, and reduction threading (`MU_THREADS`,
+  `MU_THREAD_MIN_WORK`, `MU_THREAD_MIN_ELEMS`) uses GCD row splitting on macOS
+  only; other platforms run the portable serial kernel.
 
 ## Models and operations
 
-- No convolution, embeddings, dropout, or attention masks.
-- `MultiHeadAttention` is unmasked self-attention with no positional encoding.
-- No cross-entropy, L1, or other losses; only `MSELoss`.
+- No convolution or dropout. Embeddings, positional encoding, and additive or
+  causal attention masks exist; bool/padding/window masks are not supported.
+- `MultiHeadAttention` accepts an optional additive mask, including the causal
+  `-inf` mask; positional encoding is separate in `TransformerLM`.
+- Losses cover MSE and cross-entropy; no L1 or other losses.
 - Only SGD: no Adam, momentum, weight decay, or schedulers.
 - No data loading, batching, or dataset utilities.
 - No model persistence: no `save`/`load`, no checkpoints on disk.
@@ -92,7 +95,7 @@ Add a family entry and `Op` member in `mu/stitch.py`, a shape rule in
 `ShapeInference`, a dtype rule through `mu/dtype.py`, a reference implementation
 in `mu/executor/interpreter.py`, and a gradient rule in `Tensor._vjp` (or an
 explicit deferral). Add differential and gradcheck tests. If it needs a compiled
-kernel, add a kernel builder, C lowering, and runtime support.
+kernel, add a region builder and C lowering support.
 
 ### How do I reproduce the benchmarks?
 

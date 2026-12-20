@@ -1,12 +1,13 @@
-"""Phase 3: KernelIR -> C vertical slice (PLAN Phase 3 exit)."""
+"""Region IR -> C codegen: structure, lowering shape, and execution parity."""
 
 import numpy as np
 import pytest
 
-from mu.backends.c.lower import lower
-from mu.backends.c.runtime import compile_group
+from mu.backends.c.region import lower_region
+from mu.backends.c.runtime import compile_region
 from mu.executor.interpreter import Executor
-from mu.kernel_ir import UnsupportedKernel, build_kernel
+from mu.region_groups import build_region
+from mu.region_ir import UnsupportedKernel
 from mu.scheduler import Scheduler
 from mu.stitch import Op, Stitch
 from mu.dtype import dtypes
@@ -20,43 +21,34 @@ def realize_c(t):
     return out, ex
 
 
-def test_kernel_ir_structure():
-    a = Tensor([1.0, 2.0])
-    b = Tensor([3.0, 4.0])
-    c = Tensor([5.0, 6.0])
-    out = a + b * c
+def _region_for(out):
     stitch = Stitch(out.node)
     groups = Scheduler(stitch).schedule()
     assert len(groups) == 1
-    values = {}
     ex = Executor(stitch)
+    values = {}
     for node in stitch.topo_sort():
         if node.op in (Op.INPUT, Op.CONST):
             values[node] = ex._execute_node(node, values)
-    kernel = build_kernel(
-        groups[0].nodes, out.node, lambda n: ex._resolve_for_kernel(n, values)
-    )
-    assert len(kernel.inputs) == 3
-    assert kernel.out_shape == (2,)
-    assert kernel.out_ref == ("tmp", 1)
-    assert [op for op, _, _ in kernel.ops] == [Op.MUL, Op.ADD]
+    compute = [n for n in groups[0].nodes if n.op not in (Op.INPUT, Op.CONST)]
+    return build_region(compute, out.node, lambda n: ex._resolve_for_kernel(n, values))
+
+
+def test_region_structure():
+    a = Tensor([1.0, 2.0])
+    b = Tensor([3.0, 4.0])
+    c = Tensor([5.0, 6.0])
+    region = _region_for(a + b * c)
+    assert region.name == "elementwise"
+    assert len(region.buffers) == 4
+    assert region.buffers[0].shape == (2,)
+    assert region.buffers[0].name == "out"
+    assert region.body[0].__class__.__name__ == "For"
 
 
 def test_lowered_c_shape():
     a = Tensor([1.0, 2.0])
-    out = a + a
-    stitch = Stitch(out.node)
-    groups = Scheduler(stitch).schedule()
-    values = {}
-    ex = Executor(stitch)
-    for node in stitch.topo_sort():
-        if node.op in (Op.INPUT, Op.CONST):
-            values[node] = ex._execute_node(node, values)
-    src = lower(
-        build_kernel(
-            groups[0].nodes, out.node, lambda n: ex._resolve_for_kernel(n, values)
-        )
-    )
+    src = lower_region(_region_for(a + a))
     assert "for (int64_t i0 = 0; i0 < 2; ++i0)" in src
     assert "out[" in src and "t0" in src
 
@@ -128,16 +120,6 @@ def test_int_div_falls_back_to_interp():
 
 def test_unsupported_dtype_raises():
     a = Tensor([1.0, 2.0], dtype=dtypes.float16)
-    stitch = Stitch((a + a).node)
-    groups = Scheduler(stitch).schedule()
-    values = {}
-    ex = Executor(stitch)
-    for node in stitch.topo_sort():
-        if node.op in (Op.INPUT, Op.CONST):
-            values[node] = ex._execute_node(node, values)
+    region = _region_for(a + a)
     with pytest.raises(UnsupportedKernel, match="no C type"):
-        compile_group(
-            groups[0].nodes,
-            groups[0].nodes[-1],
-            lambda n: ex._resolve_for_kernel(n, values),
-        )
+        compile_region(region)

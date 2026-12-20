@@ -1,11 +1,12 @@
-"""Compiled runners can write into a caller-provided (slot) buffer."""
+"""Compiled region runners can write into a caller-provided (slot) buffer."""
 
 import numpy as np
 import pytest
 
-from mu.backends.c.runtime import compile_copy, compile_group
+from mu.backends.c.runtime import compile_region
 from mu.dtype import dtypes
 from mu.executor.interpreter import Executor
+from mu.region_groups import build_region, copy_region
 from mu.scheduler import Scheduler
 from mu.stitch import Op, Stitch
 from mu.storage import Buffer, View
@@ -25,22 +26,25 @@ def _compute(groups):
     return [n for n in groups[0].nodes if n.op not in (Op.INPUT, Op.CONST)]
 
 
-def test_fused_run_into_matches_run():
-    a = Tensor([1.0, 2.0])
-    b = Tensor([3.0, 4.0])
-    out = a + b * 2.0
-    stitch = Stitch(out.node)
+def _compiled(t):
+    stitch = Stitch(t.node)
     groups = Scheduler(stitch).schedule()
     ex = Executor(stitch)
     values = _values(ex, stitch)
     compute = _compute(groups)
     resolve = lambda n: ex._resolve_for_kernel(n, values)  # noqa: E731
-    cc = compile_group(compute, out.node, resolve)
-    ins = ex._bind_buffers(compute, values)
+    region = build_region(compute, t.node, resolve)
+    return compile_region(region), ex._bind_buffers(compute, values)
+
+
+def test_fused_run_into_matches_run():
+    a = Tensor([1.0, 2.0])
+    b = Tensor([3.0, 4.0])
+    cc, ins = _compiled(a + b * 2.0)
 
     expected = cc.run(ins)
     slot = Buffer(bytearray(2 * 4), dtypes.float32)
-    cc.run_into(slot, ins)
+    assert cc.run_into(slot, ins) is slot
     assert slot.to_list() == pytest.approx(expected.to_list())
     assert slot.to_list() == pytest.approx([7.0, 10.0])
 
@@ -48,15 +52,7 @@ def test_fused_run_into_matches_run():
 def test_matmul_run_into_matches_run():
     a = Tensor([[1.0, 2.0], [3.0, 4.0]])
     b = Tensor([[5.0, 6.0], [7.0, 8.0]])
-    out = a.matmul(b)
-    stitch = Stitch(out.node)
-    groups = Scheduler(stitch).schedule()
-    ex = Executor(stitch)
-    values = _values(ex, stitch)
-    compute = _compute(groups)
-    resolve = lambda n: ex._resolve_for_kernel(n, values)  # noqa: E731
-    cc = compile_group(groups[0].nodes, out.node, resolve)
-    ins = ex._bind_buffers(compute, values)
+    cc, ins = _compiled(a.matmul(b))
 
     slot = Buffer(bytearray(4 * 4), dtypes.float32)
     cc.run_into(slot, ins)
@@ -68,15 +64,7 @@ def test_matmul_run_into_matches_run():
 
 def test_sum_run_into_matches_run():
     a = Tensor([[1.0, 2.0], [3.0, 4.0]])
-    out = a.sum()
-    stitch = Stitch(out.node)
-    groups = Scheduler(stitch).schedule()
-    ex = Executor(stitch)
-    values = _values(ex, stitch)
-    compute = _compute(groups)
-    resolve = lambda n: ex._resolve_for_kernel(n, values)  # noqa: E731
-    cc = compile_group(compute, out.node, resolve)
-    ins = ex._bind_buffers(compute, values)
+    cc, ins = _compiled(a.sum())
 
     slot = Buffer(bytearray(4), dtypes.float32)
     cc.run_into(slot, ins)
@@ -86,39 +74,26 @@ def test_sum_run_into_matches_run():
 def test_copy_run_into_matches_run():
     a = Tensor([[1.0, 2.0], [3.0, 4.0]])
     view = View(a.buffer, (2, 2), (1, 2), 0)  # transpose-ish strided view
-    cc = compile_copy(view)
-    expected = cc.run(a.buffer)
+    region = copy_region(view.shape, view.strides, view.offset, a.dtype)
+    cc = compile_region(region)
+    expected = cc.run([a.buffer])
     slot = Buffer(bytearray(4 * 4), dtypes.float32)
-    cc.run_into(slot, a.buffer)
+    cc.run_into(slot, [a.buffer])
     assert slot.to_list() == pytest.approx(expected.to_list())
 
 
 def test_run_into_rejects_wrong_slot_size():
     a = Tensor([1.0, 2.0])
     b = Tensor([3.0, 4.0])
-    out = a + b
-    stitch = Stitch(out.node)
-    groups = Scheduler(stitch).schedule()
-    ex = Executor(stitch)
-    values = _values(ex, stitch)
-    compute = _compute(groups)
-    cc = compile_group(compute, out.node, lambda n: ex._resolve_for_kernel(n, values))
+    cc, ins = _compiled(a + b)
     with pytest.raises(RuntimeError, match="output slot"):
-        cc.run_into(
-            Buffer(bytearray(4), dtypes.float32), ex._bind_buffers(compute, values)
-        )
+        cc.run_into(Buffer(bytearray(4), dtypes.float32), ins)
 
 
 def test_run_into_rejects_wrong_arity():
     a = Tensor([1.0, 2.0])
     b = Tensor([3.0, 4.0])
-    out = a + b
-    stitch = Stitch(out.node)
-    groups = Scheduler(stitch).schedule()
-    ex = Executor(stitch)
-    values = _values(ex, stitch)
-    compute = _compute(groups)
-    cc = compile_group(compute, out.node, lambda n: ex._resolve_for_kernel(n, values))
+    cc, _ = _compiled(a + b)
     slot = Buffer(bytearray(2 * 4), dtypes.float32)
     with pytest.raises(RuntimeError, match="input buffers"):
         cc.run_into(slot, [])

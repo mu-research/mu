@@ -1,8 +1,11 @@
 # Lowering IR roadmap
 
-Status: **decision recorded 2026-11-08. The backend still lowers per group
-kind; the stages below are the migration.** Each stage is gated on a named
-workload and a measured number, in that order.
+Status: **decision recorded 2026-11-08. Stages 0-3C are implemented; the
+single-IR migration (3.5) is complete — 3.5a-1, 3.5a-2, 3.5b, and 3.5c are
+implemented. `Region` is the only execution IR and the legacy `Kernel` lowering
+is deleted. Apple Silicon Metal is the approved second backend, with a thin
+static-shape spike on the Region IR next, before Stage 4.** Each stage is gated
+on a named workload and a measured number, in that order.
 
 This page records the target lowering design, why it is the right target for a
 production framework, and the order the current per-kind lowering is replaced.
@@ -12,25 +15,28 @@ production framework, and the order the current per-kind lowering is replaced.
 The semantic graph is already uniform: one `Op` enum, one `FAMILY` map, one
 `Stitch`, one `Scheduler`. Lowering is not.
 
-| Layer | Current shape |
-|---|---|
-| Kernel descriptions (`mu/kernel_ir.py`) | `Kernel` (fused, reduce, matmul), `PadKernel` |
-| C emitters (`mu/backends/c/lower.py`) | `lower` (schedules), `lower_pad`, `lower_copy` |
-| Dispatch (`mu/executor/interpreter.py`, `mu/executor/plan.py`) | one path for fused, reduce, and matmul; pad separate |
-| Backend methods (`mu/backends/protocol.py`) | compile/plan/build for group (fused/reduce/matmul) and pad |
+| Layer | Shape at the decision (before 3.5) | Shape now (after 3.5c) |
+|---|---|---|
+| Descriptions | `Kernel` (`mu/kernel_ir.py`, deleted) | `Region` (`mu/region_ir.py`) only |
+| C emitters | `lower` (`mu/backends/c/lower.py`, deleted) | `lower_region` (`mu/backends/c/region.py`) |
+| Dispatch | one path per legacy kind | one region path for composed and fused groups |
+| Backend methods (`mu/backends/protocol.py`) | compile/plan/build for one kernel kind | `build_region` / `compile_region` / `plan_region` |
 
 Groups also never mix kinds: `mu/scheduler.py` states that matmul and reduction
 groups stay separate, so the intermediate between them is materialized.
 
 Stage 1 collapsed the two reduction schemas; Stage 2 collapsed matmul into the
-same `Kernel`, runtime, compile/plan, and dispatch path. Only the temporary pad
-lowering remains per-kind.
+same `Kernel`, runtime, compile/plan, and dispatch path; Stage 2.5 folded the
+`narrow` adjoint write into the same `Kernel` and deleted the pad path. Stage
+3.5 then folded all of those stages onto the region IR and deleted `Kernel`
+itself (the stage notes below are historical records of that path).
 
 The cost is per group *kind*, not per op:
 
 - A new elementwise op is a `FAMILY` entry, an interpreter-table entry, and a
-  `_render_op` case: a few lines plus tests.
-- A new reduction op composes on the unified `Kernel` and `lower`.
+  lowering op-table entry (`region_ir.ELEM_OPS`, `region.py`): a few lines plus
+  tests.
+- A new reduction op composes on the unified region IR and lowering.
 - A new group kind (gather, fused attention) still needs a lowering; Stages 3-4
   target those and dynamic shapes.
 
@@ -58,9 +64,21 @@ measured rather than assumed.
 
 ## Decision
 
-One lowering target: an **iteration-level IR** with loop nests, index
-expressions, loads and stores, reductions, and matmul as a composite of those.
+One lowering target: a **general fused-region / iteration-level IR**, tile-first:
+loop axes carry a kind (`serial`, `parallel`, `reduction`) and an optional tile
+factor, and buffers carry an address space (`global`, `scratchpad`). Inside
+those loops the region holds index expressions, loads and stores, elementwise
+ops, reductions, and matmul stages as composites of those. A scalar CPU loop
+nest is the degenerate schedule (one global space, no tiling); a GPU backend
+maps the same annotations to threadgroups, shared memory, and matrix units.
 
+- The target is a general IR, not a typed compiler stage per pattern.
+  Specializations such as attention are schedules or registered lowerings
+  behind it, with the composed path as the fallback. The accepted
+  [single lowering IR contract](single-ir-contract.md) specifies the migration
+  that folded the existing `Kernel` stages onto the region IR before Metal; it
+  was accepted 2026-12-18 (items 1-4a; Metal approved as second backend) and
+  completed with 3.5c.
 - `Stitch` and `FAMILY` remain the semantic graph and the scheduler input.
 - The interpreter remains the correctness oracle; every lowering is
   differential-tested against it.
@@ -68,6 +86,9 @@ expressions, loads and stores, reductions, and matmul as a composite of those.
   per-kind `build_*` / `lower_*` / `compile_*` triple.
 - A tuned matmul emitter may remain as an autotuning variant of the composite,
   provided its numerics match.
+- The fused-region layer is general by structure, not by declaration. Prove it
+  with a second consumer before calling it general. Existing typed stages
+  migrate only when measured; a new typed macro stage is a regression.
 
 ## Current state
 
@@ -91,7 +112,7 @@ Stage 1 is also implemented (2026-11-09). Fused and reductions share one
 `lower_max`, `CompiledSum`, `compile_sum`, `compile_max`, `plan_sum`, and
 `plan_max` paths are deleted. Bind order and the fused/reduce dispatch each
 have one source, and 537 tests pass with launches, peak live, and losses
-unchanged.
+unchanged. (These `Kernel` names were later deleted in 3.5c.)
 
 Stage 2 is implemented (2026-11-10). Matmul is a `Matmul` stage on `Kernel`;
 the tuned tiled/threaded emitter is the default schedule and a generic
@@ -99,9 +120,73 @@ loop-nest composite is the bit-identical reference. `CompiledKernel` runs it;
 one compile/plan path, one route, and one result key cover fused, reduce, and
 matmul. `MatmulKernel`, `build_matmul`, `CompiledMatmul`, `_MATMUL_CACHE`,
 `_matmul_cache_key`, `compile_matmul_auto`, and `plan_matmul` are deleted.
-567 tests pass; launches, peak live, and losses are unchanged.
+567 tests pass; launches, peak live, and losses are unchanged. (Later folded
+onto `Region` and deleted in 3.5c.)
 
-Remaining work is Stages 3-4 below: mixed-kind fusion and dynamic shapes.
+Stage 2.5 is implemented (2026-11-11). `PAD` is a `Write` stage on `Kernel`;
+`PadKernel`, `build_pad`, `lower_pad`, `CompiledPad`, `compile_pad`,
+`plan_pad`, the executor pad branch, and the session `"pad"` kind are deleted.
+571 tests pass; warm times, launches, peak live, and losses are unchanged.
+(Later folded onto `Region` and deleted in 3.5c.)
+
+Stage 3A is partially implemented (2026-12-17). The tile-first region IR
+(`mu/region_ir.py`), its C lowering (`mu/backends/c/region.py`), fused LayerNorm
+and attention builders (`mu/region_builders.py`), the scheduler matcher
+(`mu/region_match.py`), the executor route, and the CPU policy are in place;
+the composed path stays the fallback. Measured on `(B, H, S, D) = (8, 8, S, 64)`,
+warm min of 3: launches 5 -> 1, tracked peak live 32.06 -> 4.00 MiB and time
+20.9 -> 14.4 ms at S=256; 512.25 -> 16.00 MiB and 328.7 -> 209.3 ms at S=1024
+(1.46-1.57x faster; top-level parallel axis threaded with GCD on macOS, Matmul
+stage uses 4-wide j-block accumulators). Capture/replay records region calls and
+their view copies. Fused LayerNorm is also wired (4 -> 1 launches, 1.29x/1.72x
+faster at 512x32 and 1024x64). Stage 3B is wired: `grad_expressions` swaps a
+matched forward attention chain's ordinary VJPs for one fused backward region
+via the group-level seam (buffers `[dq, dk, dv, q, k, v, dout, o, mask?]`,
+`Region.n_outputs = 3`), with composed fallback for short/non-divisible seq,
+non-float32, mask-requires-grad, interpreter backend, and policy rejection.
+Training gradients match composed for none/causal masks and finite-difference
+gradcheck. Stage 3C measured the crossover after threading elementwise and
+reduction kernels too. Stage 3.5a-1 added the C-local tiled region matmul
+schedule (16x16 cache/4x4 register tiles) and flattened nested-parallel task
+mapping: tuned vs generic is bit-identical, region forward is now 6.64 vs
+12.84 ms at S=256 and 90.55 vs 192.12 ms at S=1024, and region training is
+1.83-3.75x faster than composed at S=256-2048 with unchanged launches/peak.
+That moved the measured crossover to the tile minimum, so the attention
+threshold is now **S=32** (region wins time and memory at every tile-aligned
+size measured; non-divisible sequences fall back). LayerNorm requires
+`cols >= 128` and `rows * cols >= 131072` (region wins 1.06-1.80x there).
+Recorded in `performance.md`. Multi-output region capture is refused with
+`UnsupportedKernel` for now, so `CompiledStep` stays on the composed backward
+path, and the composed path remains the oracle and fallback. 678 tests pass.
+The 24 GiB development host cannot measure the predicted ~29.27 GiB composed
+S=4096 training baseline; that point is recorded as predicted/unmeasured with
+the measured S=256-2048 curve and fitted scaling as evidence (do not chase it
+with swap), pending a larger-memory host.
+
+Approved sequence from 2026-12-18: **3.5a-1** (CPU-local region Matmul schedule
+and isolated attention measurement; implemented 2026-12-18: 16x16 cache/4x4
+register tiles + flattened nested-parallel task mapping, tuned vs generic
+bit-identical, region forward 6.64 vs 14.5 ms at S=256 and 90.55 vs 240.8 ms at
+S=1024; see `performance.md`) -> **3.5a-2** (legacy group builders on the
+region IR; implemented 2026-12-18 in `mu/region_groups.py`: elementwise,
+multi-axis reduction, batched/strided matmul with prologue/epilogue and
+overwrite store, PAD write, copy, elementwise multi-output and keep-terminal
+parity; no route switch; 717 tests) -> **3.5b** (route composed groups through
+the region lowering; implemented 2026-12-18: direct Region builders without a
+`Kernel` round-trip, bounded content-keyed lowering memo, C-local matmul
+schedule dispatch — 4x4 register tiles for scratchpad fused stages, tile-buffer
+for global composed matmuls — bit-identical A/B outputs/stats, region ~parity
+on `tiny-lm`/`t1`, ~12% faster on `t2`, composed attention 1.2-1.7x faster;
+741 tests; see `performance.md`; legacy `Kernel` lowering remained only behind
+`MU_LEGACY_KERNEL=1` for the A/B reference) -> **3.5c** (delete the Kernel
+lowering and second backend surface; implemented 2026-12-19: `mu/kernel_ir.py`,
+`mu/backends/c/lower.py`, `group.py`, `plan.py`, and `tune.py` deleted; one
+`Region` IR, one `CompiledRegion` runner, one region plan kind; 724 tests pass
+with named-workload parity in `performance.md`) -> thin static-shape **Metal
+spike on the Region IR** (proving the IR lowers twice and shaping async
+buffer/program abstractions before symbolic shapes) -> **Stage 4** (symbolic
+shapes + KV cache designed across CPU and Metal). No Metal code is written
+before the spike stage.
 
 ## Carried-over debts and the IR contract
 
@@ -114,19 +199,22 @@ number.
 ### Debts
 
 Stage 1 resolved bind order and the fused/reduce dispatch; Stage 2 resolved the
-matmul cache and dispatch rows. The remaining entries are prologue/epilogue
-placement, per-side prologues, `keep` multi-output, and symbolic shapes.
+matmul cache and dispatch rows; Stage 3.0 deleted the copy memo, so the content
+hash is the only artifact key; 2026-12-16 applied epilogues to the accumulator
+before the single store (`tests/test_epilogue_store.py`). The remaining entries
+are prologue placement, per-side prologues, `keep` multi-output, and symbolic
+shapes.
 
 | Debt | Where | Consequence | Resolution | Proof |
 |---|---|---|---|---|
 | Matmul prologue recomputed per output element | `mu/backends/c/lower.py` (`_matmul_operand_value` inside the `kk` loop) | a prologue on A runs once per output column (N times per element); on B, M times. Cheap for `x + b`, expensive for `sqrt`/`exp` | prologue placement becomes a scheduling decision: recompute vs materialize | before/after on a prologue-heavy workload |
-| Epilogue is a second pass, not register-fused | `mu/backends/c/lower.py` (matmul and reduction epilogues) | launch count drops, but the output is written, re-read, and written again; traffic is unchanged | apply the epilogue to the accumulator before the store | bytes moved or wall time |
-| Bind order had two sources | `mu/kernel_ir.py:bound_input_nodes` and `mu/backends/c/runtime.py:bound_input_nodes` | a silent mismatch bound the wrong buffers; the copies said "keep in sync" | one function owns bind order; the runtime delegates | one shared implementation and a test |
+| Epilogue was a second pass, not register-fused | `mu/backends/c/lower.py` (matmul and reduction epilogues) | the output was written, re-read, and written again | resolved 2026-12-16: epilogue applies to the register accumulator before the single store; no `out` read in the emitted C | matmul+epilogue 3.07 → 1.72 ms; reduce+epilogue 4.37 → 3.28 ms (`MU_TUNE` off, min of 7) |
+| Bind order had two sources | `mu/kernel_ir.py:bound_input_nodes` and `mu/backends/c/runtime.py:bound_input_nodes` (now one helper in `mu/region_ir.py`) | a silent mismatch bound the wrong buffers; the copies said "keep in sync" | one function owns bind order; the runtime delegates | one shared implementation and a test |
 | Planning duplicates executor dispatch | `mu/executor/plan.py` and `mu/executor/interpreter.py` | divergence caused the `PAD` incident: the planner could not model a node the executor could | one dispatch path: plan and execute derive from the same group classification | no parallel branches remain |
-| Cache identity was scattered | `mu/executor/fingerprint.py` and `mu/backends/c/runtime.py:_COPY_CACHE` | the matmul key builders are gone; copy still has its own key | one result key plus the content hash; the copy key is the remaining case | one key builder and a differential test |
-| Both-side prologue guard is over-broad | `mu/kernel_ir.py:build_matmul` rejects any group with prologues on both sides | two independent per-side prologues are rejected even though only a node feeding both operands is unsafe | reject only a node shared by both operands; allow independent per-side chains | a test with a prologue on each side |
+| Cache identity was scattered | `mu/executor/fingerprint.py` and `mu/backends/c/runtime.py:_COPY_CACHE` | the matmul key builders are gone and the copy memo is deleted; the content hash is the only artifact key | one result key plus the content hash | `tests/test_session.py` compares planned and compiled sources |
+| Both-side prologue guard is over-broad | `mu/region_groups.py` rejects any group with prologues on both sides | two independent per-side prologues are rejected even though only a node feeding both operands is unsafe | reject only a node shared by both operands; allow independent per-side chains | a test with a prologue on each side |
 | `keep` terminals force the interpreter | `mu/executor/interpreter.py` (extra terminals branch) | checkpointing can silently de-optimize a fused chain | multi-output kernels | coverage test with `keep` |
-| Symbolic shapes rejected | `mu/kernel_ir.py:_concrete_shape` | decode/KV-cache graphs fall back | symbolic-capable dims in the IR and cache key | a decode-shaped test at Stage 4 |
+| Symbolic shapes rejected | `mu/region_groups.py` (concrete-shape gate) | decode/KV-cache graphs fall back | symbolic-capable dims in the IR and cache key | a decode-shaped test at Stage 4 |
 
 ### The IR contract
 
@@ -137,9 +225,14 @@ result.
 1. **Node set and granularity.** The execution IR holds elementwise ops,
    reductions, matmul, and the iteration primitives (loop nest, index
    expression, load, store). Semantic ops stay high-level until the scheduling
-   stage; the IR is not lowered to raw loops up front.
+   stage; the IR is not lowered to raw loops up front. Loop axes may be marked
+   serial or parallel and buffers carry an address space (`global` or
+   `scratchpad`); the CPU backend maps scratchpad to local arrays and parallel
+   axes to GCD threads on macOS, while a GPU backend maps the same annotations
+   to threadgroups and shared memory.
 2. **One bind order.** A single function produces the external inputs in
-   binding order. `kernel_ir` and `runtime` both call it; no mirrored copy.
+   binding order (`region_ir.bound_input_nodes`); executor, planner, and
+   runtime call it, with no mirrored copy.
 3. **One cache identity.** A single function produces the structural key used
    by in-process caches, replay, sessions, and symbol names. It includes op
    sequence, shapes, dtypes, node args, and every external buffer's shape,
@@ -149,6 +242,7 @@ result.
    default must not silently choose the expensive one.
 5. **Epilogue applies before the store.** No write/re-read/write pass. The
    accumulator feeds the chain, and the chain result is stored once.
+   Implemented 2026-12-16 (`tests/test_epilogue_store.py`).
 6. **Multi-output.** A group can produce more than one retained value, so
    `keep` terminals do not force the interpreter.
 7. **Symbolic-capable dims.** The IR and cache key accept symbolic dimensions
@@ -172,10 +266,14 @@ workload changes the trade:
 
 - prologue and epilogue chains are elementwise only;
 - epilogues preserve shape and dtype;
-- one stage per group until Stage 3;
-- float32 reductions accumulate in `double`;
+- one stage per composed group (degenerate regions); fused multi-stage patterns
+  (attention, LayerNorm) build explicit `Region` programs;
+- float32 reductions accumulate in `double` by default on CPU; the region
+  stage's `acc_dtype` overrides the accumulator, and matmul accumulates in the
+  output dtype unless overridden or `MU_ACC=double`;
 - bool and integer edge cases fall back to the interpreter;
-- fusion is single-consumer and legality-only, with no general cost model.
+- fusion is single-consumer and legality-only, with no general cost model; Stage
+  3 may add one measured short-S threshold.
 
 ### Contract acceptance
 
@@ -255,34 +353,148 @@ peak live, and losses are unchanged.
 
 **Gate:** matmul time and launches unchanged on the reference workloads.
 
-Deferred: per-side prologues (Stage 3) and epilogue-before-store (revisit with
-fused attention).
+Deferred: per-side prologues and epilogue-before-store; revisit only if a
+fused pattern needs them.
 
-### Stage 3: mixed-kind groups and fused attention
+### Stage 2.5: fold `PAD` into `Kernel` (contract)
 
-**Goal:** the first runtime win from a uniform IR.
+Status: proposed 2026-11-11, implemented 2026-11-11 before this section was
+committed.
 
-- Allow the scheduler to form groups that mix matmul and reduction.
-- Implement fused attention (score, mask, softmax, value) as one group at long
-  sequence length, without materializing the score matrix.
+**Problem.** `PAD` is the last per-kind path in lowering. It has its own
+description (`PadKernel`), builder (`build_pad`), emitter (`lower_pad`),
+compiled runner (`CompiledPad`), compile/plan helpers (`compile_pad`,
+`plan_pad`), backend protocol methods (`build_pad`, `compile_pad`,
+`plan_pad`), an executor branch (`interpreter.py`, pad group), and a session
+kind (`"pad"`). One op therefore carries six parallel code paths, and the
+executor branch duplicates the compile/bind/eval/release loop of the normal
+group path.
 
-**Acceptance:** fused attention matches recompute bit-for-bit on short
-sequences and within tolerance on long ones; causality still holds; gradients
-match the interpreted reference.
+**Evidence (measured before the change, 2026-11-11).**
+`uv run pytest -q` → 568 passed. `bench/report.py` warm: `tiny-lm`
+19.94 ms/step, 53 forward launches; `t1` 11.35 ms/step; `t2` 172.31 ms/step.
+No test names `PadKernel`, `build_pad`, `compile_pad`, `plan_pad`,
+`CompiledPad`, or `lower_pad`; the pad path is pinned only through behaviour
+(`tests/test_narrow_grad.py`, `tests/test_planning_degradation.py`).
 
-**Gate:** peak live bytes for attention at seq 1024 and seq 4096, measured
-against the composed path (scores alone are 256 MiB and 4 GiB at batch 8,
-8 heads, float32). This is the memory number that justifies the stage.
+**Invariants.**
+- PAD validation stays: same rank, `dim` in range, input fits `out_shape` on
+  every other axis, slice fits at `start`, dtype preserved (today
+  `build_pad`).
+- The write zeroes the whole output before storing, so a reused slot cannot
+  leak stale values.
+- Byte accounting is unchanged: a write reads the input slice, not the output.
+- Same launches and same results on every workload.
+
+**Single sources of truth.** One kernel description (`Kernel`), one builder
+(`build_kernel`), one emitter entry (`lower`), one compiled runner
+(`CompiledKernel`), one compile/plan pair, one route, one session kind.
+
+**Deletion rule.** `PadKernel`, `build_pad`, `lower_pad`, `CompiledPad`,
+`compile_pad`, `plan_pad`, the executor pad branch, the session `"pad"` kind,
+and the three protocol methods are deleted in the same change. Nothing is
+kept behind a flag.
+
+**Metric and proof.** `pytest -q` green with the same test count (plus new
+write-kernel tests); `test_narrow_grad.py` and `test_planning_degradation.py`
+unchanged and green; `bench/report.py` warm times and forward launches within
+noise of the baseline above; `tiny-lm` backward still 0 interpreter groups
+(`tests/test_compilation_coverage.py`).
+
+**Implemented (measured 2026-11-11).** 571 tests pass (568 before, 3 new
+write-stage tests). `ruff check`, `ruff format --check`, and `mypy` are clean.
+`bench/report.py` warm: `tiny-lm` 18.46 ms/step with 53 forward launches (was
+19.94, same launches, same loss trace); `t1` 11.35 (unchanged); `t2` 164.65
+(was 172.31; noise, same 92 launches and peak). `tiny-lm` backward still reports
+0 interpreter groups. Net: `mu/` source shrinks by 137 lines (160 added, 297
+removed): `runtime.py` −55, `interpreter.py` −76, `plan.py` −21, `backend.py`
+−9, `protocol.py` −6, `session.py` −2, and `kernel_ir.py` +17 net after
+deleting `PadKernel`/`build_pad`; tests grow by 52 lines for the new write-stage
+coverage.
+
+**Non-goals.** No predicated-store IR, no masked writes, no new PAD
+semantics; zero-fill + strided store stays the lowering until Stage 3.
+
+### Stage 3: general fused-region IR with a composed fallback
+
+The public contract — descriptor, mask surface, legality matrix, selection
+policy, and gates — is [the fused-region IR contract](region-ir.md).
+
+**Goal:** the first runtime win from a general fused region while keeping the
+composed path.
+
+- Keep composed attention as the correctness reference, the fallback for
+  unsupported patterns, and the training path until a fused backward lands.
+- Add a general fused-region IR: loops, indices, loads/stores, reductions,
+  matmul stages, tile/thread axes, serial/parallel loop annotations, and buffer
+  address spaces (global/scratchpad). Attention and fused LayerNorm are the
+  first two region builders (LayerNorm lands first as the cheaper validation);
+  there is no typed `Attention` stage.
+- Build fused LayerNorm through the same region IR, so generality is proven
+  rather than declared. Keep the existing `Kernel` stages until migration is
+  measured.
+- Lower the recognized region to one kernel at long sequence length, without
+  materializing the score matrix.
+- Dispatch to the fused path only when the pattern is supported and, after
+  measurement, profitable.
+
+**Acceptance:** the fused forward matches composed attention on short
+sequences and within tolerance on long ones; causality still holds; the fused
+backward matches the composed reference and gradcheck and uses the same IR as
+forward; fused LayerNorm lowers through the same IR; unsupported patterns
+still fall back. A forward-only checkpoint is not Stage 3 completion.
+
+**Gate:** peak live bytes for attention at seq 1024 and seq 4096, forward and
+training, measured against the composed path (scores alone are 256 MiB and
+4 GiB at batch 8, 8 heads, float32). Stage 3 completes only when the fused
+backward gate passes; this is the memory number that justifies the stage.
+Measured on the 24 GiB host through S=2048 (6.0-45.2x lower peak, training time
+crossover at S=2048); the ~29 GiB composed S=4096 training baseline is
+predicted/unmeasured on this host and is not chased with swap — it needs a
+larger-memory host.
+
+### Stage 3.5: single lowering IR (accepted 2026-12-18)
+
+The contract is [the single lowering IR contract](single-ir-contract.md).
+Goal: fold the legacy `Kernel` stages onto the region IR so each backend has
+one lowering surface; C-local schedule first, no speculative cross-backend
+schedule descriptor. Slices:
+
+1. **3.5a-1** — CPU-local region `Matmul` schedule (cache tiling + threaded
+   work mapping including nested `parallel` axes); measure attention
+   forward/training in isolation.
+2. **3.5a-2** — region builders for legacy elementwise/reduce/matmul/write/copy
+   groups, prologue/epilogue expressions, multi-output/`keep`; no switch.
+3. **3.5b** — route composed groups through the region lowering under A/B.
+4. **3.5c** — delete the `Kernel` lowering and legacy backend protocol/session
+   surface; one lowering/runner remains. **Implemented 2026-12-19**: deleted
+   `mu/kernel_ir.py`, `mu/backends/c/lower.py`, `group.py`, `plan.py`, and
+   `tune.py`; `Region`/`region_groups` and `CompiledRegion` are the only
+   lowering and runner surface; named-workload numbers unchanged from 3.5b
+   (see `performance.md`).
+
+**Gate:** numeric parity (bit-identical for order-preserving schedules; tight
+rtol/atol vs the float64/interpreter oracle for named order-changing
+variants), unchanged or better named-workload numbers and compiled coverage,
+and one backend lowering entry. No Metal code in 3.5.
+
+### Metal second-backend spike (approved 2026-12-18)
+
+After 3.5c and before Stage 4, a thin static-shape Apple Silicon Metal lowering
+on the Region IR (at least elementwise + matmul + one fused region) proves the
+IR lowers twice and forces `Buffer`/memory-space/`Program.replay` abstractions to
+face async command buffers before Stage 4. No Metal code starts before 3.5c.
 
 ### Stage 4: symbolic and dynamic shapes
 
-**Goal:** incremental decode without recompiling per step.
+**Goal:** incremental decode without recompiling per step, designed across CPU
+and Metal (so async buffers/command buffers are not retrofitted).
 
 - Support symbolic dimensions through the iteration IR and kernel cache key.
 - Carry a KV cache with an appending sequence dimension.
 
-**Acceptance:** cached decode matches recompute bit-for-bit; the kernel cache
-does not grow per decode step.
+**Acceptance:** cached decode matches recompute within the recorded oracle
+tolerance; the kernel cache does not grow per decode step.
 
 **Gate:** decode launches and compile count per generated token on a named
 generation workload.
@@ -298,7 +510,7 @@ Stage order is fixed, but each stage matters when a workload pulls it:
 | Attention score memory dominates at long sequence | Stage 3 |
 | bf16 or mixed precision is requested | cast kind, explicit dtype promotion |
 | KV-cache decode becomes a named workload | Stage 4 |
-| A second backend is requested | prove the IR lowers twice before adding scaffolding |
+| Second backend (Apple Silicon Metal approved 2026-12-18) | prove the IR lowers twice: thin static-shape Metal spike after 3.5c, before Stage 4 |
 | Dozens of distinct structural gaps appear | revisit the granularity of the IR |
 
 ## Non-goals

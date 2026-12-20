@@ -91,10 +91,10 @@ class Stitch:
         return result
 
 
-class Node:  # Should be responsible for one Node
+class Node:
     def __init__(
         self,
-        op: Op,
+        op: Op | None,
         inputs: list,
         shape,
         dtype,
@@ -119,10 +119,11 @@ class Node:  # Should be responsible for one Node
         self.requires_grad = bool(requires_grad)
 
     def __repr__(self):
-        return f"{self.op.name}{self.shape}"
+        name = self.op.name if self.op is not None else "region"
+        return f"{name}{self.shape}"
 
 
-class ShapeInference:  # Should be responsible for infering output shape from inputs + op
+class ShapeInference:
     def __init__(self, inputs_shape, op):
         self.inputs_shape = inputs_shape
         self.op = op

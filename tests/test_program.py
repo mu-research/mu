@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from mu.executor.interpreter import Executor
-from mu.kernel_ir import UnsupportedKernel
+from mu.region_ir import UnsupportedKernel
 from mu.scheduler import Scheduler
 from mu.stitch import Stitch
 from mu.tensor import Tensor

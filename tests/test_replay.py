@@ -1,4 +1,4 @@
-"""Phase 7: replay cache — skip Kernel IR build + compile on repeat graphs."""
+"""Phase 7: replay cache — skip Region build/lowering + compile on repeat graphs."""
 
 import numpy as np
 import pytest
@@ -116,21 +116,28 @@ def test_replay_shared_subexpr_chain():
     assert replayed.data == pytest.approx(fresh.data)
 
 
-def test_kernel_rejects_wrong_buffer_count():
-    from mu.backends.c.runtime import compile_group
+def _compiled_for(out, stitch, ex, values):
+    from mu.backends.c.runtime import compile_region
+    from mu.region_groups import build_region
 
+    groups = Scheduler(stitch).schedule()
+    compute = [n for n in groups[0].nodes if n.op not in (Op.INPUT, Op.CONST)]
+    region = build_region(
+        compute, out.node, lambda n: ex._resolve_for_kernel(n, values)
+    )
+    return compile_region(region)
+
+
+def test_region_rejects_wrong_buffer_count():
     a = Tensor([1.0, 2.0])
     out = a + a
     stitch = Stitch(out.node)
-    groups = Scheduler(stitch).schedule()
     ex = Executor(stitch)
     values = {}
     for node in stitch.topo_sort():
         if node.op in (Op.INPUT, Op.CONST):
             values[node] = ex._execute_node(node, values)
-    compiled = compile_group(
-        groups[0].nodes, out.node, lambda n: ex._resolve_for_kernel(n, values)
-    )
+    compiled = _compiled_for(out, stitch, ex, values)
     with pytest.raises(RuntimeError, match="expects 1 input buffer"):
         compiled.run([a.buffer, a.buffer])
 
@@ -167,7 +174,6 @@ def _compute_of(groups):
 
 
 def test_c_run_rejects_stale_fused_buffer():
-    from mu.backends.c.runtime import compile_group
     from mu.storage import Buffer
 
     a = Tensor([1.0, 2.0])
@@ -177,16 +183,13 @@ def test_c_run_rejects_stale_fused_buffer():
     ex = Executor(stitch)
     values = _values_for(ex, stitch)
     compute = _compute_of(groups)
-    compiled = compile_group(
-        groups[0].nodes, out.node, lambda n: ex._resolve_for_kernel(n, values)
-    )
+    compiled = _compiled_for(out, stitch, ex, values)
     stale = Buffer.from_values([9.0, 9.0])
     with pytest.raises(RuntimeError, match="stale"):
         ex._eval_compiled(out.node, compiled, [stale], compute, values)
 
 
 def test_c_run_rejects_stale_matmul_buffer():
-    from mu.backends.c.runtime import compile_group
     from mu.storage import Buffer
 
     a = Tensor([[1.0, 2.0], [3.0, 4.0]])
@@ -197,17 +200,14 @@ def test_c_run_rejects_stale_matmul_buffer():
     ex = Executor(stitch)
     values = _values_for(ex, stitch)
     compute = _compute_of(groups)
-    compiled = compile_group(
-        groups[0].nodes, out.node, lambda n: ex._resolve_for_kernel(n, values)
-    )
+    compiled = _compiled_for(out, stitch, ex, values)
     fresh = ex._bind_buffers(compute, values)
     stale = [Buffer.from_values([9.0] * f.numel, dtype=f.dtype) for f in fresh]
     with pytest.raises(RuntimeError, match="stale"):
-        ex._eval_compiled_matmul(out.node, compiled, stale, compute, values)
+        ex._eval_compiled(out.node, compiled, stale, compute, values)
 
 
 def test_c_run_rejects_stale_sum_buffer():
-    from mu.backends.c.runtime import compile_group
     from mu.storage import Buffer
 
     a = Tensor([1.0, 2.0])
@@ -217,9 +217,7 @@ def test_c_run_rejects_stale_sum_buffer():
     ex = Executor(stitch)
     values = _values_for(ex, stitch)
     compute = _compute_of(groups)
-    compiled = compile_group(
-        groups[0].nodes, out.node, lambda n: ex._resolve_for_kernel(n, values)
-    )
+    compiled = _compiled_for(out, stitch, ex, values)
     stale = Buffer.from_values([9.0, 9.0])
     with pytest.raises(RuntimeError, match="stale"):
-        ex._eval_compiled_reduction(out.node, compiled, [stale], compute, values)
+        ex._eval_compiled(out.node, compiled, [stale], compute, values)

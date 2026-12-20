@@ -4,7 +4,7 @@ from mu.scheduler import Scheduler
 
 
 class ReplayCache:
-    """Skips Kernel IR build and compilation for structurally identical graphs.
+    """Skips Region build/lowering and compilation for structurally identical graphs.
 
     Records per-group compiled artifacts on first run; on later runs with a
     matching fingerprint, rebinds fresh buffers and reruns without rebuilding.
@@ -20,7 +20,7 @@ class ReplayCache:
     def run(self, stitch, backend="c"):
         from .interpreter import Executor  # lazy: no import cycle at module load
 
-        groups = Scheduler(stitch).schedule()
+        groups = Scheduler(stitch, backend=backend).schedule()
         ex = Executor(stitch)
         out = ex.run_candidates(groups, backend=backend, replay=self)
         return out, ex

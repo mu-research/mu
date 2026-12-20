@@ -507,6 +507,83 @@ def mu_tiny_lm_train():
     }
 
 
+def _attn_spec():
+    """Composed attention baseline: B, H, S, D and forward/train mode."""
+    return {
+        "b": int(os.environ.get("ATT_B", 8)),
+        "h": int(os.environ.get("ATT_H", 8)),
+        "s": int(os.environ.get("ATT_S", 128)),
+        "d": int(os.environ.get("ATT_D", 64)),
+        "mode": os.environ.get("ATT_MODE", "forward"),
+    }
+
+
+def mu_attention():
+    """Composed attention baseline: groups, launches, peak live, warm time.
+
+    Data is zeros: this measures allocation, scheduling, and execution cost,
+    not numerics. Use `ATT_MODE=train` to measure the forward+backward graph.
+    """
+    from mu.dtype import dtypes
+    from mu.executor.interpreter import CompileSession, Executor
+    from mu.nn import MultiHeadAttention
+    from mu.scheduler import Scheduler
+    from mu.stitch import Stitch
+    from mu.tensor.autograd import grad_expressions
+    from mu.tensor.core import Tensor
+
+    spec = _attn_spec()
+    b, h, s, d = spec["b"], spec["h"], spec["s"], spec["d"]
+    d_model = h * d
+    mha = MultiHeadAttention(d_model, h)
+    x = Tensor.from_bytes(
+        b"\x00" * (b * s * d_model * 4), (b, s, d_model), dtypes.float32
+    )
+
+    def measure(roots):
+        stitch = Stitch(roots)
+        candidates = Scheduler(stitch).schedule()
+        ex = Executor(stitch)
+        session = CompileSession()
+        ex.plan_into(candidates, frozenset(), None, session)
+        session.compile()
+        best = float("inf")
+        for _ in range(3):
+            t0 = time.perf_counter()
+            ex.run_candidates(candidates, backend="c", session=session)
+            best = min(best, time.perf_counter() - t0)
+        return {
+            "groups": len(candidates),
+            "launches": ex.stats["launches"],
+            "peak_live_bytes": ex.peak_live_bytes,
+            "warm_s": best,
+        }
+
+    out = mha(x)
+    fwd = measure([out.node])
+    result = {
+        "forward_groups": fwd["groups"],
+        "forward_launches": fwd["launches"],
+        "forward_peak_live_bytes": fwd["peak_live_bytes"],
+        "forward_warm_s": fwd["warm_s"],
+    }
+    if spec["mode"] == "train":
+        loss = out.sum()
+        grads = grad_expressions(loss)
+        roots = [loss.node] + [g.node for g in grads.values()]
+        bwd = measure(roots)
+        result.update(
+            {
+                "train_groups": bwd["groups"],
+                "train_launches": bwd["launches"],
+                "train_peak_live_bytes": bwd["peak_live_bytes"],
+                "train_warm_s": bwd["warm_s"],
+            }
+        )
+    result["spec"] = spec
+    return result
+
+
 def _t2_spec():
     """Stacked transformer workload: realistic sizes, env-overridable."""
     return {
@@ -614,6 +691,7 @@ MODES = {
     "t1-mu-train": mu_t1_train,
     "t2-mu-train": mu_t2_train,
     "tiny-lm-train": mu_tiny_lm_train,
+    "attention": mu_attention,
 }
 
 

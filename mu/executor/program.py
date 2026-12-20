@@ -1,4 +1,4 @@
-"""Captured execution program: ordered kernel calls over planned slots.
+"""Captured execution program: ordered region calls over planned slots.
 
 Built by `Executor.capture` from one compiled run. Replaying it re-binds the
 external input slots, runs the same artifacts with `run_into` into a reusable
@@ -6,8 +6,9 @@ workspace, and leaves terminal values readable by slot. No planning, no
 allocation after the first replay.
 
 Scope: graphs whose every compute group compiles (no interpreter fallback).
-Graphs that need view materialization are not captured yet; `Executor.capture`
-raises `UnsupportedKernel` and callers use the normal path.
+View materialization is recorded as a copy region call. Multi-output regions
+are still refused at capture time with `UnsupportedKernel`; callers use the
+normal path.
 """
 
 from dataclasses import dataclass
@@ -18,27 +19,13 @@ from mu.storage import Buffer
 
 @dataclass(frozen=True)
 class Call:
-    """One compiled kernel launch: artifact plus slot bindings."""
+    """One compiled region launch: artifact plus slot bindings."""
 
     artifact: object
     out_slot: int
     in_slots: tuple[int, ...]
     out_dtype: object
     in_dtypes: tuple
-
-
-class CopyCall:
-    """Uniform call interface for a `CompiledCopy` (one input, `run_into`)."""
-
-    __slots__ = ("compiled",)
-
-    def __init__(self, compiled):
-        self.compiled = compiled
-
-    def run_into(self, out_buffer, ins):
-        if len(ins) != 1:
-            raise RuntimeError(f"copy expects 1 input buffer, got {len(ins)}")
-        return self.compiled.run_into(out_buffer, ins[0])
 
 
 class Program:
@@ -93,4 +80,4 @@ class Program:
         return Buffer.wrap(self._workspace[slot], node.dtype)
 
 
-__all__ = ["Call", "CopyCall", "Program"]
+__all__ = ["Call", "Program"]

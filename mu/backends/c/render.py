@@ -1,14 +1,12 @@
-"""C emission primitives: C type tables, literals, and op rendering.
+"""C emission primitives: C type tables and dtype validation.
 
-Leaf of the backend package: it imports no sibling module, so lowering,
-runtime, and tuning can all use it without cycles.
+Leaf of the backend package: it imports no sibling module, so lowering and
+runtime can both use it without cycles.
 """
 
 import ctypes
-import math
 
-from mu.kernel_ir import UnsupportedKernel
-from mu.stitch import Op
+from mu.region_ir import UnsupportedKernel
 
 _C_TYPES = {
     ("bool", 1): "_Bool",
@@ -30,11 +28,8 @@ _CTYPES = {
     ("float", 64): ctypes.c_double,
 }
 
-_OP_SYMBOLS = {Op.ADD: "+", Op.SUB: "-", Op.MUL: "*", Op.DIV: "/", Op.EQ: "=="}
-_OP_FUNCTIONS = {Op.EXP: "exp", Op.LOG: "log", Op.SQRT: "sqrt", Op.TANH: "tanh"}
-
 # Lowest value per dtype: max-reduction identity. Bool has none (rejected in
-# build_kernel); f16/bf16 fail earlier in _c_type.
+# a reduction group); f16/bf16 fail earlier in _c_type.
 _MINIMUM = {
     ("float", 32): "-INFINITY",
     ("float", 64): "-INFINITY",
@@ -50,40 +45,3 @@ def _c_type(kind, bits):
         return _C_TYPES[(kind, bits)]
     except KeyError:
         raise UnsupportedKernel(f"no C type for dtype {kind}{bits}") from None
-
-
-def _literal(value, kind, bits):
-    if isinstance(value, bool):
-        return "1" if value else "0"
-    if isinstance(value, int):
-        return str(value)
-    if isinstance(value, float):
-        if not math.isfinite(value):
-            raise UnsupportedKernel(f"non-finite literal {value!r}")
-        return repr(value)
-    raise UnsupportedKernel(f"cannot render literal {value!r}")
-
-
-def _render_ref(ref, kernel, inputs_c, acc_name="acc"):
-    tag = ref[0]
-    if tag == "tmp":
-        return f"t{ref[1]}"
-    if tag == "buf":
-        i = ref[1]
-        return f"in{i}[{inputs_c[i]}]"
-    if tag == "acc":
-        return acc_name
-    _, value, kind, bits = ref
-    return _literal(value, kind, bits)
-
-
-def _render_op(op, left, right, kernel, index_exprs, acc_name="acc"):
-    """Render one elementwise op: infix symbol or unary math call."""
-    if op in _OP_FUNCTIONS:
-        return (
-            f"{_OP_FUNCTIONS[op]}({_render_ref(left, kernel, index_exprs, acc_name)})"
-        )
-    return (
-        f"({_render_ref(left, kernel, index_exprs, acc_name)} {_OP_SYMBOLS[op]} "
-        f"{_render_ref(right, kernel, index_exprs, acc_name)})"
-    )

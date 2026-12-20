@@ -45,6 +45,21 @@ def test_compiled_step_matches_normal_training():
     assert compiled == pytest.approx(normal, rel=1e-5, abs=1e-5)
 
 
+def test_compiled_step_interp_backend_uses_normal_loop():
+    x = Tensor([[1.0, 2.0]])
+    t = Tensor([[1.0]])
+    loss_fn = MSELoss()
+    random.seed(2)
+    layers = _model()
+    opt = SGD([p for layer in layers for p in layer.parameters()], lr=0.05)
+    step = CompiledStep(
+        lambda a, b: loss_fn(layers[1](layers[0](a)), b), opt, backend="interp"
+    )
+    got = step(x, t)
+    assert step.captures == 0
+    assert isinstance(got, float)
+
+
 def test_compiled_step_replays_new_data_without_recapture():
     x = Tensor([[1.0, 2.0]])
     t = Tensor([[1.0]])
@@ -101,7 +116,6 @@ def test_compiled_step_falls_back_on_shape_change():
 
 def test_compiled_step_with_view_materialization():
     from mu.nn import Parameter
-    from mu.executor.program import CopyCall
 
     def loss_fn(x, p):
         v = x.permute(1, 0).reshape(6)  # non-contiguous -> copy
@@ -126,7 +140,7 @@ def test_compiled_step_with_view_materialization():
     compiled = [step(x) for _ in range(3)]
 
     assert step._fallback is False
-    assert any(isinstance(c.artifact, CopyCall) for c in step.program.calls)
+    assert any(c.artifact.region.name == "copy" for c in step.program.calls)
     assert compiled == pytest.approx(normal, rel=1e-6, abs=1e-6)
 
 

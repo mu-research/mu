@@ -9,8 +9,10 @@ scheduler as one DAG, so fusion can see across the fwd/bwd boundary and the
 loss value comes out as a by-product.
 """
 
+from mu import regions
 from mu.dim import strides_for_shape
 from mu.executor.interpreter import CompileSession, Executor, materialize_view
+from mu.region_match import BackwardMatch, match_attention
 from mu.scheduler import Scheduler
 from mu.stitch import Node, Op, Stitch
 from mu.storage import Handle, View
@@ -70,18 +72,77 @@ def _normalize_gradient(tensor, gradient):
     return gradient
 
 
-def grad_expressions(tensor, gradient=None, targets=None, accumulate=False):
+def _attach_backward_region(match, grad, grads):
+    """Attach one fused attention-backward call for a matched forward chain."""
+    inputs = [
+        match.q_node,
+        match.k_node,
+        match.v_node,
+        grad.node,
+        match.out_node,
+    ]
+    if match.mask_node is not None:
+        inputs.append(match.mask_node)
+    out_nodes = [
+        Node(
+            op=None,
+            inputs=list(inputs),
+            shape=boundary.shape,
+            dtype=boundary.dtype,
+            requires_grad=False,
+        )
+        for boundary in (match.q_node, match.k_node, match.v_node)
+    ]
+    call = BackwardMatch(
+        nodes=tuple(out_nodes),
+        q_node=match.q_node,
+        k_node=match.k_node,
+        v_node=match.v_node,
+        out_node=match.out_node,
+        dout_node=grad.node,
+        mask_node=match.mask_node,
+        batch=match.batch,
+        heads=match.heads,
+        seq=match.seq,
+        head_dim=match.head_dim,
+        scale=match.scale,
+    )
+    for node in out_nodes:
+        setattr(node, "region_call", call)
+    for boundary, node in zip((match.q_node, match.k_node, match.v_node), out_nodes):
+        g = Tensor(node=node, shape=boundary.shape, dtype=boundary.dtype)
+        grads[boundary] = grads[boundary] + g if boundary in grads else g
+
+
+def grad_expressions(
+    tensor, gradient=None, targets=None, accumulate=False, backend=None
+):
     """Lazy gradients for validated leaf `targets`, without realizing.
 
     Used by `backward` (accumulating) and by `CompiledStep` (fresh graph per
     captured step). Only branches on a path from the output to a target are
-    differentiated.
+    differentiated. With a backend, matched forward attention chains may emit
+    one fused backward region instead of per-op VJPs when the region policy
+    selects them for that backend.
     """
     gradient = _normalize_gradient(tensor, gradient)
     topo = Stitch(tensor.node).topo_sort()
     targets = _normalize_targets(targets, topo, set(topo))
     if not targets:
         return {}
+    matches = {}
+    if backend is not None:
+        for match in match_attention(topo):
+            if match.mask_node is not None and match.mask_node.requires_grad:
+                continue
+            if not regions.should_fuse_region(
+                match.desc,
+                single_consumer=True,
+                keep=False,
+                backend=backend,
+            ):
+                continue
+            matches[match.out_node] = match
     needed = _needed_nodes(targets, topo)
     grads = {tensor.node: gradient}
     for node in reversed(topo):
@@ -89,6 +150,10 @@ def grad_expressions(tensor, gradient=None, targets=None, accumulate=False):
             continue
         g = grads.get(node)
         if g is None:
+            continue
+        match = matches.get(node)
+        if match is not None:
+            _attach_backward_region(match, g, grads)
             continue
         for inp, g_in in _vjp(tensor, node, g):
             if inp not in needed:
@@ -124,7 +189,9 @@ def backward(tensor, gradient=None, backend="c", replay=None, targets=None):
     """Reverse-mode grads for INPUT leaves; needs a scalar or explicit grad."""
     if backend not in ("c", "interp"):
         raise ValueError(f"backend must be 'c' or 'interp', got {backend!r}")
-    grads_out = grad_expressions(tensor, gradient, targets, accumulate=True)
+    grads_out = grad_expressions(
+        tensor, gradient, targets, accumulate=True, backend=backend
+    )
     if not grads_out:
         return
     # The loss itself is a root too: forward + loss + every gradient is
@@ -136,7 +203,7 @@ def backward(tensor, gradient=None, backend="c", replay=None, targets=None):
         values = Executor(stitch).run()
     else:
         session = CompileSession()
-        candidates = Scheduler(stitch).schedule()
+        candidates = Scheduler(stitch, backend=backend).schedule()
         Executor(stitch).plan_into(candidates, frozenset(), replay, session)
         session.compile()
         values = Executor(stitch).run_candidates(

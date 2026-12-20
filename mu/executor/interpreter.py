@@ -11,9 +11,17 @@ import itertools
 import math
 from typing import Any
 
+from mu import regions as _regions
+from mu.region_groups import build_region, copy_region
+from mu.region_match import AttentionMatch, BackwardMatch, LayerNormMatch
 from mu.backends import default_backend
 from mu.dim import is_contiguous, strides_for_shape
-from mu.kernel_ir import UnsupportedKernel
+from mu.region_builders import (
+    attention_backward_region,
+    attention_region,
+    layernorm_region,
+)
+from mu.region_ir import UnsupportedKernel, bound_input_nodes
 from mu.stitch import FAMILY, Op
 from mu.storage import (
     Buffer,
@@ -27,7 +35,7 @@ from mu.storage import (
 )
 
 from .fingerprint import _fingerprint_group
-from .program import Call, CopyCall, Program
+from .program import Call, Program
 from .slots import assign_from_calls, group_terminals
 from .plan import Planner
 from .replay import ReplayCache
@@ -38,7 +46,7 @@ __all__ = ["CompileSession", "Executor", "ReplayCache", "materialize_view"]
 
 
 def materialize_view(view, backend=None) -> Buffer:
-    """Copy a realized view into a contiguous Buffer using a compiled kernel.
+    """Copy a realized view into a contiguous Buffer using a compiled region.
 
     Data movement, not graph evaluation: used where a value must become a
     real buffer (backward checkpoints, gradient rewrapping, detach). The
@@ -46,7 +54,30 @@ def materialize_view(view, backend=None) -> Buffer:
     none and get the default); the interpreter's `storage.materialize`
     stays the oracle for execution.
     """
-    return (backend or default_backend()).compile_copy(view).run(view.base)
+    region = copy_region(view.shape, view.strides, view.offset, view.base.dtype)
+    return (backend or default_backend()).compile_region(region).run([view.base])
+
+
+def _bytes_read(compiled, out, buffers) -> int:
+    """Traffic one compiled region reads, per stage.
+
+    Formulas are the historical ones, kept byte-identical so recorded
+    numbers stay comparable: a write reads the input slice, a matmul reads
+    `out_numel * k` elements per operand, a reduction reads its input once,
+    and a fused group reads one output-sized pass per buffer.
+    """
+    if compiled.write is not None:
+        return sum(b.nbytes for b in buffers)
+    if compiled.matmul is not None:
+        out_numel = 1
+        for d in compiled.out_shape:
+            out_numel *= d
+        return out_numel * compiled.matmul.k * sum(b.dtype.itemsize for b in buffers)
+    if compiled.reduce is not None:
+        if len(buffers) == 1:
+            return buffers[0].nbytes
+        return sum(b.numel * b.dtype.itemsize for b in buffers)
+    return sum(out.numel * b.dtype.itemsize for b in buffers)
 
 
 class Executor:
@@ -85,10 +116,6 @@ class Executor:
         self.live_bytes = 0
         self.peak_live_bytes = 0
         self._live_bases = {}
-        # Realization seam: a non-contiguous reshape materializes a copy that
-        # is not part of the slot plan, so capture must refuse it (see
-        # `capture`). Counted here because `stats` is pinned exactly by tests.
-        self._view_copies = 0
         self._input_bases = set()
 
     def run(self, keep=frozenset()):
@@ -118,7 +145,7 @@ class Executor:
 
         Raises `UnsupportedKernel` when the graph is not fully compiled (an
         interpreter group ran) or produced no calls, so callers fall back.
-        View materialization is captured as a `CopyCall`.
+        View materialization is captured as a region copy call.
         """
         recorder: list = []
         self._capture_recorder = recorder
@@ -155,8 +182,7 @@ class Executor:
         With `backend="c"` and no session, plans are bundled into one
         shared library for this call. A caller-owned `CompileSession`
         spans calls: it must already be compiled (see `plan_into`), and
-        execution serves its artifacts, falling back to the legacy
-        per-group path for anything unplanned.
+        execution serves its artifacts, compiling unplanned groups directly.
         """
         self._backend = backend
         self._reset_stats()
@@ -249,50 +275,19 @@ class Executor:
         compute = [n for n in candidate.nodes if n.op not in (Op.INPUT, Op.CONST)]
         if not compute:
             return
+        region_match = getattr(candidate, "region", None)
+        if region_match is not None and backend == "c":
+            self._execute_region(
+                region_match,
+                candidate,
+                values,
+                remaining,
+                keep,
+                replay=replay,
+                compiled=compiled,
+            )
+            return
         pos = {n: i for i, n in enumerate(compute)}
-        pad_group = backend == "c" and len(compute) == 1 and compute[0].op is Op.PAD
-        if pad_group:
-            terminals = self._group_terminals(candidate, compute, consumers, keep)
-            try:
-                keys_enabled = replay is not None or compiled
-                fp = _fingerprint_group(compute, values, self) if keys_enabled else None
-                group_compiled = []
-                for t in terminals:
-                    key = fp
-                    if key is not None and replay is not None and key in replay.plans:
-                        replay.hits += 1
-                        cc = replay.plans[key]
-                    elif key is not None and compiled is not None and key in compiled:
-                        cc = compiled[key]
-                        if replay is not None:
-                            replay.plans[key] = cc
-                            replay.misses += 1
-                    else:
-                        cc = self.backend.compile_pad(
-                            compute,
-                            t,
-                            lambda n: self._resolve_for_kernel(n, values),
-                        )
-                        if replay is not None and key is not None:
-                            replay.plans[key] = cc
-                            replay.misses += 1
-                    group_compiled.append((t, cc))
-            except (UnsupportedKernel, KeyError, TypeError, ValueError):
-                pass
-            else:
-                bound_pad = (
-                    self._bind_buffers(compute, values) if group_compiled else None
-                )
-                for terminal, cc in group_compiled:
-                    self._track_store(
-                        values,
-                        terminal,
-                        self._eval_compiled_pad(
-                            terminal, cc, bound_pad, compute, values
-                        ),
-                    )
-                self._release_group(values, candidate, remaining, keep)
-                return
         route = route_group(compute)
         terminals = self._group_terminals(candidate, compute, consumers, keep)
         pos_pro = {n: i for i, n in enumerate(route.prologue)} if route else {}
@@ -323,11 +318,12 @@ class Executor:
                             replay.plans[key] = cc
                             replay.misses += 1
                     else:
-                        cc = self.backend.compile_group(
+                        region = build_region(
                             sub,
                             terminal,
                             lambda n: self._resolve_for_kernel(n, values),
                         )
+                        cc = self.backend.compile_region(region)
                         if replay is not None and key is not None:
                             replay.plans[key] = cc
                             replay.misses += 1
@@ -335,19 +331,13 @@ class Executor:
             except (UnsupportedKernel, KeyError, TypeError, ValueError):
                 pass
             else:
-                for terminal, cc, sub, kind in group_entries:
+                for terminal, cc, sub, _kind in group_entries:
                     buffers = self._bind_buffers(sub, values)
-                    if kind == "fused":
-                        out = self._eval_compiled(terminal, cc, buffers, sub, values)
-                    elif kind == "matmul":
-                        out = self._eval_compiled_matmul(
-                            terminal, cc, buffers, sub, values
-                        )
-                    else:
-                        out = self._eval_compiled_reduction(
-                            terminal, cc, buffers, sub, values
-                        )
-                    self._track_store(values, terminal, out)
+                    self._track_store(
+                        values,
+                        terminal,
+                        self._eval_compiled(terminal, cc, buffers, sub, values),
+                    )
                 self._release_group(values, candidate, remaining, keep)
                 return
         if route is None and all(FAMILY.get(n.op) == "elementwise" for n in compute):
@@ -366,7 +356,7 @@ class Executor:
     def _record_call(self, terminal, compiled, binding_nodes, buffers):
         if self._capture_recorder is None:
             return
-        in_nodes = self.backend.bound_input_nodes(binding_nodes)
+        in_nodes = bound_input_nodes(binding_nodes)
         if len(in_nodes) != len(buffers):
             raise UnsupportedKernel("capture binding mismatch")
         self._capture_recorder.append(
@@ -379,6 +369,212 @@ class Executor:
             )
         )
 
+    def _producer_node(self, node, values):
+        """The node that produced a region input's base buffer (through views)."""
+        cur = node
+        while FAMILY.get(cur.op) == "view":
+            (inp,) = cur.inputs
+            if inp not in values:
+                break
+            cur_base = self._unwrap_tensor(values[cur])[0]
+            inp_base = self._unwrap_tensor(values[inp])[0]
+            if cur_base is not inp_base:
+                break
+            cur = inp
+        return cur
+
+    def _region_input(self, node, values):
+        """A contiguous Buffer for one region boundary node."""
+        value = values[node]
+        base, shape, strides, offset = self._unwrap_tensor(value)
+        if (
+            not isinstance(value.buffer, View)
+            and tuple(shape) == tuple(node.shape)
+            and is_contiguous(concrete(shape), concrete(strides))
+            and concrete(offset) == 0
+        ):
+            return base
+        cc = self.backend.compile_region(
+            copy_region(shape, strides, offset, base.dtype)
+        )
+        copied = cc.run([base])
+        if self._capture_recorder is not None:
+            src_node = self._producer_node(node, values)
+            self._capture_recorder.append(
+                (cc, node, (src_node,), node.dtype, (base.dtype,))
+            )
+        return copied
+
+    def _region_for_match(self, match):
+        """Build the region described by a matched fused pattern."""
+        tile = _regions.ATTENTION_TILE
+        if isinstance(match, BackwardMatch):
+            mask_spec = _regions.MaskSpec()
+            if match.mask_node is not None:
+                mask_spec = _regions.MaskSpec("additive", (match.seq, match.seq))
+            return attention_backward_region(
+                match.batch,
+                match.heads,
+                match.seq,
+                match.head_dim,
+                query_tile=tile,
+                key_tile=tile,
+                mask=mask_spec,
+                scale=match.scale,
+            )
+        if isinstance(match, AttentionMatch):
+            mask_spec = _regions.MaskSpec()
+            if match.mask_node is not None:
+                mask_spec = _regions.MaskSpec("additive", (match.seq, match.seq))
+            return attention_region(
+                match.batch,
+                match.heads,
+                match.seq,
+                match.head_dim,
+                query_tile=tile,
+                key_tile=tile,
+                mask=mask_spec,
+                scale=match.scale,
+            )
+        if isinstance(match, LayerNormMatch):
+            return layernorm_region(
+                match.rows,
+                match.cols,
+                eps=match.eps,
+                elementwise_affine=match.weight_node is not None,
+            )
+        raise TypeError(f"unsupported region match {type(match).__name__}")
+
+    @staticmethod
+    def _fused_key(region):
+        return ("fused", region)
+
+    def _fused_compiled(self, region, replay=None, compiled=None):
+        key = self._fused_key(region)
+        if replay is not None and key in replay.plans:
+            replay.hits += 1
+            return replay.plans[key]
+        if compiled is not None and key in compiled:
+            cc = compiled[key]
+            if replay is not None:
+                replay.plans[key] = cc
+                replay.misses += 1
+            return cc
+        cc = self.backend.compile_region(region)
+        if replay is not None:
+            replay.plans[key] = cc
+            replay.misses += 1
+        return cc
+
+    def _execute_region(
+        self,
+        match,
+        candidate,
+        values,
+        remaining,
+        keep,
+        *,
+        replay=None,
+        compiled=None,
+    ):
+        if isinstance(match, BackwardMatch):
+            self._execute_backward_region(
+                match,
+                candidate,
+                values,
+                remaining,
+                keep,
+                replay=replay,
+                compiled=compiled,
+            )
+            return
+        region = self._region_for_match(match)
+        if isinstance(match, AttentionMatch):
+            inputs = [
+                self._region_input(match.q_node, values),
+                self._region_input(match.k_node, values),
+                self._region_input(match.v_node, values),
+            ]
+            input_nodes = [match.q_node, match.k_node, match.v_node]
+            if match.mask_node is not None:
+                inputs.append(self._region_input(match.mask_node, values))
+                input_nodes.append(match.mask_node)
+        else:
+            inputs = [self._region_input(match.x_node, values)]
+            input_nodes = [match.x_node]
+            if match.weight_node is not None:
+                inputs.append(self._region_input(match.weight_node, values))
+                inputs.append(self._region_input(match.bias_node, values))
+                input_nodes.append(match.weight_node)
+                input_nodes.append(match.bias_node)
+        compiled_region = self._fused_compiled(region, replay, compiled)
+        out = compiled_region.run(inputs)
+        if self._capture_recorder is not None:
+            self._capture_recorder.append(
+                (
+                    compiled_region,
+                    match.out_node,
+                    tuple(input_nodes),
+                    match.out_node.dtype,
+                    tuple(buf.dtype for buf in inputs),
+                )
+            )
+        self.stats["launches"] += 1
+        self.stats["c_launches"] += 1
+        self.stats["allocs"] += 1
+        self.stats["bytes_written"] += out.nbytes
+        self.stats["bytes_read"] += sum(buf.nbytes for buf in inputs)
+        self._track_store(
+            values,
+            match.out_node,
+            Handle(
+                node=match.out_node,
+                shape=match.out_node.shape,
+                dtype=match.out_node.dtype,
+                buffer=out,
+            ),
+        )
+        self._release_group(values, candidate, remaining, keep)
+
+    def _execute_backward_region(
+        self,
+        match,
+        candidate,
+        values,
+        remaining,
+        keep,
+        *,
+        replay=None,
+        compiled=None,
+    ):
+        if self._capture_recorder is not None:
+            raise UnsupportedKernel("multi-output region capture is not supported")
+        region = self._region_for_match(match)
+        inputs = [
+            self._region_input(match.q_node, values),
+            self._region_input(match.k_node, values),
+            self._region_input(match.v_node, values),
+            self._region_input(match.dout_node, values),
+            self._region_input(match.out_node, values),
+        ]
+        if match.mask_node is not None:
+            inputs.append(self._region_input(match.mask_node, values))
+        compiled_region = self._fused_compiled(region, replay, compiled)
+        outputs = compiled_region.run(inputs)
+        self.stats["launches"] += 1
+        self.stats["c_launches"] += 1
+        self.stats["allocs"] += len(outputs)
+        self.stats["bytes_written"] += sum(buf.nbytes for buf in outputs)
+        self.stats["bytes_read"] += sum(buf.nbytes for buf in inputs)
+        for node in candidate.nodes:
+            buf = outputs[match.nodes.index(node)]
+            self._track_store(
+                values,
+                node,
+                Handle(node=node, shape=node.shape, dtype=node.dtype, buffer=buf),
+            )
+        self._release_group(values, candidate, remaining, keep)
+
     def _eval_compiled(self, terminal, compiled, buffers, compute, values):
         self._assert_fresh_binding(compute, values, buffers)
         out = compiled.run(buffers)
@@ -387,56 +583,7 @@ class Executor:
         self.stats["c_launches"] += 1
         self.stats["allocs"] += 1
         self.stats["bytes_written"] += out.nbytes
-        self.stats["bytes_read"] += sum(out.numel * b.dtype.itemsize for b in buffers)
-        return Handle(
-            node=terminal, shape=terminal.shape, dtype=terminal.dtype, buffer=out
-        )
-
-    def _eval_compiled_matmul(self, terminal, compiled, buffers, compute, values):
-        self._assert_fresh_binding(compute, values, buffers)
-        kernel = compiled.kernel
-        out = compiled.run(buffers)
-        self._record_call(terminal, compiled, compute, buffers)
-        self.stats["launches"] += 1
-        self.stats["c_launches"] += 1
-        self.stats["allocs"] += 1
-        self.stats["bytes_written"] += out.nbytes
-        out_numel = 1
-        for d in kernel.out_shape:
-            out_numel *= d
-        self.stats["bytes_read"] += (
-            out_numel * kernel.matmul.k * sum(b.dtype.itemsize for b in buffers)
-        )
-        return Handle(
-            node=terminal, shape=terminal.shape, dtype=terminal.dtype, buffer=out
-        )
-
-    def _eval_compiled_reduction(self, terminal, compiled, buffers, compute, values):
-        self._assert_fresh_binding(compute, values, buffers)
-        out = compiled.run(buffers)
-        self._record_call(terminal, compiled, compute, buffers)
-        self.stats["launches"] += 1
-        self.stats["c_launches"] += 1
-        self.stats["allocs"] += 1
-        self.stats["bytes_written"] += out.nbytes
-        if len(buffers) == 1:
-            self.stats["bytes_read"] += buffers[0].nbytes
-        else:
-            self.stats["bytes_read"] += sum(b.numel * b.dtype.itemsize for b in buffers)
-        return Handle(
-            node=terminal, shape=terminal.shape, dtype=terminal.dtype, buffer=out
-        )
-
-    def _eval_compiled_pad(self, terminal, compiled, buffers, compute, values):
-        self._assert_fresh_binding(compute, values, buffers)
-        out = compiled.run(buffers)
-        self._record_call(terminal, compiled, compute, buffers)
-        self.stats["launches"] += 1
-        self.stats["c_launches"] += 1
-        self.stats["allocs"] += 1
-        self.stats["bytes_written"] += out.nbytes
-        # Reads touch only the input slice, not the full output.
-        self.stats["bytes_read"] += sum(b.nbytes for b in buffers)
+        self.stats["bytes_read"] += _bytes_read(compiled, out, buffers)
         return Handle(
             node=terminal, shape=terminal.shape, dtype=terminal.dtype, buffer=out
         )
@@ -590,9 +737,6 @@ class Executor:
             node=node, shape=node.shape, dtype=realized.dtype, buffer=realized
         )
 
-    def _execute_fused(self, candidate, values):
-        pass
-
     def _execute_elementwise(self, input1, input2, node, operation):
         out = []
         out_shape = concrete(node.shape)
@@ -729,13 +873,13 @@ class Executor:
             if self._backend == "c" and not is_contiguous(
                 concrete(shape), concrete(strides)
             ):
-                cc = self.backend.compile_copy(
-                    View(base, shape, strides, concrete(offset))
+                cc = self.backend.compile_region(
+                    copy_region(shape, strides, concrete(offset), base.dtype)
                 )
-                copied = cc.run(base)
+                copied = cc.run([base])
                 if self._capture_recorder is not None:
                     self._capture_recorder.append(
-                        (CopyCall(cc), node, (source.node,), node.dtype, (base.dtype,))
+                        (cc, node, (source.node,), node.dtype, (base.dtype,))
                     )
                 out = View(
                     copied, node.shape, strides_for_shape(concrete(node.shape)), 0
@@ -751,7 +895,6 @@ class Executor:
         else:
             raise NotImplementedError(f"executor cannot run {node.op}")
         if out.base is not base:
-            self._view_copies += 1
             self.stats["allocs"] += 1
             self.stats["bytes_read"] += out.base.numel * base.dtype.itemsize
             self.stats["bytes_written"] += out.base.nbytes
@@ -797,9 +940,9 @@ class Executor:
         return Planner(self).plan_into(candidates, keep, replay, session)
 
     def _bind_buffers(self, compute, values):
-        """Base buffers in bind order (see `Backend.bound_input_nodes`)."""
+        """Base buffers in bind order (one helper: region_ir.bound_input_nodes)."""
         bases = []
-        for node in self.backend.bound_input_nodes(compute):
+        for node in bound_input_nodes(compute):
             base, _, _, _ = self._unwrap_tensor(values[node])
             bases.append(base)
         return bases

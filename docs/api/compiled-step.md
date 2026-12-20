@@ -24,7 +24,7 @@ CompiledStep(
 - `optimizer` must expose `.params` (a list of `Parameter`/leaf `Tensor`s that
   require gradients) and `.lr` — `mu.nn.SGD` satisfies this.
 - `backend` selects the compiled path (`"c"`, default) or the interpreter
-  (`"interp"`).
+  (`"interp"`, which uses the normal non-captured loop).
 - `materialize_grads=True` keeps a stable `.grad` snapshot per step.
 - `grad_transform` is a function `list[Tensor] -> list[Tensor]` applied to the
   gradients inside the captured graph, before the update. It is useful for

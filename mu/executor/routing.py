@@ -5,7 +5,8 @@ fused group, a reduction's prologue/output, or a matmul's prologue/final.
 Keeping it here is what stops the execute and plan paths from drifting.
 """
 
-from mu.kernel_ir import UnsupportedKernel, split_matmul_group, split_reduction_group
+from mu.region_groups import split_matmul_group, split_reduction_group
+from mu.region_ir import UnsupportedKernel
 from mu.stitch import FAMILY
 
 
@@ -32,13 +33,25 @@ class MatmulRoute:
         self.pro_set = set(prologue)
 
 
+class WriteRoute:
+    """A write group (the `narrow` adjoint): one PAD node, no sub-groups."""
+
+    __slots__ = ("node", "prologue")
+
+    def __init__(self, node):
+        self.node = node
+        self.prologue = ()
+
+
 def route_group(compute):
-    """Classify one scheduled group: MatmulRoute, ReductionRoute, or None.
+    """Classify one scheduled group: MatmulRoute, ReductionRoute, WriteRoute, or None.
 
     Matmul groups hold exactly one heavy node and only elementwise nodes
-    besides it; a both-side or unattached prologue returns None so the caller
-    falls back. Reduction groups hold exactly one reduction and only
-    elementwise nodes besides it; anything else is a fused group.
+    besides it; a both-side or unattached prologue raises `UnsupportedKernel`
+    from the split rule, so the caller falls back. Reduction groups hold
+    exactly one reduction and only elementwise nodes besides it. Write groups
+    hold exactly one write node and nothing else; anything else is a fused
+    group.
     """
     heavies = [n for n in compute if FAMILY.get(n.op) == "heavy"]
     if heavies:
@@ -50,9 +63,13 @@ def route_group(compute):
             pro_a, pro_b, _ = split_matmul_group(compute, heavies[0])
         except UnsupportedKernel:
             return None
-        if pro_a and pro_b:
-            return None
         return MatmulRoute(heavies[0], pro_a + pro_b)
+
+    writes = [n for n in compute if FAMILY.get(n.op) == "write"]
+    if writes:
+        if len(writes) != 1 or len(compute) != 1:
+            return None
+        return WriteRoute(writes[0])
 
     sums = [n for n in compute if FAMILY.get(n.op) == "reduction"]
     if not sums:
@@ -68,12 +85,14 @@ def route_group(compute):
 def terminal_route(route, compute, terminal, pos, pos_pro):
     """Return (sub_compute, kind, key_spec) for one terminal.
 
-    `kind` is "fused", "reduce", or "matmul". `key_spec` is ("compute", i),
-    ("red",), ("final",), or ("prologue", i); the caller resolves it to a
-    fingerprint.
+    `kind` is "fused", "reduce", "matmul", or "write". `key_spec` is
+    ("compute", i), ("red",), ("final",), or ("prologue", i); the caller
+    resolves it to a fingerprint.
     """
     if route is None:
         return compute, "fused", ("compute", pos[terminal])
+    if isinstance(route, WriteRoute):
+        return compute, "write", ("compute", pos[terminal])
     if isinstance(route, MatmulRoute):
         if terminal in route.pro_set:
             return route.prologue, "fused", ("prologue", pos_pro[terminal])

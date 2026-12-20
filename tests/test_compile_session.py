@@ -2,7 +2,7 @@
 
 `backward` plans its checkpoint run plus every grad graph before compiling
 once; `Tensor.detach_all` plans a whole update batch before compiling once.
-These tests pin the bundle counts and numeric parity with the legacy paths.
+These tests pin the bundle counts and numeric parity with direct compilation.
 """
 
 import pytest
@@ -110,12 +110,12 @@ def test_training_step_bundles_three_files(tmp_path, monkeypatch):
     """
     monkeypatch.setenv("MU_KERNEL_CACHE", str(tmp_path))
     calls = _bundle_counter(monkeypatch)
-    legacy = []
+    direct = []
     orig_cs = runtime.compile_source
     monkeypatch.setattr(
         runtime,
         "compile_source",
-        lambda source: (legacy.append(source), orig_cs(source))[1],
+        lambda source: (direct.append(source), orig_cs(source))[1],
     )
     cache = ReplayCache()
     updates_session = CompileSession()
@@ -130,4 +130,4 @@ def test_training_step_bundles_three_files(tmp_path, monkeypatch):
     stepped = Tensor.detach_all([(p - 0.01 * p.grad) for p in params], updates_session)
     assert len(stepped) == len(params)
     assert len(calls) == 3
-    assert legacy == []
+    assert direct == []

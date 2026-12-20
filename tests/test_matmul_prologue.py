@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 
 from mu.executor.interpreter import Executor
-from mu.kernel_ir import UnsupportedKernel
+from mu.region_ir import UnsupportedKernel
 from mu.scheduler import Scheduler
 from mu.stitch import Op, Stitch
 from mu.tensor.core import Tensor
@@ -136,7 +136,7 @@ def test_prologue_threaded_matches_serial():
 
 
 def test_both_sides_build_rejected():
-    from mu.kernel_ir import build_kernel
+    from mu.region_groups import build_region
 
     rng = np.random.default_rng(8)
     a = rng.standard_normal((2, 2))
@@ -145,7 +145,7 @@ def test_both_sides_build_rejected():
     stitch = Stitch(ta.node)
     compute = list(stitch.topo_sort())
     with pytest.raises(UnsupportedKernel):
-        build_kernel(
+        build_region(
             compute,
             ta.node,
             lambda n: (_ for _ in ()).throw(AssertionError("unreachable")),

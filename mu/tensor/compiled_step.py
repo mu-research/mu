@@ -7,13 +7,14 @@ applied by copying the captured update slots into the parameter buffers, so
 node/buffer identity stays stable.
 
 Opt-in: the normal `loss.backward()` / `optimizer.step()` loop is unchanged.
-`grad_transform=[grads] -> grads` runs inside the captured graph, before the
-update, for clipping/scaling. Gradients are not materialized on `.grad` by
-default (the update is already in the program). `materialize_grads=True` keeps a stable snapshot of each
-gradient in `.grad`, but this is post-step introspection: the in-graph update
-has already run, so use the normal path (or a future pre-update hook) for
-clipping. Loss must be a scalar; inputs must be leaf Tensors. Any unsupported
-graph falls back to the normal loop.
+`grad_transform(grads)` runs inside the captured graph, before the update, for
+clipping/scaling. Gradients are not materialized on `.grad` by default (the
+update is already in the program). `materialize_grads=True` keeps a stable
+snapshot of each gradient in `.grad`, but this is post-step introspection: the
+in-graph update has already run, so use the normal path (or a future pre-update
+hook) for clipping. Loss must be a scalar; inputs must be leaf Tensors. Any
+unsupported graph falls back to the normal loop; `backend="interp"` uses the
+normal loop too.
 """
 
 from typing import Any
@@ -62,7 +63,7 @@ class CompiledStep:
 
     def step(self, *inputs):
         """Run one iteration, returning the loss as a float."""
-        if self._fallback:
+        if self._fallback or self.backend != "c":
             return self._normal_step(inputs)
         if self.program is None:
             try:
@@ -112,7 +113,7 @@ class CompiledStep:
             grad_nodes = tuple(nodes)
         roots = [loss.node] + [u.node for u in updates] + list(grad_nodes)
         stitch = Stitch(roots)
-        candidates = Scheduler(stitch).schedule(keep=grad_nodes)
+        candidates = Scheduler(stitch, backend=self.backend).schedule(keep=grad_nodes)
         program = Executor(stitch).capture(candidates, keep=grad_nodes)
         for node in data_nodes:
             if node not in program.input_slots:
@@ -204,7 +205,9 @@ class CompiledStep:
     def _normal_step(self, inputs):
         self.optimizer.zero_grad()
         loss = self.loss_fn(*inputs)
-        loss.backward(targets=[p.node for p in self.optimizer.params])
+        loss.backward(
+            backend=self.backend, targets=[p.node for p in self.optimizer.params]
+        )
         if self.grad_transform is not None:
             transformed = self._transform_grads([p.grad for p in self.optimizer.params])
             for param, grad in zip(self.optimizer.params, transformed):
