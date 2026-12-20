@@ -4,10 +4,37 @@ version = "0.1.0"
 description = "mu: an early-stage ML framework — lazy tensors, compiled kernels, training-first"
 readme = "README.md"
 requires-python = ">=3.12"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Mu Research" }]
+maintainers = [{ name = "Mu Research" }]
+keywords = [
+    "machine-learning",
+    "deep-learning",
+    "autograd",
+    "compiler",
+    "cpu",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Typing :: Typed",
+]
 dependencies = []
 
+[project.urls]
+Homepage = "https://github.com/mu-research/mu"
+Repository = "https://github.com/mu-research/mu"
+Issues = "https://github.com/mu-research/mu/issues"
+
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
