@@ -1,8 +1,8 @@
 # mu
 
-`mu` is an early-stage ML framework for training neural networks. It
-gives you a PyTorch-like API, a lazy graph, and a compiled C backend, with zero
-runtime dependencies.
+`mu` is an early-stage ML framework for training neural networks. It gives
+you a PyTorch-like API (`Tensor`, `Module`, `backward`, `SGD`) backed by a lazy
+graph and a compiled C backend, with zero runtime dependencies.
 
 It is research code: a good fit for learning how a framework works, hacking on
 the full stack, and small-batch training experiments. It is not yet a drop-in
@@ -10,10 +10,11 @@ replacement for a full framework.
 
 ## Why mu
 
-- **Familiar training.** Define a `Module`, call `loss.backward()`, and step an
-  optimizer — the loop looks like PyTorch.
-- **Lazy, fused, compiled.** Ops build a graph; the scheduler fuses it and
-  compiles C kernels. You get compiled execution without writing kernels.
+- **Familiar API, lazy execution.** Define a `Module`, call `loss.backward()`,
+  and step an optimizer using PyTorch-style names; operations build a graph and
+  compile/run only when a value is realized.
+- **Fused and compiled.** The scheduler fuses the graph and lowers it to C
+  kernels. You get compiled execution without writing kernels.
 - **Zero runtime dependencies.** Pure Python plus generated C and a system C
   compiler. Nothing extra to install at import time.
 - **Compact and hackable.** The tensor frontend, graph, scheduler, executor, C
@@ -38,6 +39,7 @@ replacement for a full framework.
 - [Performance](docs/performance.md)
 - [Limitations](docs/limitations.md)
 - [Contributing](CONTRIBUTING.md)
+- [Workflow](docs/workflow.md)
 - [Changelog](CHANGELOG.md)
 
 ## How to build a neural net with mu
@@ -93,7 +95,7 @@ cd mu
 python3 -m pip install -e .
 ```
 
-### Direct (master)
+### Direct (main)
 
 ```sh
 python3 -m pip install git+https://github.com/mu-research/mu.git
@@ -109,15 +111,25 @@ Everything importable lives under `mu/`, split into layers that only depend
 downward:
 
 - `mu/tensor/` — public `Tensor` API and autograd
-- `mu/stitch/` — the semantic graph
-- `mu/scheduler/` — fusion into kernel groups
-- `mu/region_ir.py` and `mu/backends/` — region IR, C lowering, and runtime
-- `mu/executor/` — reference interpreter and replay
+- `mu/stitch.py` — the semantic graph (`Node`, `Op`, `Stitch`)
+- `mu/scheduler.py` — fusion into `KernelCandidate` groups and region selection
+- `mu/region_ir.py` — the single `Region` execution IR
+- `mu/region_groups.py` / `mu/region_builders.py` — composed-group and fused-region builders
+- `mu/region_match.py` / `mu/regions.py` — structural matching and fusion policy
+- `mu/backends/` — C lowering and compiled-region runtime
+- `mu/executor/` — reference interpreter, planning, capture, and replay
 - `mu/device/` — compile, load, and allocate
 - `mu/nn/` — layers, losses, and optimizers
 - `docs/` — public documentation and API reference
 
 ## Development
+
+```sh
+uv sync                  # create/update the local environment
+./scripts/check.sh       # all gates: ruff, format, mypy, pytest
+```
+
+Or run the gates individually:
 
 ```sh
 uv run pytest -q             # full suite (must stay green)
@@ -126,14 +138,17 @@ uv run ruff format --check . # formatting
 uv run mypy                  # type checking
 ```
 
+New contributors should start with [CONTRIBUTING.md](CONTRIBUTING.md),
+[the workflow](docs/workflow.md), and [the architecture](docs/architecture.md).
+
 ## Roadmap
 
-CPU-only today. Next areas, in no fixed order: packaging and releases; more
-examples and docs; wider op and model coverage (convolution, attention masking,
-more optimizers); data loading and persistence; and the first GPU backend behind
-the existing device seam. Performance work stays measure-first: one lever at a
-time on a named workload. Distributed execution and a full PyTorch-compatible
-API are not goals for now.
+CPU-only today. Next areas, in no fixed order: release automation and PyPI
+publishing; more examples and docs; wider op and model coverage (convolution,
+attention masking, more optimizers); data loading and persistence; and the
+first GPU backend behind the existing device seam. Performance work stays
+measure-first: one lever at a time on a named workload. Distributed execution
+and a full PyTorch-compatible API are not goals for now.
 
 ## Contributing
 

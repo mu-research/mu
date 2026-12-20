@@ -72,8 +72,9 @@ bimodal because of `dlopen` scanning.
 
 ### Is it a drop-in replacement for PyTorch?
 
-No. The API is PyTorch-inspired (eager `Tensor`, `Module`, `backward`, `SGD`),
-but it is a separate framework with a smaller op set and different internals.
+No. The API is PyTorch-like (`Tensor`, `Module`, `backward`, `SGD`), but it is
+a separate framework with a smaller op set, a lazy graph, and different
+internals.
 
 ### Why generate C and call it through `ctypes`?
 
