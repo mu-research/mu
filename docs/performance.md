@@ -578,6 +578,24 @@ identical. Full suite: 724 tests pass; ruff check/format and mypy are clean.
 (The test count drops from 741 because obsolete legacy-`Kernel` tests were
 ported to region equivalents and consolidated, not skipped or weakened.)
 
+### Foundation audit cleanup (2026-12-20)
+
+An audit pass updated stale docs, wired fused attention/LayerNorm regions into
+the same `ReplayCache` and `CompileSession` planning paths as composed regions,
+row-threaded single-batch matmul regions, and compiled empty-output regions
+instead of falling back to the interpreter. Named workloads measured with
+`bench/report.py tiny-lm t1 t2` (warm, one sample each):
+
+| workload | warm ms/step | forward launches | forward peak live bytes |
+|---|---:|---:|---:|
+| `tiny-lm` | 17.38 | 45 | 114688 |
+| `t1` | 11.57 | 23 | 917504 |
+| `t2` | 109.15 | 52 | 6815744 |
+
+Launches, peak live bytes, and loss traces are unchanged from the 3.5c sample
+(16.18/11.47/100.53 ms/step); warm times are within host noise. Full suite:
+734 tests pass; ruff check/format and mypy are clean.
+
 ## Reading the numbers
 
 

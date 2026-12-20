@@ -3,8 +3,8 @@
 Elementwise chains, reductions with prologue/epilogue, batched/strided matmul
 with prologue/epilogue, `PAD` writes, strided-view copies, and multi-output
 elementwise groups are emitted directly as `Region` programs. The same module
-owns the group split rules and input bind order so routing, planning, and
-execution cannot drift.
+owns the matmul/reduction group split rules so routing, planning, and execution
+cannot drift; bind order itself is owned by `region_ir.bound_input_nodes`.
 """
 
 from __future__ import annotations
@@ -270,6 +270,8 @@ def copy_region(
     strides = _cshape(in_strides)
     out = _make_buffer("out", shape, _contiguous_strides(shape), out_dtype or in_dtype)
     inp = _make_buffer("in", shape, strides, in_dtype)
+    if any(dim == 0 for dim in shape):
+        return Region("copy", buffers=(out, inp), body=())
     axes = [_make_axis(f"i{j}", dim) for j, dim in enumerate(shape)]
     in_terms = tuple((f"i{j}", s) for j, s in enumerate(strides) if s)
     out_terms = tuple((f"i{j}", s) for j, s in enumerate(out.strides) if s)
@@ -284,7 +286,12 @@ def copy_region(
 
 
 def elementwise_multi_region(nodes, terminals, resolve_input) -> Region:
-    """Build one multi-output region for an elementwise group's terminals."""
+    """Build one multi-output region for an elementwise group's terminals.
+
+    The executor currently emits per-terminal regions so capture can record one
+    output slot per call; this builder is kept as the future multi-output
+    elementwise path once multi-output capture is wired.
+    """
     nodes = list(nodes)
     terminals = list(terminals)
     if not terminals:
@@ -301,12 +308,10 @@ def elementwise_multi_region(nodes, terminals, resolve_input) -> Region:
             raise UnsupportedKernel("integer/bool division has no defined lowering yet")
     out_shape = _cshape(terminals[0].shape)
     rank = len(out_shape)
-    axes = [_make_axis(f"i{j}", dim) for j, dim in enumerate(out_shape)]
-    axis_names = [ax.name for ax in axes]
     outputs = []
     for t_idx, terminal in enumerate(terminals):
         t_shape = _cshape(terminal.shape)
-        if len(t_shape) != rank:
+        if t_shape != out_shape:
             raise ValueError("multi-output terminals must share the group shape")
         outputs.append(_fast_out_buffer(f"out{t_idx}", t_shape, terminal.dtype))
     bound = bound_input_nodes(nodes)
@@ -320,6 +325,15 @@ def elementwise_multi_region(nodes, terminals, resolve_input) -> Region:
         return r
 
     inputs, index_of = _resolve_inputs(bound, resolve, "elementwise")
+    if any(dim == 0 for dim in out_shape):
+        return Region(
+            "elementwise_multi",
+            buffers=(*outputs, *inputs),
+            body=(),
+            n_outputs=len(outputs),
+        )
+    axes = [_make_axis(f"i{j}", dim) for j, dim in enumerate(out_shape)]
+    axis_names = [ax.name for ax in axes]
     tmp_index = {node: i for i, node in enumerate(nodes)}
 
     def value(node):
@@ -357,9 +371,6 @@ def elementwise_multi_region(nodes, terminals, resolve_input) -> Region:
 
 def _build_elementwise_region(nodes, terminal, resolve_input) -> Region:
     out_shape = _cshape(terminal.shape)
-    rank = len(out_shape)
-    axes = [_make_axis(f"i{j}", dim) for j, dim in enumerate(out_shape)]
-    axis_names = [ax.name for ax in axes]
     out = _fast_out_buffer("out", out_shape, terminal.dtype)
     bound = bound_input_nodes(nodes)
     resolved_cache: dict = {}
@@ -372,6 +383,11 @@ def _build_elementwise_region(nodes, terminal, resolve_input) -> Region:
         return r
 
     inputs, index_of = _resolve_inputs(bound, resolve, "elementwise")
+    if any(dim == 0 for dim in out_shape):
+        return Region("elementwise", buffers=(out, *inputs), body=())
+    rank = len(out_shape)
+    axes = [_make_axis(f"i{j}", dim) for j, dim in enumerate(out_shape)]
+    axis_names = [ax.name for ax in axes]
     tmp_index = {node: i for i, node in enumerate(nodes)}
 
     def value(node):
@@ -491,6 +507,8 @@ def _build_reduction_region(nodes, terminal, resolve_input) -> Region:
     reduced = [i for i in range(rank) if i in reduce_axes]
     out_axis_names = [f"i{ax}" for ax in kept]
     out = _fast_out_buffer("out", out_shape, red.dtype)
+    if any(dim == 0 for dim in out_shape):
+        return Region("reduction", buffers=(out, *inputs), body=())
     out_terms = tuple(
         (f"i{ax}", out.strides[pos]) for pos, ax in enumerate(kept) if out.strides[pos]
     )
@@ -647,6 +665,22 @@ def _build_matmul_region(nodes, terminal, resolve_input) -> Region:
     out_shape = _cshape(node.shape)
     if batch + (m, cols) != out_shape:
         raise ValueError(f"matmul out shape {node.shape} != {batch + (m, cols)}")
+
+    if any(dim == 0 for dim in out_shape):
+        out = _fast_out_buffer("out", out_shape, node.dtype)
+        return Region("matmul", buffers=(out, *inputs), body=())
+    if k1 == 0:
+        out = _fast_out_buffer("out", out_shape, node.dtype)
+        axes = [_make_axis(f"i{j}", dim) for j, dim in enumerate(out_shape)]
+        terms = tuple(
+            (f"i{j}", out.strides[j]) for j in range(len(out_shape)) if out.strides[j]
+        )
+        body = (Store(out, _make_index(terms), Const(0.0, node.dtype)),)
+        return Region(
+            "matmul",
+            buffers=(out, *inputs),
+            body=tuple(_nested_for(axes, body)),
+        )
 
     batch_names = [f"b{t}" for t in range(len(batch))]
     out = _fast_out_buffer("out", out_shape, node.dtype)
@@ -866,6 +900,8 @@ def _build_write_region(nodes, terminal, resolve_input) -> Region:
         _base.dtype,
         offset=offset_c,
     )
+    if any(dim == 0 for dim in out_shape):
+        return Region("write", buffers=(out, inp), body=())
     zero_axes = [_make_axis(f"z{j}", dim) for j, dim in enumerate(out_shape)]
     zero = Store(
         out,

@@ -33,8 +33,9 @@ explains why.
 ## Current state
 
 Lazy `Tensor` graph (matmul, add/sub/mul/div, sum, views), autograd with
-checkpoint sharing, compiled C bundles, whole-step capture (`CompiledStep`),
-and an `nn` surface over lazy Tensors with stdlib-only init.
+checkpoint sharing, one `Region` execution IR with composed group builders and
+fused attention/LayerNorm regions, compiled C bundles, whole-step capture
+(`CompiledStep`), and an `nn` surface over lazy Tensors with stdlib-only init.
 `examples/train_mlp.py` trains a tiny MLP demo. Details in `README.md`;
 measured numbers and method in `docs/performance.md`. Working history lives
 in the private plan, not here — this file states rules, not status.
@@ -69,21 +70,31 @@ shipped. Module names below are `mu.<name>`.
 ```text
 dim              (leaf)
 dtype            (leaf)
+regions          (leaf)
 storage          -> dim, dtype
-stitch           -> dim, dtype            (never imports Tensor)
-tensor           -> dim, storage, stitch, dtype, executor, scheduler
-scheduler        -> stitch, dim
-kernel_ir        -> stitch, dim
-backends         -> kernel_ir, storage, stitch, device
-executor         -> stitch, storage, kernel_ir, backends, scheduler, dim   (never imports Tensor)
+stitch           -> dim, dtype
+region_ir        -> stitch
+region_builders  -> dim, dtype, region_ir, regions, stitch
+region_groups    -> dim, dtype, region_ir, stitch
+region_match     -> regions, stitch
+scheduler        -> stitch, dim, region_match, regions
+backends         -> region_ir, storage, stitch, device
+executor         -> stitch, storage, region_ir, backends, scheduler, dim,
+                    region_builders, region_groups, region_match, regions
+                    (never imports Tensor)
 device           -> storage
+tensor           -> dim, dtype, storage, stitch, scheduler, executor, backends,
+                    region_match, regions
+nn               -> tensor
 ```
 
 - `mu/tensor/` — public `Tensor` API and construction helpers (`autograd.py`).
 - `mu/stitch.py` — semantic graph: `Node`, `Op`, `ShapeInference`, `Stitch`.
-- `mu/scheduler.py` — fusion into `KernelCandidate` groups.
-- `mu/executor/` — trusted reference interpreter (the correctness oracle).
-- `mu/backends/` — C lowering and runtime; `mu/device/` — compile/load/allocate.
+- `mu/scheduler.py` — fusion into `KernelCandidate` groups and fused-region selection.
+- `mu/region_ir.py` — the single execution IR (`Region`, `Axis`, `Buffer`, `Matmul`, `Reduce`, `bound_input_nodes`).
+- `mu/region_groups.py` / `mu/region_builders.py` — composed-group and fused-region builders; `mu/region_match.py` and `mu/regions.py` hold matching and policy.
+- `mu/executor/` — trusted reference interpreter (the correctness oracle), planning, capture, and sessions.
+- `mu/backends/` — C region lowering and runtime; `mu/device/` — compile/load/allocate.
 - `docs/` — public documentation (index, getting started, architecture, API, performance).
 
 Lower layers never import higher layers. No import cycles. `stitch` and
@@ -164,9 +175,10 @@ delete that entry in the same change.
 5. Grad rule in `Tensor._vjp` (or explicit deferral with reason).
 6. Differential test vs NumPy: shapes, broadcasting, dtype edges.
 7. Gradcheck test vs finite differences.
-8. If it needs a kernel, extend the unified `Kernel`/`lower` (fused or
-   reduce); do not add a per-kind builder or emitter. New group kinds follow
-   the contract in `docs/lowering-ir.md`.
+8. If it needs compiled support, extend the one `Region` IR and its builders /
+   C lowering (`mu/region_ir.py`, `mu/region_groups.py` or
+   `mu/region_builders.py`, `mu/backends/c/region.py`); do not add a per-kind
+   builder or emitter. New group kinds follow `docs/single-ir-contract.md`.
 
 ## Definition of done
 

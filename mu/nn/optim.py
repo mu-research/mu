@@ -5,8 +5,8 @@ from mu.tensor import Tensor
 
 class SGD:
     """Minimal SGD. `step` bunches all updates through `detach_all` so a
-    training step compiles them into one shared library (see Phase 10b).
-    Call `zero_grad` (on the model or here) before the next `backward`."""
+    training step compiles them into one shared library. Call `zero_grad`
+    (on the model or here) before the next `backward`."""
 
     def __init__(self, params, lr: float) -> None:
         self.params = list(params)

@@ -1,4 +1,4 @@
-"""Phase 3: KernelIR -> C vertical slice (PLAN Phase 3 exit)."""
+"""Region IR -> C codegen: structure, lowering shape, and execution parity."""
 
 import numpy as np
 import pytest

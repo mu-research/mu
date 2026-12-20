@@ -1,9 +1,9 @@
 """Multi-head self-attention over `(batch, seq, d_model)` inputs.
 
-Built on the batched matmul: scores and outputs
-are one kernel launch each per matmul instead of broadcast products that
-materialize `(B, H, S, S, Dh)`. `q @ k^T` and the `* scale` epilogue share
-a kernel via matmul-epilogue absorption.
+Built on the batched matmul: scores and outputs are one compiled launch each
+per matmul instead of broadcast products that materialize `(B, H, S, S, Dh)`.
+The optional additive mask and softmax are composed from existing ops; the
+scheduler may fuse the whole chain into one attention region.
 """
 
 import math

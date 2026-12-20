@@ -13,7 +13,7 @@ from typing import Any
 
 from mu import regions as _regions
 from mu.region_groups import build_region, copy_region
-from mu.region_match import AttentionMatch, BackwardMatch
+from mu.region_match import AttentionMatch, BackwardMatch, LayerNormMatch
 from mu.backends import default_backend
 from mu.dim import is_contiguous, strides_for_shape
 from mu.region_builders import (
@@ -116,10 +116,6 @@ class Executor:
         self.live_bytes = 0
         self.peak_live_bytes = 0
         self._live_bases = {}
-        # Realization seam: a non-contiguous reshape materializes a copy that
-        # is not part of the slot plan, so capture must refuse it (see
-        # `capture`). Counted here because `stats` is pinned exactly by tests.
-        self._view_copies = 0
         self._input_bases = set()
 
     def run(self, keep=frozenset()):
@@ -281,7 +277,15 @@ class Executor:
             return
         region_match = getattr(candidate, "region", None)
         if region_match is not None and backend == "c":
-            self._execute_region(region_match, candidate, values, remaining, keep)
+            self._execute_region(
+                region_match,
+                candidate,
+                values,
+                remaining,
+                keep,
+                replay=replay,
+                compiled=compiled,
+            )
             return
         pos = {n: i for i, n in enumerate(compute)}
         route = route_group(compute)
@@ -401,23 +405,14 @@ class Executor:
             )
         return copied
 
-    def _execute_region(self, match, candidate, values, remaining, keep):
+    def _region_for_match(self, match):
+        """Build the region described by a matched fused pattern."""
+        tile = _regions.ATTENTION_TILE
         if isinstance(match, BackwardMatch):
-            self._execute_backward_region(match, candidate, values, remaining, keep)
-            return
-        if isinstance(match, AttentionMatch):
-            q = self._region_input(match.q_node, values)
-            k = self._region_input(match.k_node, values)
-            v = self._region_input(match.v_node, values)
-            inputs = [q, k, v]
-            input_nodes = [match.q_node, match.k_node, match.v_node]
             mask_spec = _regions.MaskSpec()
             if match.mask_node is not None:
-                inputs.append(self._region_input(match.mask_node, values))
-                input_nodes.append(match.mask_node)
                 mask_spec = _regions.MaskSpec("additive", (match.seq, match.seq))
-            tile = _regions.ATTENTION_TILE
-            region = attention_region(
+            return attention_backward_region(
                 match.batch,
                 match.heads,
                 match.seq,
@@ -427,27 +422,97 @@ class Executor:
                 mask=mask_spec,
                 scale=match.scale,
             )
+        if isinstance(match, AttentionMatch):
+            mask_spec = _regions.MaskSpec()
+            if match.mask_node is not None:
+                mask_spec = _regions.MaskSpec("additive", (match.seq, match.seq))
+            return attention_region(
+                match.batch,
+                match.heads,
+                match.seq,
+                match.head_dim,
+                query_tile=tile,
+                key_tile=tile,
+                mask=mask_spec,
+                scale=match.scale,
+            )
+        if isinstance(match, LayerNormMatch):
+            return layernorm_region(
+                match.rows,
+                match.cols,
+                eps=match.eps,
+                elementwise_affine=match.weight_node is not None,
+            )
+        raise TypeError(f"unsupported region match {type(match).__name__}")
+
+    @staticmethod
+    def _fused_key(region):
+        return ("fused", region)
+
+    def _fused_compiled(self, region, replay=None, compiled=None):
+        key = self._fused_key(region)
+        if replay is not None and key in replay.plans:
+            replay.hits += 1
+            return replay.plans[key]
+        if compiled is not None and key in compiled:
+            cc = compiled[key]
+            if replay is not None:
+                replay.plans[key] = cc
+                replay.misses += 1
+            return cc
+        cc = self.backend.compile_region(region)
+        if replay is not None:
+            replay.plans[key] = cc
+            replay.misses += 1
+        return cc
+
+    def _execute_region(
+        self,
+        match,
+        candidate,
+        values,
+        remaining,
+        keep,
+        *,
+        replay=None,
+        compiled=None,
+    ):
+        if isinstance(match, BackwardMatch):
+            self._execute_backward_region(
+                match,
+                candidate,
+                values,
+                remaining,
+                keep,
+                replay=replay,
+                compiled=compiled,
+            )
+            return
+        region = self._region_for_match(match)
+        if isinstance(match, AttentionMatch):
+            inputs = [
+                self._region_input(match.q_node, values),
+                self._region_input(match.k_node, values),
+                self._region_input(match.v_node, values),
+            ]
+            input_nodes = [match.q_node, match.k_node, match.v_node]
+            if match.mask_node is not None:
+                inputs.append(self._region_input(match.mask_node, values))
+                input_nodes.append(match.mask_node)
         else:
-            affine = match.weight_node is not None
             inputs = [self._region_input(match.x_node, values)]
             input_nodes = [match.x_node]
-            if affine:
+            if match.weight_node is not None:
                 inputs.append(self._region_input(match.weight_node, values))
                 inputs.append(self._region_input(match.bias_node, values))
                 input_nodes.append(match.weight_node)
                 input_nodes.append(match.bias_node)
-            region = layernorm_region(
-                match.rows,
-                match.cols,
-                eps=match.eps,
-                elementwise_affine=affine,
-            )
-        compiled = self.backend.compile_region(region)
-        out = compiled.run(inputs)
+        compiled_region = self._fused_compiled(region, replay, compiled)
+        out = compiled_region.run(inputs)
         if self._capture_recorder is not None:
             self._capture_recorder.append(
                 (
-                    compiled,
+                    compiled_region,
                     match.out_node,
                     tuple(input_nodes),
                     match.out_node.dtype,
@@ -471,32 +536,31 @@ class Executor:
         )
         self._release_group(values, candidate, remaining, keep)
 
-    def _execute_backward_region(self, match, candidate, values, remaining, keep):
+    def _execute_backward_region(
+        self,
+        match,
+        candidate,
+        values,
+        remaining,
+        keep,
+        *,
+        replay=None,
+        compiled=None,
+    ):
         if self._capture_recorder is not None:
             raise UnsupportedKernel("multi-output region capture is not supported")
-        q = self._region_input(match.q_node, values)
-        k = self._region_input(match.k_node, values)
-        v = self._region_input(match.v_node, values)
-        dout = self._region_input(match.dout_node, values)
-        out = self._region_input(match.out_node, values)
-        inputs = [q, k, v, dout, out]
-        mask_spec = _regions.MaskSpec()
+        region = self._region_for_match(match)
+        inputs = [
+            self._region_input(match.q_node, values),
+            self._region_input(match.k_node, values),
+            self._region_input(match.v_node, values),
+            self._region_input(match.dout_node, values),
+            self._region_input(match.out_node, values),
+        ]
         if match.mask_node is not None:
             inputs.append(self._region_input(match.mask_node, values))
-            mask_spec = _regions.MaskSpec("additive", (match.seq, match.seq))
-        tile = _regions.ATTENTION_TILE
-        region = attention_backward_region(
-            match.batch,
-            match.heads,
-            match.seq,
-            match.head_dim,
-            query_tile=tile,
-            key_tile=tile,
-            mask=mask_spec,
-            scale=match.scale,
-        )
-        compiled = self.backend.compile_region(region)
-        outputs = compiled.run(inputs)
+        compiled_region = self._fused_compiled(region, replay, compiled)
+        outputs = compiled_region.run(inputs)
         self.stats["launches"] += 1
         self.stats["c_launches"] += 1
         self.stats["allocs"] += len(outputs)
@@ -831,7 +895,6 @@ class Executor:
         else:
             raise NotImplementedError(f"executor cannot run {node.op}")
         if out.base is not base:
-            self._view_copies += 1
             self.stats["allocs"] += 1
             self.stats["bytes_read"] += out.base.numel * base.dtype.itemsize
             self.stats["bytes_written"] += out.base.nbytes

@@ -45,6 +45,21 @@ def test_compiled_step_matches_normal_training():
     assert compiled == pytest.approx(normal, rel=1e-5, abs=1e-5)
 
 
+def test_compiled_step_interp_backend_uses_normal_loop():
+    x = Tensor([[1.0, 2.0]])
+    t = Tensor([[1.0]])
+    loss_fn = MSELoss()
+    random.seed(2)
+    layers = _model()
+    opt = SGD([p for layer in layers for p in layer.parameters()], lr=0.05)
+    step = CompiledStep(
+        lambda a, b: loss_fn(layers[1](layers[0](a)), b), opt, backend="interp"
+    )
+    got = step(x, t)
+    assert step.captures == 0
+    assert isinstance(got, float)
+
+
 def test_compiled_step_replays_new_data_without_recapture():
     x = Tensor([[1.0, 2.0]])
     t = Tensor([[1.0]])

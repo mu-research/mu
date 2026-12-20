@@ -57,9 +57,10 @@ lowering layer, not a typed stage per pattern.
 The IR is target-neutral but GPU-ready in shape: loop axes carry serial or
 parallel annotations (and tile factors), and buffers carry an address space
 (`global` or `scratchpad`). Nothing CPU-specific is baked in. The CPU backend
-treats every buffer as `global` and every annotated axis as serial; a GPU
-backend maps the same annotations to grid/threadgroup/simdgroup and shared
-memory. Numeric policy is explicit too: the region stage's `acc_dtype` and the
+maps global buffers to pointers, scratchpad buffers to local arrays, and
+parallel axes to GCD threads on macOS (serial elsewhere); tile factors remain
+declarative. A GPU backend maps the same annotations to grid/threadgroup/
+simdgroup and shared memory. Numeric policy is explicit too: the region stage's `acc_dtype` and the
 region descriptor's `dtype`, `acc_dtype`, and `stat_dtype` select storage,
 accumulation, and softmax-stat dtypes, so a backend never inherits a hardcoded
 accumulator (for example `double`, which Metal does not have).
@@ -70,8 +71,8 @@ accumulator (for example `double`, which Metal does not have).
   declared.
 - The existing composed stages were folded onto the region IR in 3.5 (measured
   in [Performance](performance.md)); no separate `Kernel` IR remains.
-- The composed attention path stays as the correctness oracle, the fallback for
-  unsupported patterns, and the training path until 3B lands.
+- The composed attention path stays as the correctness oracle and the fallback
+  for unsupported patterns; the fused path is selected by the policy seam.
 - Selection goes through one predicate, `should_fuse_region(desc, backend)`,
   applied by the scheduler for forward candidates and by the autograd backward
   seam with the active backend. Structural matching in `mu/region_match.py`
@@ -94,9 +95,10 @@ The region IR is deliberately small and target-neutral:
 | `Matmul` | `m, n, k`, operand refs, `acc_dtype` | kept a composite until scheduling; lowered by a schedule, not expanded into scalar ops in the IR |
 
 `MaskSpec` and the attention descriptor feed **builders**; they never appear as
-IR nodes. The CPU backend treats every buffer as `global` and every kind as
-serial; a GPU backend maps `parallel`/`tile` to threadgroups and `scratchpad` to
-shared memory. No thread, pointer, or hardware intrinsic types appear in the IR.
+IR nodes. The CPU backend lowers `scratchpad` buffers to local arrays and
+`parallel` axes to GCD threads on macOS; tile factors are declarative and a GPU
+backend maps `parallel`/`tile` to threadgroups and `scratchpad` to shared
+memory. No thread, pointer, or hardware intrinsic types appear in the IR.
 
 ## Backward seam (3B)
 

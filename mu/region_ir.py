@@ -6,10 +6,12 @@ buffers, loads/stores, elementwise ops, and reductions. Loop axes carry a kind
 an address space (`global`, `scratchpad`). No thread, pointer, or hardware
 intrinsic types appear here.
 
-The CPU lowering treats every buffer as `global` and every axis as serial; the
-annotations exist so a GPU lowering can map the same program to threadgroups,
-shared memory, and matrix units. `Matmul` is a composite tile stage with
-explicit operand strides, so a transposed operand needs no materialization.
+The CPU lowering maps global buffers to pointers, scratchpad buffers to local
+arrays, and parallel axes to GCD threads on macOS (serial elsewhere); tile
+factors remain declarative. A GPU lowering maps the same annotations to
+threadgroups, shared memory, and matrix units. `Matmul` is a composite tile
+stage with explicit operand strides, so a transposed operand needs no
+materialization.
 """
 
 from __future__ import annotations
@@ -414,7 +416,7 @@ class Region:
             or n_outputs <= 0
         ):
             raise ValueError(f"n_outputs must be a positive int, got {n_outputs!r}")
-        if self.buffers and n_outputs > len(self.buffers):
+        if n_outputs > len(self.buffers):
             raise ValueError(
                 f"n_outputs {n_outputs} exceeds {len(self.buffers)} buffers"
             )

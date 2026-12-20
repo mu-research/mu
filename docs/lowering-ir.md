@@ -227,8 +227,9 @@ result.
    expression, load, store). Semantic ops stay high-level until the scheduling
    stage; the IR is not lowered to raw loops up front. Loop axes may be marked
    serial or parallel and buffers carry an address space (`global` or
-   `scratchpad`); the CPU backend ignores the distinction, a GPU backend maps
-   it to threadgroups and shared memory.
+   `scratchpad`); the CPU backend maps scratchpad to local arrays and parallel
+   axes to GCD threads on macOS, while a GPU backend maps the same annotations
+   to threadgroups and shared memory.
 2. **One bind order.** A single function produces the external inputs in
    binding order (`region_ir.bound_input_nodes`); executor, planner, and
    runtime call it, with no mirrored copy.

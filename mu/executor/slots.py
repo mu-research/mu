@@ -2,8 +2,8 @@
 
 This is planning only: it assigns a stable slot index to every value that
 needs a buffer (inputs and group terminals), reusing slots by liveness. Step
-capture consumes this to replay kernels with rebound pointers; the normal
-executor still allocates per run until `run_into` lands.
+capture consumes this to replay compiled regions with rebound pointers; the
+normal executor still allocates per run.
 
 Views alias their base slot (they are address math, not buffers). Constants
 need no slot.

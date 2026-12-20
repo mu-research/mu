@@ -218,9 +218,8 @@ def attention_region(
     acc_tile = _scratch("acc_tile", (br, d), dtype)
     mstat = _scratch("mstat", (br,), stat_dtype)
     lstat = _scratch("lstat", (br,), stat_dtype)
-    corr_tile = _scratch("corr_tile", (br,), stat_dtype)
     pair = _scratch("pair", (2,), stat_dtype)
-    scratch = (score, acc_tile, mstat, lstat, corr_tile, pair)
+    scratch = (score, acc_tile, mstat, lstat, pair)
 
     def ix(*terms: tuple[str, int], offset: int = 0) -> Index:
         return Index(tuple(terms), offset)
@@ -338,7 +337,6 @@ def attention_region(
                     stat_dtype,
                 ),
             ),
-            Store(corr_tile, ix(("rr", 1)), Ref("corr")),
             Store(mstat, ix(("rr", 1)), Ref("mnew")),
             For(
                 Axis("rd", d),

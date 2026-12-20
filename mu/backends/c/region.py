@@ -925,8 +925,8 @@ def _lower_region(region: Region, matmul_schedule: str) -> str:
                 inner3 = "  " * (depth + 3)
                 out.append(f"{pad}{{")
                 out.append(f"{pad}  const int64_t mu_mm_abase = ({a_base});")
-                out.append(f"{pad}const int64_t mu_mm_bbase = ({b_base});")
-                out.append(f"{pad}const int64_t mu_mm_cbase = ({c_base});")
+                out.append(f"{pad}  const int64_t mu_mm_bbase = ({b_base});")
+                out.append(f"{pad}  const int64_t mu_mm_cbase = ({c_base});")
                 out.append(
                     f"{pad}for (int64_t mu_mm_i = 0; mu_mm_i < {st.m}; ++mu_mm_i) {{"
                 )
@@ -1137,27 +1137,30 @@ def _lower_region(region: Region, matmul_schedule: str) -> str:
         return _emit_flat_threaded(region, nthreads, rows, body)
 
     def _try_matmul_threaded(region: Region):
-        if (
-            want <= 1
-            or matmul_schedule != "tuned"
-            or len(region.body) != 1
-            or not isinstance(region.body[0], Matmul)
-            or region.scratch
-        ):
+        if want <= 1 or matmul_schedule != "tuned" or region.scratch:
             return None
-        st = region.body[0]
+        unit_axes: list[Axis] = []
+        stmts = region.body
+        while (
+            len(stmts) == 1 and isinstance(stmts[0], For) and stmts[0].axis.extent == 1
+        ):
+            unit_axes.append(stmts[0].axis)
+            stmts = stmts[0].body
+        if len(stmts) != 1 or not isinstance(stmts[0], Matmul):
+            return None
+        st = stmts[0]
         nthreads = _matmul_region_threads(st, want)
         if nthreads <= 1:
             return None
         ctx_name = f"mu_mt_ctx_{_SUF_TOK}"
         worker_name = f"mu_mt_worker_{_SUF_TOK}"
-        worker_body: list[str] = []
+        worker_body: list[str] = [f"  int64_t {axis.name} = 0;" for axis in unit_axes]
         emit_matmul_tuned(
             st,
             worker_body,
             "  ",
             1,
-            set(),
+            {axis.name for axis in unit_axes},
             {},
             row_start="mu_r0",
             row_end="mu_r1",

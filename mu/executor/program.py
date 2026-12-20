@@ -6,8 +6,9 @@ workspace, and leaves terminal values readable by slot. No planning, no
 allocation after the first replay.
 
 Scope: graphs whose every compute group compiles (no interpreter fallback).
-Graphs that need view materialization are not captured yet; `Executor.capture`
-raises `UnsupportedKernel` and callers use the normal path.
+View materialization is recorded as a copy region call. Multi-output regions
+are still refused at capture time with `UnsupportedKernel`; callers use the
+normal path.
 """
 
 from dataclasses import dataclass

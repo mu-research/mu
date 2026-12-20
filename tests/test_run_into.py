@@ -44,7 +44,7 @@ def test_fused_run_into_matches_run():
 
     expected = cc.run(ins)
     slot = Buffer(bytearray(2 * 4), dtypes.float32)
-    cc.run_into(slot, ins)
+    assert cc.run_into(slot, ins) is slot
     assert slot.to_list() == pytest.approx(expected.to_list())
     assert slot.to_list() == pytest.approx([7.0, 10.0])
 

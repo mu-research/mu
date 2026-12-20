@@ -139,7 +139,22 @@ class Planner:
             return self.ex._resolve_for_kernel(n, planned)
 
         for candidate in candidates:
-            if getattr(candidate, "region", None) is not None:
+            match = getattr(candidate, "region", None)
+            if match is not None:
+                try:
+                    region = self.ex._region_for_match(match)
+                    key = self.ex._fused_key(region)
+                    if replay is not None and key in replay.plans:
+                        continue
+                    if key in session.compiled or key in session.plans:
+                        continue
+                    planned_region, source = self.ex.backend.plan_region(region)
+                    session.plans[key] = (
+                        "region",
+                        {"region": planned_region, "source": source},
+                    )
+                except (UnsupportedKernel, KeyError, TypeError, ValueError):
+                    continue
                 continue
             compute = [n for n in candidate.nodes if n.op not in (Op.INPUT, Op.CONST)]
             if not compute:

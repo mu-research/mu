@@ -75,6 +75,8 @@ def test_region_n_outputs_validation():
         Region("r", buffers=(x,), n_outputs=0)
     with pytest.raises(ValueError, match="exceeds"):
         Region("r", buffers=(x,), n_outputs=2)
+    with pytest.raises(ValueError, match="exceeds"):
+        Region("r", n_outputs=1)
 
 
 def test_region_buffer_spaces_and_unique_names():
@@ -82,7 +84,11 @@ def test_region_buffer_spaces_and_unique_names():
     with pytest.raises(ValueError, match="global"):
         Region("r", buffers=(_plain("x", 4), scratch))
     with pytest.raises(ValueError, match="scratchpad"):
-        Region("r", scratch=(_plain("s", 4, space="global"),))
+        Region(
+            "r",
+            buffers=(_plain("x", 4),),
+            scratch=(_plain("s", 4, space="global"),),
+        )
     with pytest.raises(ValueError, match="duplicate"):
         Region("r", buffers=(_plain("x", 4), _plain("x", 4)))
 

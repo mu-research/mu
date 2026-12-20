@@ -1,11 +1,4 @@
-# Things to handle
-# if the input is not a list
-# if the input is list and empty by default you return float32
-# if the data has multiple types upcast it to float32
-
-# if python list, it has to recursively check all and promote to item with highest dtype
-# in case of np.array or tensor.array the dtype is already known
-# promotion + guarantee floating dtype
+"""DType definitions, promotion tables, and Python-list dtype inference."""
 
 
 class DType:

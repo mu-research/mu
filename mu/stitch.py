@@ -91,7 +91,7 @@ class Stitch:
         return result
 
 
-class Node:  # Should be responsible for one Node
+class Node:
     def __init__(
         self,
         op: Op | None,
@@ -123,7 +123,7 @@ class Node:  # Should be responsible for one Node
         return f"{name}{self.shape}"
 
 
-class ShapeInference:  # Should be responsible for infering output shape from inputs + op
+class ShapeInference:
     def __init__(self, inputs_shape, op):
         self.inputs_shape = inputs_shape
         self.op = op

@@ -1,4 +1,4 @@
-"""Stage 1 S1.3: one routing decision shared by the executor and planner."""
+"""Group routing: one classification shared by the executor and planner."""
 
 from mu.executor.routing import GroupKeys, MatmulRoute, route_group, terminal_route
 from mu.scheduler import Scheduler

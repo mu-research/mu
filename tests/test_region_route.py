@@ -472,3 +472,47 @@ def test_backward_region_selection_uses_backend_policy():
 
     assert run("c") is True
     assert run("metal") is False
+
+
+def test_fused_region_replay_cache_hits(monkeypatch):
+    from mu.executor.interpreter import ReplayCache
+
+    monkeypatch.setattr(regions, "ATTENTION_MIN_SEQ", 64)
+    out, (q, k, v) = _core(s=64)
+    cache = ReplayCache()
+    out1, ex1 = cache.run(Stitch(out.node), backend="c")
+    assert cache.misses == 1 and cache.hits == 0
+    out2, ex2 = cache.run(Stitch(out.node), backend="c")
+    assert cache.misses == 1 and cache.hits == 1
+    assert out1.data == pytest.approx(out2.data)
+    assert ex2.stats["c_launches"] == 1
+    assert np.allclose(
+        np.asarray(out2.data, dtype=np.float64).reshape(out.shape),
+        _ref(q, k, v),
+        rtol=1e-4,
+        atol=1e-5,
+    )
+
+
+def test_fused_region_session_plans_and_runs(tmp_path, monkeypatch):
+    from mu.executor.interpreter import CompileSession
+
+    monkeypatch.setenv("MU_KERNEL_CACHE", str(tmp_path))
+    monkeypatch.setattr(regions, "ATTENTION_MIN_SEQ", 64)
+    out, (q, k, v) = _core(s=64)
+    stitch = Stitch(out.node)
+    groups = Scheduler(stitch).schedule()
+    ex = Executor(stitch)
+    session = CompileSession()
+    ex.plan_into(groups, frozenset(), None, session)
+    assert session.plans
+    assert all(kind == "region" for kind, _plan in session.plans.values())
+    session.compile()
+    res = ex.run_candidates(groups, backend="c", session=session)
+    assert ex.stats["c_launches"] == 1
+    assert np.allclose(
+        np.asarray(res.data, dtype=np.float64).reshape(out.shape),
+        _ref(q, k, v),
+        rtol=1e-4,
+        atol=1e-5,
+    )

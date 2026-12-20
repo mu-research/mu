@@ -17,7 +17,7 @@ from mu.region_ir import For, Reduce
 from mu.region_ir import UnsupportedKernel
 from mu.scheduler import Scheduler
 from mu.stitch import Node, Op, Stitch
-from mu.storage import Handle, View
+from mu.storage import Buffer, Handle, View
 from mu.tensor.core import Tensor
 
 
@@ -359,3 +359,31 @@ def test_compiled_region_metadata_for_kinds():
     assert red.matmul is None and red.write is None
     _, _, elem = _check(a + b)
     assert elem.write is None and elem.matmul is None and elem.reduce is None
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda: Tensor.zeros(0, 3) + 1.0,
+        lambda: Tensor.zeros(2, 0).sum(dim=0),
+        lambda: Tensor.zeros(2, 0).max(dim=0),
+        lambda: Tensor.zeros(0, 3).matmul(Tensor.zeros(3, 2)),
+        lambda: Tensor.zeros(2, 0).matmul(Tensor.zeros(0, 3)),
+    ],
+)
+def test_empty_output_regions_compile(make):
+    t = make()
+    stitch = Stitch(t.node)
+    ex = Executor(stitch)
+    out = ex.run_candidates(Scheduler(stitch).schedule(), backend="c")
+    ref = Executor(Stitch(t.node)).run()
+    assert ex.stats["c_launches"] == 1
+    assert out.shape == t.shape
+    assert out.data == ref.data
+
+
+def test_empty_copy_region_compiles():
+    region = copy_region((0, 3), (3, 1), 0, dtypes.float32)
+    compiled = compile_region(region)
+    out = compiled.run([Buffer(bytearray(0), dtypes.float32)])
+    assert out.numel == 0

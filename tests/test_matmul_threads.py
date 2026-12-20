@@ -73,6 +73,16 @@ def test_large_uses_threads():
     assert "dispatch_apply_f" in src
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="threaded matmul is Darwin-only")
+def test_single_batch_dim_uses_row_threads():
+    os.environ["MU_THREADS"] = "2"
+    os.environ["MU_THREAD_MIN_WORK"] = "1"
+    a = np.ones((1, 4, 8)).tolist()
+    b = np.ones((1, 8, 4)).tolist()
+    region = _region_for(Tensor(a).matmul(Tensor(b)))
+    assert "dispatch_apply_f" in lower_region(region)
+
+
 def test_threaded_matches_serial_no_batch():
     rng = np.random.default_rng(0)
     a = rng.standard_normal((128, 256))
