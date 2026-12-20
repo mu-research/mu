@@ -24,7 +24,12 @@ autograd, and a compiled C backend with zero runtime dependencies.
   more than once, which copies are deliberate, and the collapse order.
 - [Performance](performance.md) — workloads, commands, measured numbers, and
   how to reproduce them.
-- Roadmap and contribution notes live in the repository README.
+- [Contributing](../CONTRIBUTING.md) — development setup, gates, and PR
+  expectations.
+- [Code of Conduct](../CODE_OF_CONDUCT.md) and
+  [Security Policy](../SECURITY.md).
+- [Changelog](../CHANGELOG.md) — notable changes and release notes.
+- Roadmap notes live in the repository README.
 
 ## API reference
 

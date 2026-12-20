@@ -6,7 +6,8 @@ deciding whether to use it.
 ## Stage and stability
 
 - Pre-1.0. The public API can change without a deprecation cycle.
-- No versioning policy, changelog, or release artifacts yet.
+- Versioning/release policy is not finalized; notable changes are tracked in
+  `CHANGELOG.md`, and there are no release artifacts yet.
 - The repository is CPU-only and training-first.
 
 ## Hardware and platform

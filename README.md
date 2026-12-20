@@ -37,6 +37,8 @@ replacement for a full framework.
 - [API reference](docs/api/)
 - [Performance](docs/performance.md)
 - [Limitations](docs/limitations.md)
+- [Contributing](CONTRIBUTING.md)
+- [Changelog](CHANGELOG.md)
 
 ## How to build a neural net with mu
 
@@ -135,8 +137,11 @@ API are not goals for now.
 
 ## Contributing
 
-Contributions are welcome. Keep the suite green, add a test for every behavior
-change, and measure before optimizing.
+Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for setup,
+gates, and PR expectations, and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) for
+community guidelines. Keep the suite green, add a test for every behavior
+change, and measure before optimizing. Report security issues privately per
+[SECURITY.md](SECURITY.md).
 
 ## License
 
