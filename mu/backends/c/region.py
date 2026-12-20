@@ -112,8 +112,13 @@ def _thread_count(extent: int, want: int | None = None) -> int:
     return max(1, min(extent, want))
 
 
+# Keep the platform check out of `if sys.platform ...`: mypy narrows
+# `sys.platform` to the target OS and would call the rest unreachable on Linux.
+_IS_DARWIN: bool = sys.platform == "darwin"
+
+
 def _thread_want() -> int:
-    if sys.platform != "darwin":
+    if not _IS_DARWIN:
         return 1
     try:
         want = int(os.environ.get("MU_THREADS", str(_THREAD_DEFAULT)))
@@ -1211,7 +1216,7 @@ def _lower_region(region: Region, matmul_schedule: str) -> str:
     thread_body = None
     total_tasks = 1
     if (
-        sys.platform == "darwin"
+        _IS_DARWIN
         and len(region.body) == 1
         and isinstance(region.body[0], For)
         and region.body[0].axis.kind == "parallel"
