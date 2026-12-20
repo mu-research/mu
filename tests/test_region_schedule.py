@@ -363,6 +363,9 @@ def test_batched_matmul_parallel_axis_threads_and_matches_serial(monkeypatch):
     )
 
 
+@pytest.mark.skipif(
+    platform.system() != "Darwin", reason="GCD threading is Darwin-only"
+)
 def test_lower_region_cache_respects_thread_env(monkeypatch):
     region = _flat_batched_matmul_region()
     monkeypatch.setenv("MU_THREADS", "1")

@@ -41,7 +41,7 @@ _LIBM = [] if sys.platform == "darwin" else ["-lm"]
 
 # Kernel codegen flags. Part of the artifact identity: changing a flag
 # must miss the cache, or an old -O2 library would satisfy an -O3 build.
-_CODEGEN_FLAGS = ("-O2", "-fno-math-errno")
+_CODEGEN_FLAGS = ("-O2", "-fno-math-errno", "-ffp-contract=off")
 
 
 class CpuCompiler:
