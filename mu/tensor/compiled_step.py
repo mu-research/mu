@@ -34,6 +34,13 @@ def _wrap(buffer, shape, dtype):
     return Tensor(node=node, shape=shape, dtype=dtype, buffer=buffer)
 
 
+def _refuse_active_trace():
+    from mu.trace import active_trace
+
+    if active_trace() is not None:
+        raise RuntimeError("CompiledStep does not support trace contexts yet")
+
+
 class CompiledStep:
     """Capture and replay one whole training iteration."""
 
@@ -45,6 +52,7 @@ class CompiledStep:
         materialize_grads=False,
         grad_transform=None,
     ):
+        _refuse_active_trace()
         self.loss_fn = loss_fn
         self.optimizer = optimizer
         self.backend = backend
@@ -63,6 +71,7 @@ class CompiledStep:
 
     def step(self, *inputs):
         """Run one iteration, returning the loss as a float."""
+        _refuse_active_trace()
         if self._fallback or self.backend != "c":
             return self._normal_step(inputs)
         if self.program is None:
@@ -83,6 +92,7 @@ class CompiledStep:
     # -- capture / replay -------------------------------------------------
 
     def _capture(self, inputs):
+        _refuse_active_trace()
         params = self.optimizer.params
         loss = self.loss_fn(*inputs)
         if loss.shape != ():

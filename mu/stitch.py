@@ -17,6 +17,7 @@ class Op(Enum):
     SQRT = "sqrt"
     TANH = "tanh"
     EQ = "eq"
+    STOP_GRAD = "stop_grad"
     MATMUL = "matmul"
     SUM = "sum"
     MAX = "max"
@@ -49,6 +50,7 @@ FAMILY = {
     Op.SUM: "reduction",
     Op.MAX: "reduction",
     Op.PAD: "write",
+    Op.STOP_GRAD: "view",
     Op.MATMUL: "heavy",
 }
 
@@ -110,9 +112,12 @@ class Node:
         self.arg = arg
         self.grad: Any = None
         # A computed node is differentiable when any input is; leaves and
-        # constants are not unless the caller says so. Grad mode (no_grad) is
-        # applied by the Tensor layer, which owns that flag.
-        if requires_grad is None:
+        # constants are not unless the caller says so. STOP_GRAD is always a
+        # gradient barrier. Grad mode (no_grad) is applied by the Tensor layer,
+        # which owns that flag.
+        if op is Op.STOP_GRAD:
+            requires_grad = False
+        elif requires_grad is None:
             requires_grad = op not in (Op.INPUT, Op.CONST) and any(
                 getattr(inp, "requires_grad", False) for inp in inputs
             )
@@ -131,6 +136,6 @@ class ShapeInference:
     def infer_out_shape(self):
         if self.op in (Op.ADD, Op.SUB, Op.MUL, Op.DIV, Op.EQ):
             return broadcast_shapes(self.inputs_shape[0], self.inputs_shape[1])
-        if self.op in (Op.EXP, Op.LOG, Op.SQRT, Op.TANH):
+        if self.op in (Op.EXP, Op.LOG, Op.SQRT, Op.TANH, Op.STOP_GRAD):
             return self.inputs_shape[0]
         raise NotImplementedError(f"no shape rule for {self.op}")

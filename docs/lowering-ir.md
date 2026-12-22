@@ -3,8 +3,8 @@
 Status: **decision recorded 2026-11-08. Stages 0-3C are implemented; the
 single-IR migration (3.5) is complete — 3.5a-1, 3.5a-2, 3.5b, and 3.5c are
 implemented. `Region` is the only execution IR and the legacy `Kernel` lowering
-is deleted. Apple Silicon Metal is the approved second backend, with a thin
-static-shape spike on the Region IR next, before Stage 4.** Each stage is gated
+is deleted. Trace & interpretability Layer 1 is implemented on the Region IR;
+next is the thin static-shape Metal spike before Stage 4.** Each stage is gated
 on a named workload and a measured number, in that order.
 
 This page records the target lowering design, why it is the right target for a
@@ -478,12 +478,32 @@ rtol/atol vs the float64/interpreter oracle for named order-changing
 variants), unchanged or better named-workload numbers and compiled coverage,
 and one backend lowering entry. No Metal code in 3.5.
 
+### Trace & interpretability Layer 1 (implemented 2026-12-22)
+
+The contract is [the trace & interpretability contract](trace-interpretability.md).
+After 3.5c and before Metal, Layer 1 adds `mu/trace.py` (`trace()`,
+`TraceContext`, monitors, interventions), `Tensor.tap()` and
+`Tensor.stop_grad()`, `Op.STOP_GRAD`, trace-aware realization/backward wiring
+through `keep` and `extra_roots`, and standard tap names in `mu/nn/`. Inactive
+taps add no graph nodes, groups, launches, or buffers; tapping an internal
+fused-region node de-fuses only that region, while boundary taps stay boundaries.
+`CompiledStep` explicitly refuses an active trace in v1, and full multi-output
+monitor fusion and `CompiledStep` trace replay are deferred. `mu_interp/`
+analysis tooling stays outside core.
+
+**Gate:** differential capture/monitor/intervention tests against the
+interpreter oracle, selective de-fusion and boundary-fusion coverage,
+`stop_grad` and matcher-opacity tests, `CompiledStep` refusal, full suite + lint
++ mypy green, and a measured inactive-`.tap()` timing check on `tiny-lm` recorded
+in [Performance](performance.md).
+
 ### Metal second-backend spike (approved 2026-12-18)
 
-After 3.5c and before Stage 4, a thin static-shape Apple Silicon Metal lowering
-on the Region IR (at least elementwise + matmul + one fused region) proves the
-IR lowers twice and forces `Buffer`/memory-space/`Program.replay` abstractions to
-face async command buffers before Stage 4. No Metal code starts before 3.5c.
+After 3.5c and trace Layer 1, before Stage 4, a thin static-shape Apple Silicon
+Metal lowering on the Region IR (at least elementwise + matmul + one fused
+region) proves the IR lowers twice and forces `Buffer`/memory-space/
+`Program.replay` abstractions to face async command buffers before Stage 4. No
+Metal code starts before this stage.
 
 ### Stage 4: symbolic and dynamic shapes
 
@@ -510,7 +530,8 @@ Stage order is fixed, but each stage matters when a workload pulls it:
 | Attention score memory dominates at long sequence | Stage 3 |
 | bf16 or mixed precision is requested | cast kind, explicit dtype promotion |
 | KV-cache decode becomes a named workload | Stage 4 |
-| Second backend (Apple Silicon Metal approved 2026-12-18) | prove the IR lowers twice: thin static-shape Metal spike after 3.5c, before Stage 4 |
+| Second backend (Apple Silicon Metal approved 2026-12-18) | prove the IR lowers twice: thin static-shape Metal spike after 3.5c and trace Layer 1, before Stage 4 |
+| Need to inspect or intervene on intermediate activations | trace & interpretability Layer 1 (`docs/trace-interpretability.md`) |
 | Dozens of distinct structural gaps appear | revisit the granularity of the IR |
 
 ## Non-goals

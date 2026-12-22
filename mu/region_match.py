@@ -75,7 +75,7 @@ def _is_view(node) -> bool:
 
 
 def _through_views(node):
-    while _is_view(node):
+    while _is_view(node) and node.op is not Op.STOP_GRAD:
         (node,) = node.inputs
     return node
 
@@ -186,6 +186,8 @@ def _match_chain(pv, cons_map, topo, keep):
                 stack.append(inp)
 
     for n in group:
+        if n.op is Op.STOP_GRAD:
+            return None
         if not _f32(n):
             return None
         if n in keep and n is not pv:
@@ -195,6 +197,8 @@ def _match_chain(pv, cons_map, topo, keep):
                 if consumer not in group:
                     return None
     for boundary in boundaries:
+        if boundary.op is Op.STOP_GRAD:
+            return None
         if not _f32(boundary):
             return None
 
@@ -371,6 +375,8 @@ def _match_layernorm(final, cons_map, topo, keep, used):
             if inp not in boundaries:
                 stack.append(inp)
     for n in group:
+        if n.op is Op.STOP_GRAD:
+            return None
         if not _f32(n):
             return None
         if n in used:
@@ -382,6 +388,8 @@ def _match_layernorm(final, cons_map, topo, keep, used):
                 if consumer not in group:
                     return None
     for boundary in boundaries:
+        if boundary.op is Op.STOP_GRAD:
+            return None
         if not _f32(boundary):
             return None
     desc = LayerNormRegion(rows=rows, cols=cols, eps=eps_val, dtype="float32")

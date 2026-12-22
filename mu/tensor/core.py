@@ -1,9 +1,10 @@
-from mu.dim import Expr, Var, is_one, prod, strides_for_shape
+from mu.dim import Expr, Var, is_contiguous, is_one, prod, strides_for_shape
 from mu.dtype import dtypes, infer_dtype, least_upper_dtype
 from mu.executor.interpreter import CompileSession, Executor, materialize_view
 from mu.scheduler import Scheduler
 from mu.stitch import Node, Op, ShapeInference, Stitch
-from mu.storage import Buffer, Handle, View
+from mu.trace import active_trace
+from mu.storage import Buffer, Handle, View, concrete
 
 import random as _random
 from contextvars import ContextVar
@@ -54,6 +55,39 @@ def _rewrap_input(tensor, realized):
         op=Op.INPUT, inputs=[], shape=tensor.shape, dtype=tensor.dtype, value=buf
     )
     return Tensor(node=node, shape=tensor.shape, dtype=tensor.dtype, buffer=buf)
+
+
+def _wrap_trace_handle(handle):
+    """Wrap a realized handle as a standalone INPUT Tensor for trace capture.
+
+    A View is reused without copying only when it is contiguous, offset zero,
+    and covers the full backing buffer; otherwise it is materialized.
+    """
+    buf = handle.buffer
+    if buf is None:
+        raise RuntimeError("cannot wrap an unrealized trace handle")
+    if isinstance(buf, View):
+        shape = concrete(buf.shape)
+        strides = concrete(buf.strides)
+        offset = concrete(buf.offset)
+        if (
+            is_contiguous(shape, strides)
+            and offset == 0
+            and prod(shape) == buf.base.numel
+        ):
+            buf = buf.base
+        else:
+            buf = materialize_view(buf)
+    node = Node(
+        op=Op.INPUT, inputs=[], shape=handle.shape, dtype=handle.dtype, value=buf
+    )
+    return Tensor(
+        node=node,
+        shape=handle.shape,
+        dtype=handle.dtype,
+        buffer=buf,
+        strides=strides_for_shape(handle.shape),
+    )
 
 
 def _nest(flat, shape):
@@ -559,13 +593,28 @@ class Tensor(Handle):
                 pending.append(t)
         if not pending:
             return self
+        ctx = active_trace()
+        keep = ctx.keep_nodes() if ctx is not None else frozenset()
         roots = [t.node for t in pending]
+        if ctx is not None:
+            roots += ctx.extra_roots()
         stitch = Stitch(roots)
+        ex = Executor(stitch)
         if backend == "interp":
-            values = Executor(stitch).run()
+            values = ex.run(keep=keep) if ctx is not None else ex.run()
         else:
-            candidates = Scheduler(stitch, backend=backend).schedule()
-            values = Executor(stitch).run_candidates(candidates, backend=backend)
+            scheduler = Scheduler(stitch, backend=backend)
+            candidates = (
+                scheduler.schedule(keep=keep)
+                if ctx is not None
+                else scheduler.schedule()
+            )
+            if ctx is not None:
+                values = ex.run_candidates(candidates, backend=backend, keep=keep)
+            else:
+                values = ex.run_candidates(candidates, backend=backend)
+        if ctx is not None:
+            ctx.record_values(ex.retained, _wrap_trace_handle)
         if len(roots) == 1:
             values = {roots[0]: values}
         for t in pending:
@@ -697,12 +746,40 @@ class Tensor(Handle):
         self.buffer.copy_from(src)
         return self
 
+    def tap(self, name: str) -> "Tensor":
+        """Name this tensor for capture/monitor/intervention under `trace()`."""
+        ctx = active_trace()
+        if ctx is None:
+            return self
+        if not isinstance(name, str) or not name:
+            raise ValueError(f"tap name must be a non-empty string, got {name!r}")
+        return ctx.on_tap(name, self)
+
+    def stop_grad(self) -> "Tensor":
+        """Identity view that blocks gradient flow to its input."""
+        node = _make_node(
+            op=Op.STOP_GRAD, inputs=[self.node], shape=self.shape, dtype=self.dtype
+        )
+        return Tensor(shape=self.shape, dtype=self.dtype, node=node)
+
     def detach(self):
         """Realize into a fresh INPUT tensor, cut from the graph."""
-        stitch = Stitch(self.node)
-        realized = Executor(stitch).run_candidates(
-            Scheduler(stitch).schedule(), backend="c"
-        )
+        ctx = active_trace()
+        keep = ctx.keep_nodes() if ctx is not None else frozenset()
+        roots = [self.node] + (ctx.extra_roots() if ctx is not None else [])
+        stitch = Stitch(roots)
+        ex = Executor(stitch)
+        scheduler = Scheduler(stitch)
+        if ctx is not None:
+            realized = ex.run_candidates(
+                scheduler.schedule(keep=keep), backend="c", keep=keep
+            )
+        else:
+            realized = ex.run_candidates(scheduler.schedule(), backend="c")
+        if ctx is not None:
+            ctx.record_values(ex.retained, _wrap_trace_handle)
+        if len(roots) > 1:
+            realized = realized[self.node]
         return _rewrap_input(self, realized)
 
     @staticmethod
@@ -726,15 +803,29 @@ class Tensor(Handle):
             return []
         # One multi-root graph: updates share no inputs, but planning and
         # launching them in one pass removes N schedule/plan/run cycles.
-        stitch = Stitch([t.node for t in tensors])
-        candidates = Scheduler(stitch).schedule()
-        Executor(stitch).plan_into(candidates, frozenset(), None, session)
-        session.compile()
-        realized = Executor(stitch).run_candidates(
-            candidates, backend="c", session=session
+        ctx = active_trace()
+        keep = ctx.keep_nodes() if ctx is not None else frozenset()
+        roots = [t.node for t in tensors] + (
+            ctx.extra_roots() if ctx is not None else []
         )
-        if len(tensors) == 1:
-            realized = {tensors[0].node: realized}
+        stitch = Stitch(roots)
+        scheduler = Scheduler(stitch)
+        candidates = (
+            scheduler.schedule(keep=keep) if ctx is not None else scheduler.schedule()
+        )
+        ex = Executor(stitch)
+        ex.plan_into(candidates, keep, None, session)
+        session.compile()
+        if ctx is not None:
+            realized = ex.run_candidates(
+                candidates, backend="c", session=session, keep=keep
+            )
+        else:
+            realized = ex.run_candidates(candidates, backend="c", session=session)
+        if ctx is not None:
+            ctx.record_values(ex.retained, _wrap_trace_handle)
+        if len(roots) == 1:
+            realized = {roots[0]: realized}
         return [_rewrap_input(t, realized[t.node]) for t in tensors]
 
     def backward(self, gradient=None, backend="c", replay=None, targets=None):

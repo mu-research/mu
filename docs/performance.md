@@ -596,6 +596,29 @@ Launches, peak live bytes, and loss traces are unchanged from the 3.5c sample
 (16.18/11.47/100.53 ms/step); warm times are within host noise. Full suite:
 734 tests pass; ruff check/format and mypy are clean.
 
+### Trace Layer 1: inactive `.tap()` overhead (2026-12-22)
+
+The `TransformerLM`/`TransformerBlock`/`MultiHeadAttention` trace taps are
+present on every call; when no `TraceContext` is active each `.tap()` is one
+`ContextVar.get()` and returns `self`. Method: `bench/compare.py run-one
+tiny-lm-train` in fresh processes, alternating baseline `main` at `7cb006e`
+(no tap calls) and the trace branch (inactive taps), 4 paired runs per side.
+Medians of `warm_s / steps`:
+
+| side | warm ms/step | forward launches | forward peak live bytes | loss trace |
+|---|---:|---:|---:|---|
+| baseline (`7cb006e`) | 17.79 | 45 | 114688 | 4.1723 -> 3.8856 |
+| trace branch, taps inactive | 17.81 | 45 | 114688 | 4.1723 -> 3.8856 |
+
+Observed difference +0.02 ms/step (~0.1%), within host noise; node count,
+scheduler groups, launches, peak live bytes, and losses are identical
+(`tests/test_trace.py` pins node/group/launch invariance). No latency claim is
+made beyond this measurement; active tracing adds only the groups/launches its
+capture or monitors require.
+
+Full suite after trace Layer 1: see `docs/trace-interpretability.md` gates and
+`./scripts/check.sh`.
+
 ## Reading the numbers
 
 

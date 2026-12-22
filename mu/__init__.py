@@ -7,11 +7,14 @@ from mu.tensor import (
     inference_mode,
     no_grad,
 )
+from mu.trace import TraceContext, trace
 
 __all__ = [
     "CompiledStep",
     "Tensor",
+    "TraceContext",
     "enable_grad",
     "inference_mode",
     "no_grad",
+    "trace",
 ]

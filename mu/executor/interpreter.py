@@ -868,6 +868,14 @@ class Executor:
 
     def _execute_view(self, node, values):
         (source,) = [values[i] for i in node.inputs]
+        if node.op is Op.STOP_GRAD:
+            return Handle(
+                node=node,
+                shape=node.shape,
+                dtype=node.dtype,
+                buffer=source.buffer,
+                strides=source.strides,
+            )
         base, shape, strides, offset = self._unwrap_tensor(source)
         if node.op is Op.RESHAPE:
             if self._backend == "c" and not is_contiguous(

@@ -22,13 +22,23 @@ class TransformerBlock(Module):
         self.act = GELU()
         self.ff2 = Linear(d_ff, d_model)
 
-    def forward(self, x: Tensor, mask: Tensor | None = None) -> Tensor:
+    def forward(
+        self,
+        x: Tensor,
+        mask: Tensor | None = None,
+        *,
+        prefix: str = "block",
+    ) -> Tensor:
         """Pre-norm transformer block with residual (batch, seq, d).
 
         `mask`, when given, is passed to attention (see
         `MultiHeadAttention.forward`); `None` keeps the unmasked path.
+        `prefix` names trace taps (e.g. `block0.resid_post`).
         """
         if len(x.shape) != 3:
             raise ValueError(f"TransformerBlock needs (batch, seq, d), got {x.shape}")
-        h = x + self.attn(self.norm1(x), mask)
-        return h + self.ff2(self.act(self.ff1(self.norm2(h))))
+        x = x.tap(f"{prefix}.resid_pre")
+        h = x + self.attn(self.norm1(x), mask, prefix=f"{prefix}.attn")
+        mlp_in = self.norm2(h).tap(f"{prefix}.mlp.in")
+        mlp_out = self.ff2(self.act(self.ff1(mlp_in))).tap(f"{prefix}.mlp.out")
+        return (h + mlp_out).tap(f"{prefix}.resid_post")

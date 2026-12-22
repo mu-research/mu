@@ -56,11 +56,11 @@ class TransformerLM(Module):
         s = ids.shape[1]
         if s > self.max_seq:
             raise ValueError(f"seq len {s} exceeds max_seq {self.max_seq}")
-        x = self.pos(self.embedding(ids))
+        x = self.pos(self.embedding(ids)).tap("embed")
         mask = self._mask(s)
         for i in range(self.blocks_n):
-            x = getattr(self, f"layer{i}")(x, mask)
-        return self.head(self.norm(x))
+            x = getattr(self, f"layer{i}")(x, mask, prefix=f"block{i}")
+        return self.head(self.norm(x)).tap("logits")
 
     def _mask(self, s: int) -> Tensor:
         if s not in self._masks:
