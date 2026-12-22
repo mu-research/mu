@@ -16,12 +16,35 @@ from mu.region_match import BackwardMatch, match_attention
 from mu.scheduler import Scheduler
 from mu.stitch import Node, Op, Stitch
 from mu.storage import Handle, View
-from mu.tensor.core import Tensor
+from mu.tensor.core import Tensor, _wrap_trace_handle
+from mu.trace import active_trace
 
 
-def _normalize_targets(targets, topo, topo_set):
+def _default_targets(root, topo):
+    """Tracking INPUT leaves reachable without crossing STOP_GRAD."""
+    seen: set = set()
+    leaves: set = set()
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        if node in seen:
+            continue
+        seen.add(node)
+        if node.op is Op.INPUT:
+            if node.requires_grad:
+                leaves.add(node)
+            continue
+        if node.op is Op.STOP_GRAD:
+            continue
+        stack.extend(node.inputs)
+    return [n for n in topo if n in leaves]
+
+
+def _normalize_targets(targets, topo, topo_set, root=None):
     """Validated leaf targets; `None` means every tracking leaf."""
     if targets is None:
+        if root is not None:
+            return _default_targets(root, topo)
         return [n for n in topo if n.op is Op.INPUT and n.requires_grad]
     out = []
     for t in targets:
@@ -127,7 +150,7 @@ def grad_expressions(
     """
     gradient = _normalize_gradient(tensor, gradient)
     topo = Stitch(tensor.node).topo_sort()
-    targets = _normalize_targets(targets, topo, set(topo))
+    targets = _normalize_targets(targets, topo, set(topo), tensor.node)
     if not targets:
         return {}
     matches = {}
@@ -162,7 +185,10 @@ def grad_expressions(
     out = {node: grads[node] for node in targets if node in grads}
     missing = [node for node in targets if node not in grads]
     if missing:
-        raise ValueError(f"backward targets were not reached: {missing}")
+        live = set(_default_targets(tensor.node, topo))
+        unexpected = [node for node in missing if node in live]
+        if unexpected:
+            raise ValueError(f"backward targets were not reached: {unexpected}")
     if not accumulate:
         return out
     # Gradients accumulate across backward() calls until `zero_grad()`. Fold
@@ -197,18 +223,33 @@ def backward(tensor, gradient=None, backend="c", replay=None, targets=None):
     # The loss itself is a root too: forward + loss + every gradient is
     # one graph, so the forward runs once per step and the loss value is
     # a by-product rather than a second realization.
+    ctx = active_trace()
+    keep = ctx.keep_nodes() if ctx is not None else frozenset()
     roots = [tensor.node] + [grads_out[node].node for node in grads_out]
+    if ctx is not None:
+        roots += ctx.extra_roots()
     stitch = Stitch(roots)
+    ex = Executor(stitch)
     if backend == "interp":
-        values = Executor(stitch).run()
+        values = ex.run(keep=keep) if ctx is not None else ex.run()
     else:
         session = CompileSession()
-        candidates = Scheduler(stitch, backend=backend).schedule()
-        Executor(stitch).plan_into(candidates, frozenset(), replay, session)
-        session.compile()
-        values = Executor(stitch).run_candidates(
-            candidates, backend="c", replay=replay, session=session
+        scheduler = Scheduler(stitch, backend=backend)
+        candidates = (
+            scheduler.schedule(keep=keep) if ctx is not None else scheduler.schedule()
         )
+        ex.plan_into(candidates, keep, replay, session)
+        session.compile()
+        if ctx is not None:
+            values = ex.run_candidates(
+                candidates, backend="c", replay=replay, session=session, keep=keep
+            )
+        else:
+            values = ex.run_candidates(
+                candidates, backend="c", replay=replay, session=session
+            )
+    if ctx is not None:
+        ctx.record_values(ex.retained, _wrap_trace_handle)
     if len(roots) == 1:
         values = {roots[0]: values}
     loss_handle = values[tensor.node]
@@ -318,6 +359,8 @@ def _vjp(tensor, node, grad):
         else:
             count = mask
         pairs = [(x, grad_full * mask / count)]
+    elif node.op is Op.STOP_GRAD:
+        pairs = []
     elif node.op is Op.EQ:
         raise NotImplementedError(
             "eq has no grad rule: boolean masks are not differentiable"

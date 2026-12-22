@@ -19,7 +19,8 @@ check (method in `docs/performance.md`). The strategic gate is decided:
 long road — a trainable transformer / SLM, components first on CPU, then Apple
 Silicon Metal as the intended second backend (scope approved 2026-12-18).
 Approved order: 3.5a-1 (CPU-local region Matmul schedule) -> 3.5a-2 (legacy
-groups on the region IR) -> 3.5b -> 3.5c (delete the Kernel lowering) -> thin
+groups on the region IR) -> 3.5b -> 3.5c (delete the Kernel lowering) -> trace
+& interpretability Layer 1 (`docs/trace-interpretability.md`) -> thin
 static-shape Metal spike on the Region IR -> Stage 4 (symbolic shapes + KV
 cache designed across CPU and Metal). Do not start Metal code before the spike
 stage; before work that depends on the compile strategy or device backends,
@@ -35,7 +36,9 @@ explains why.
 Lazy `Tensor` graph (matmul, add/sub/mul/div, sum, views), autograd with
 checkpoint sharing, one `Region` execution IR with composed group builders and
 fused attention/LayerNorm regions, compiled C bundles, whole-step capture
-(`CompiledStep`), and an `nn` surface over lazy Tensors with stdlib-only init.
+(`CompiledStep`), an `nn` surface over lazy Tensors with stdlib-only init, and
+Layer 1 tracing (`mu/trace.py`: taps, derived monitors, interventions,
+`stop_grad`).
 `examples/train_mlp.py` trains a tiny MLP demo. Details in `README.md`;
 measured numbers and method in `docs/performance.md`. Working history lives
 in the private plan, not here — this file states rules, not status.
@@ -71,6 +74,7 @@ shipped. Module names below are `mu.<name>`.
 dim              (leaf)
 dtype            (leaf)
 regions          (leaf)
+trace            (leaf)
 storage          -> dim, dtype
 stitch           -> dim, dtype
 region_ir        -> stitch
@@ -84,7 +88,7 @@ executor         -> stitch, storage, region_ir, backends, scheduler, dim,
                     (never imports Tensor)
 device           -> storage
 tensor           -> dim, dtype, storage, stitch, scheduler, executor, backends,
-                    region_match, regions
+                    region_match, regions, trace
 nn               -> tensor
 ```
 
@@ -94,6 +98,7 @@ nn               -> tensor
 - `mu/region_ir.py` — the single execution IR (`Region`, `Axis`, `Buffer`, `Matmul`, `Reduce`, `bound_input_nodes`).
 - `mu/region_groups.py` / `mu/region_builders.py` — composed-group and fused-region builders; `mu/region_match.py` and `mu/regions.py` hold matching and policy.
 - `mu/executor/` — trusted reference interpreter (the correctness oracle), planning, capture, and sessions.
+- `mu/trace.py` — `trace()`, `TraceContext`, `Tensor.tap()`, monitors, interventions, and `Op.STOP_GRAD`.
 - `mu/backends/` — C region lowering and runtime; `mu/device/` — compile/load/allocate.
 - `docs/` — public documentation (index, getting started, architecture, API, performance).
 

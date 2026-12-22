@@ -4,10 +4,12 @@
 
 Accepted 2026-12-18 after review (items 1-4a approved; Apple Silicon Metal
 approved as the intended second backend, with a thin static-shape spike on the
-region IR after 3.5c and before Stage 4). **3.5a-1**, **3.5a-2**, **3.5b**,
-and **3.5c** are implemented: `Region` is the one execution IR and the legacy
-`Kernel` lowering/backend surface is deleted. Next is the thin static-shape
-Metal spike. Follows [the contract template](design-contract-template.md).
+region IR after 3.5c and trace Layer 1, before Stage 4). **3.5a-1**,
+**3.5a-2**, **3.5b**, and **3.5c** are implemented: `Region` is the one
+execution IR and the legacy `Kernel` lowering/backend surface is deleted. Trace
+& interpretability Layer 1 is implemented on top of the Region IR. Next is the
+thin static-shape Metal spike. Follows
+[the contract template](design-contract-template.md).
 
 ## Problem
 
@@ -243,17 +245,24 @@ No performance claim without a before/after number on a named workload.
    one execution IR. Gate: 722 tests green with no `Kernel` lowering references
    in backend/protocol paths; named workloads unchanged from 3.5b (see
    `performance.md`); one lowering entry and one runner shape proven.
-5. **Metal spike (approved second backend, after 3.5c and before Stage 4).**
-   A thin static-shape Apple Silicon Metal lowering on `Region` IR (at least
-   elementwise + matmul + one fused region) proves the IR/lowering seam twice
-   and forces `Buffer`/memory-space/program-replay abstractions to face async
-   command buffers before Stage 4 symbolic shapes and KV-cache decode are
-   designed.
-6. **Stage 4** designs symbolic dimensions and KV-cache decode once across CPU
+5. **Trace & interpretability Layer 1 (after 3.5c and before Metal).**
+   Implemented 2026-12-22: [the trace contract](trace-interpretability.md)
+   adds `mu/trace.py`, `Tensor.tap()`/`stop_grad()`, `Op.STOP_GRAD`,
+   trace-aware `keep`/`extra_roots` wiring in the eager and session paths,
+   selective fused-region de-fusion, and standard transformer tap names.
+   `CompiledStep` explicitly refuses active traces in v1; multi-output monitor
+   fusion and `CompiledStep` trace replay are deferred.
+6. **Metal spike (approved second backend, after trace Layer 1 and before
+   Stage 4).** A thin static-shape Apple Silicon Metal lowering on `Region` IR
+   (at least elementwise + matmul + one fused region) proves the IR/lowering
+   seam twice and forces `Buffer`/memory-space/program-replay abstractions to
+   face async command buffers before Stage 4 symbolic shapes and KV-cache decode
+   are designed.
+7. **Stage 4** designs symbolic dimensions and KV-cache decode once across CPU
    and Metal rather than retrofitting async buffers later.
 
 No stage starts before the previous stage's gate is green. No Metal code is
-written during 3.5a-c.
+written during 3.5a-c or trace Layer 1.
 
 ## Non-goals
 

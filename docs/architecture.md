@@ -34,6 +34,7 @@ direction.
 dim              leaf
 dtype            leaf
 regions          leaf
+trace            leaf
 storage          -> dim, dtype
 stitch           -> dim, dtype
 region_ir        -> stitch
@@ -46,13 +47,13 @@ executor         -> stitch, storage, region_ir, backends, scheduler, dim,
                     region_builders, region_groups, region_match, regions
 device           -> storage
 tensor           -> dim, dtype, storage, stitch, scheduler, executor, backends,
-                    region_match, regions
+                    region_match, regions, trace
 nn               -> tensor
 ```
 
 Single-file layers stay flat (`dim.py`, `dtype.py`, `storage.py`, `stitch.py`,
 `scheduler.py`, `region_ir.py`, `region_groups.py`, `region_match.py`,
-`region_builders.py`, `regions.py`). Multi-file layers are packages (`tensor/`,
+`region_builders.py`, `regions.py`, `trace.py`). Multi-file layers are packages (`tensor/`,
 `executor/`, `nn/`, `backends/`, `device/`).
 
 ## The pieces
@@ -61,6 +62,9 @@ Single-file layers stay flat (`dim.py`, `dtype.py`, `storage.py`, `stitch.py`,
   (`autograd.py`), and whole-step capture (`compiled_step.py`).
 - **`mu/stitch.py`** — the semantic graph: `Node`, `Op`, `ShapeInference`,
   `Stitch`, and the `FAMILY` map (view / elementwise / reduction / heavy).
+- **`mu/trace.py`** — optional trace context: `trace()`, `Tensor.tap()`,
+  derived monitors, interventions, and `Op.STOP_GRAD` support. Inactive taps
+  are a single `ContextVar.get()` and add no graph nodes.
 - **`mu/scheduler.py`** — fuses groups into `KernelCandidate`s. Views never
   schedule. Reductions absorb single-consumer producers. Matmuls absorb
   single-consumer epilogues. Groups never mix matmul and reduction; multi-stage

@@ -73,6 +73,9 @@ class Planner:
         """
         (src,) = node.inputs
         base, shape, strides, offset = self.ex._unwrap_tensor(values[src])
+        if node.op is Op.STOP_GRAD:
+            view = View(base, shape, strides, offset)
+            return Handle(node=node, shape=node.shape, dtype=node.dtype, buffer=view)
         if node.op is Op.RESHAPE:
             new_shape = tuple(node.shape)
             if is_contiguous(shape, strides):

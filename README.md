@@ -22,6 +22,9 @@ replacement for a full framework.
   direction enforced by tests.
 - **Whole-step capture.** `CompiledStep` captures forward, backward, and the
   optimizer update into one replayable program.
+- **Traceable by design.** `Tensor.tap` names intermediate activations for
+  capture, derived monitoring, and causal interventions, with `stop_grad` as a
+  gradient barrier. Inactive taps are no-ops.
 - **Practical speed.** The reference MLP at batch 32 runs 5 steps in about
   0.05 s warm and 0.7 s cold on the development host.
 - **Built to grow.** A device seam already separates compilation, allocation,
@@ -37,6 +40,7 @@ replacement for a full framework.
 - [Architecture](docs/architecture.md)
 - [API reference](docs/api/)
 - [Performance](docs/performance.md)
+- [Trace & interpretability](docs/trace-interpretability.md)
 - [Limitations](docs/limitations.md)
 - [Contributing](CONTRIBUTING.md)
 - [Workflow](docs/workflow.md)
@@ -118,6 +122,7 @@ downward:
 - `mu/region_match.py` / `mu/regions.py` — structural matching and fusion policy
 - `mu/backends/` — C lowering and compiled-region runtime
 - `mu/executor/` — reference interpreter, planning, capture, and replay
+- `mu/trace.py` — tracing taps, derived monitors, interventions, `stop_grad`
 - `mu/device/` — compile, load, and allocate
 - `mu/nn/` — layers, losses, and optimizers
 - `docs/` — public documentation and API reference

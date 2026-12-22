@@ -120,6 +120,10 @@ y = h + ff2(gelu(ff1(norm2(h))))
 
 Pass `mask` through to attention for the causal (decoder) form:
 `block(x, mask)`. With `mask=None` it is the unmasked encoder form.
+`TransformerBlock.forward` accepts keyword-only `prefix="block"`.
+`MultiHeadAttention.forward` accepts keyword-only `prefix="attn"`; both
+modules emit standard trace taps (`<prefix>.scores`, `.probs`, `.out`, and
+block `.resid_pre`, `.mlp.in`, `.mlp.out`, `.resid_post`).
 
 ## Embedding
 
@@ -171,8 +175,10 @@ TransformerLM(vocab_size, d_model=128, heads=4, d_ff=512, blocks=2, max_seq=128)
 Tiny decoder-only language model: token `Embedding`, learned positional
 encoding, `blocks` causal `TransformerBlock`s, final `LayerNorm`, and an
 LM head. `forward(ids)` takes integer `(batch, seq)` and returns next-token
-logits `(batch, seq, vocab)`. See `../../examples/train_tiny_lm.py` for a
-training loop.
+logits `(batch, seq, vocab)`. It emits trace taps `embed`, `block{i}.*`, and
+`logits` (see the
+[trace & interpretability contract](../trace-interpretability.md)). See
+`../../examples/train_tiny_lm.py` for a training loop.
 
 ## SGD
 

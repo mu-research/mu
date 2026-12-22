@@ -21,6 +21,7 @@ LAYERS: dict[str, tuple[str, ...]] = {
     "region_groups": ("dim", "dtype", "region_ir", "stitch"),
     "region_match": ("regions", "stitch"),
     "regions": (),
+    "trace": (),
     "tensor": (
         "dim",
         "dtype",
@@ -30,6 +31,7 @@ LAYERS: dict[str, tuple[str, ...]] = {
         "scheduler",
         "region_match",
         "regions",
+        "trace",
     ),
     "scheduler": ("stitch", "dim", "region_match", "regions"),
     "backends": ("region_ir", "storage", "stitch", "device"),

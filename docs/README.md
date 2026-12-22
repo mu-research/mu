@@ -20,6 +20,8 @@ autograd, and a compiled C backend with zero runtime dependencies.
   gates.
 - [Single lowering IR contract](single-ir-contract.md) — completed migration of
   composed groups onto the one region IR (3.5a-1 through 3.5c).
+- [Trace & interpretability contract](trace-interpretability.md) — Layer 1
+  taps, derived monitors, interventions, `stop_grad`, and deferred work.
 - [Duplication audit](duplication-audit.md) — where one decision is implemented
   more than once, which copies are deliberate, and the collapse order.
 - [Performance](performance.md) — workloads, commands, measured numbers, and
@@ -34,7 +36,7 @@ autograd, and a compiled C backend with zero runtime dependencies.
 ## API reference
 
 - [Tensor](api/tensor.md) — construction, elementwise ops, matmul, reductions,
-  views, realization, autograd.
+  views, realization, autograd, tracing taps.
 - [nn](api/nn.md) — `Module`, layers, losses, optimizer, parameters.
 - [CompiledStep](api/compiled-step.md) — capture and replay a whole training
   iteration.
@@ -44,7 +46,15 @@ autograd, and a compiled C backend with zero runtime dependencies.
 ### Imports
 
 ```python
-from mu import CompiledStep, Tensor, enable_grad, inference_mode, no_grad
+from mu import (
+    CompiledStep,
+    Tensor,
+    TraceContext,
+    enable_grad,
+    inference_mode,
+    no_grad,
+    trace,
+)
 from mu.nn import (
     GELU,
     Linear,
