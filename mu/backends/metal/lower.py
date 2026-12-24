@@ -440,8 +440,6 @@ def _check_stmts(
 
 
 def _validate(region: Region, limits: dict[str, Any] | None) -> None:
-    if region.n_outputs != 1:
-        raise UnsupportedKernel("multi-output regions are deferred to Step 1c")
     for buf in region.buffers[: region.n_outputs]:
         if not _is_f32(buf.dtype):
             raise UnsupportedKernel(f"Metal outputs must be float32, got {buf.dtype}")

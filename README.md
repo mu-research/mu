@@ -31,10 +31,10 @@ replacement for a full framework.
   and execution, so GPU backends can be added without rewriting the stack.
 
 > **Backend status:** CPU (`backend="c"`) is the default on macOS and Linux.
-> An experimental Apple Silicon Metal spike (Steps 1a–1b) supports opt-in
+> An experimental Apple Silicon Metal spike (Steps 1a–1c) supports opt-in
 > static `float32` forward lowering (elementwise/reduction/matmul/PAD/copy,
-> fused LayerNorm and Attention), tracing, and captured `Program` replay; the
-> full GPU backend remains planned.
+> fused LayerNorm and Attention), multi-output Attention backward, tracing,
+> and captured `Program` replay; the full GPU backend remains planned.
 
 ## Documentation
 

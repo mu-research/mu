@@ -78,24 +78,23 @@ class CompiledMetalRegion:
                 f"region expects {len(self._inputs)} input buffers, got {len(buffers)}"
             )
 
-    def _binding(self, buf: Buffer, promoted: list[Any]) -> tuple[Any, int]:
+    def _binding(self, buf: Buffer, promoted: list[Buffer]) -> tuple[Any, int]:
         if buf.nbytes == 0:
             return self.backend._dummy_owner(), 0
         if buf._metal_backed:
             if buf._metal_owner is None:
                 return self.backend._dummy_owner(), 0
             return buf._metal_owner, buf.byte_offset
-        owner = self.module.allocate(buf.nbytes)
-        metal_buf = Buffer._from_metal_owner(owner, buf.nbytes, buf.dtype)
+        metal_buf = self.backend.acquire_buffer(buf.nbytes, buf.dtype)
         _copy_bytes(memoryview(metal_buf.data), memoryview(buf.data))
         self.host_to_metal_copies += 1
-        promoted.append(owner)
-        return owner, 0
+        promoted.append(metal_buf)
+        return metal_buf._metal_owner, metal_buf.byte_offset
 
     def _launch(self, output_buffers: list[Buffer], input_buffers) -> None:
         if self.spec.empty:
             return
-        promoted: list[Any] = []
+        promoted: list[Buffer] = []
         owners: list[Any] = []
         offsets: list[int] = []
         for out in output_buffers:
@@ -115,8 +114,8 @@ class CompiledMetalRegion:
             self.spec.label,
         )
         self.backend.cmd_buffer_commits += 1
-        # Keep promoted owners alive until after waitUntilCompleted returns.
-        _ = promoted
+        for buf in promoted:
+            self.backend.release_buffer(buf)
 
     def run(self, buffers):
         self._check_inputs(buffers)

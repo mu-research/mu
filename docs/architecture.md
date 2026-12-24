@@ -94,7 +94,8 @@ Single-file layers stay flat (`dim.py`, `dtype.py`, `storage.py`, `stitch.py`,
   replay), `lower.py` (single `Region` -> MSL lowering entry), `runtime.py`
   (`CompiledMetalRegion` and `MetalProgram`), and `MetalBackend`
   (`backend="metal"` for static `float32` forward work, including fused
-  LayerNorm and Attention forward). `backend="c"` remains the default.
+  LayerNorm and Attention forward and multi-output Attention backward).
+  `backend="c"` remains the default.
 - **`mu/device/`** — the device seam (`CpuAllocator`, `CpuCompiler`,
   `CpuDevice`, and lazy `metal.py` discovery/extension compiler). Backends lower
   code; the device compiles, loads, and allocates.

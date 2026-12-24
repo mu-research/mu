@@ -25,6 +25,7 @@ class MetalBackend:
     def __init__(self, pool_cap: int | None = None) -> None:
         self.cmd_buffer_commits = 0
         self.pool_bytes = 0
+        self._pool: dict[tuple[int, Any], list[Buffer]] = {}
         self._configured_pool_cap = pool_cap
         self._module: Any = None
         self._limits: dict[str, Any] | None = None
@@ -96,9 +97,28 @@ class MetalBackend:
         return True, ""
 
     def supports_backward_region_desc(self, desc: Any) -> tuple[bool, str]:
-        if type(desc).__name__ == "AttentionRegion":
-            return False, "Metal fused Attention backward is deferred to Step 1c"
-        return False, f"unsupported backward region descriptor {type(desc).__name__}"
+        if type(desc).__name__ != "AttentionRegion":
+            return (
+                False,
+                f"unsupported backward region descriptor {type(desc).__name__}",
+            )
+        if getattr(desc, "dtype", None) != "float32":
+            return False, f"Metal supports float32 only, got {desc.dtype}"
+        if getattr(desc, "acc_dtype", None) != "float32":
+            return (
+                False,
+                f"Metal supports float32 accumulation only, got {desc.acc_dtype}",
+            )
+        if getattr(desc, "stat_dtype", None) != "float32":
+            return (
+                False,
+                f"Metal Attention requires float32 stats, got {desc.stat_dtype}",
+            )
+        try:
+            self._ensure_runtime()
+        except UnsupportedKernel as exc:
+            return False, str(exc)
+        return True, ""
 
     def supports_region(self, region: Region) -> tuple[bool, str]:
         try:
@@ -150,6 +170,27 @@ class MetalBackend:
         owner = module.allocate(nbytes)
         return Buffer._from_metal_owner(owner, nbytes, dtype)
 
+    def acquire_buffer(self, nbytes: int, dtype=None) -> Buffer:
+        dtype = dtype or dtypes.float32
+        key = (nbytes, dtype)
+        bucket = self._pool.get(key)
+        if bucket:
+            buf = bucket.pop()
+            self.pool_bytes -= buf.nbytes
+            return buf
+        return self.alloc_buffer(nbytes, dtype)
+
+    def release_buffer(self, buf: Buffer) -> None:
+        if not getattr(buf, "_metal_backed", False) or buf._metal_owner is None:
+            return
+        if buf.nbytes == 0:
+            return
+        if self.pool_bytes + buf.nbytes > self.pool_limit_bytes:
+            return
+        key = (buf.nbytes, buf.dtype)
+        self._pool.setdefault(key, []).append(buf)
+        self.pool_bytes += buf.nbytes
+
     def _dummy_owner(self):
         if self._dummy is None:
             self._dummy = self._ensure_runtime().allocate(4)
@@ -166,6 +207,7 @@ class MetalBackend:
         return int(min(configured, 0.5 * recommended))
 
     def clear_cache(self) -> None:
+        self._pool.clear()
         self.pool_bytes = 0
 
     def create_program(self, calls, slots, input_slots):

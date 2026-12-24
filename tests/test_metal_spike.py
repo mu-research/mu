@@ -13,7 +13,7 @@ import pytest
 from mu import Tensor
 from mu.backends.metal import MetalBackend
 from mu.backends.metal.runtime import MetalProgram
-from mu.backends.metal.lower import supports_region
+from mu.backends.metal.lower import lower_region, supports_region
 from mu.dtype import dtypes
 from mu.executor.interpreter import Executor
 from mu.region_builders import layernorm_region
@@ -66,6 +66,9 @@ def test_metal_g1_device_extension_and_cache():
     info = metal_limits()
     assert info["max_threadgroup_memory_length"] > 0
     assert info["recommended_max_working_set_size"] > 0
+    # Deterministic region labels for Metal debug captures (Xcode optional).
+    assert lower_region(layernorm_region(4, 128)).label == "region.layernorm[4_128]"
+    assert lower_region(_fake_region_reduce(Op.SUM)).label == "region.reduction[8]"
     c = MetalCompiler()
     assert c.load() is module
     assert c.cache_hits >= 1
@@ -529,13 +532,106 @@ def test_metal_g8_program_replay_and_bounded_pool(monkeypatch):
         ).reshape(logits.shape)
         assert np.allclose(got, want, rtol=1e-4, atol=1e-4)
     assert ex.backend.pool_bytes <= ex.backend.pool_limit_bytes
-    assert ex.backend.pool_bytes == 0
     ex.backend.clear_cache()
     assert ex.backend.pool_bytes == 0
     # Bounded cap respects configured cap and device half-working-set.
     capped = MetalBackend(pool_cap=1024)
     assert capped.pool_limit_bytes <= 1024
+    for nbytes in (64, 128, 512, 2048):
+        buf = capped.acquire_buffer(nbytes, dtypes.float32)
+        capped.release_buffer(buf)
+        assert capped.pool_bytes <= capped.pool_limit_bytes
+    assert 0 < capped.pool_bytes <= 1024
+    capped.clear_cache()
+    assert capped.pool_bytes == 0
     # Program.value before replay raises through the runner.
     fresh = Executor(st, backend="metal").capture(groups)
     with pytest.raises(RuntimeError, match="not been replayed"):
         fresh.value(logits.node)
+
+
+def test_metal_g9_attention_backward_and_transformerlm_backward(monkeypatch):
+    from mu.nn import MSELoss, TransformerLM
+    from mu.region_match import BackwardMatch
+    from mu.tensor.autograd import grad_expressions
+    import mu.regions as regions
+    import random
+
+    # Multi-output Attention backward: compare dq/dk/dv against CPU C.
+    rng = np.random.default_rng(71)
+    q_np = rng.standard_normal((1, 2, 32, 8)).astype(np.float32)
+    k_np = rng.standard_normal((1, 2, 32, 8)).astype(np.float32)
+    v_np = rng.standard_normal((1, 2, 32, 8)).astype(np.float32)
+    mask_np = np.triu(np.full((32, 32), -np.inf, dtype=np.float32), 1)
+    scale = float(1.0 / np.sqrt(8))
+
+    def run_attn_backward(backend):
+        q = Tensor(q_np.tolist(), requires_grad=True)
+        k = Tensor(k_np.tolist(), requires_grad=True)
+        v = Tensor(v_np.tolist(), requires_grad=True)
+        mask = Tensor(mask_np.tolist())
+        out = (
+            ((q * scale).matmul(k.permute(0, 1, 3, 2)) + mask).softmax(dim=3).matmul(v)
+        )
+        loss = out.sum()
+        loss.backward(backend=backend)
+        return (
+            np.asarray(q.grad.data, dtype=np.float64),
+            np.asarray(k.grad.data, dtype=np.float64),
+            np.asarray(v.grad.data, dtype=np.float64),
+            float(loss.item()),
+        )
+
+    got = run_attn_backward("metal")
+    want = run_attn_backward("c")
+    assert got[3] == pytest.approx(want[3], rel=1e-4, abs=1e-4)
+    for name, a, b in zip(("dq", "dk", "dv"), got[:3], want[:3]):
+        assert np.allclose(a, b, rtol=1e-4, atol=1e-3), name
+
+    q = Tensor(q_np.tolist(), requires_grad=True)
+    k = Tensor(k_np.tolist(), requires_grad=True)
+    v = Tensor(v_np.tolist(), requires_grad=True)
+    mask = Tensor(mask_np.tolist())
+    loss = (
+        ((q * scale).matmul(k.permute(0, 1, 3, 2)) + mask)
+        .softmax(dim=3)
+        .matmul(v)
+        .sum()
+    )
+    grads = grad_expressions(loss, backend="metal")
+    stitch = Stitch([loss.node] + [g.node for g in grads.values()])
+    groups = Scheduler(stitch, backend="metal").schedule()
+    assert any(isinstance(getattr(g, "region", None), BackwardMatch) for g in groups)
+
+    # TransformerLM forward + backward parity against CPU C.
+    monkeypatch.setattr(regions, "LAYERNORM_MIN_ELEMS", 0)
+    monkeypatch.setattr(regions, "LAYERNORM_MIN_COLS", 1)
+
+    def build_model():
+        random.seed(0)
+        return TransformerLM(64, 32, 4, 64, 2, 32)
+
+    ids = Tensor([[(i + j) % 64 for j in range(32)] for i in range(4)])
+    target = Tensor(np.zeros((4, 32, 64), dtype=np.float32).tolist())
+    loss_fn = MSELoss()
+
+    m_metal = build_model()
+    logits_metal = m_metal(ids)
+    loss_metal = loss_fn(logits_metal, target)
+    loss_metal.backward(backend="metal")
+
+    m_cpu = build_model()
+    logits_cpu = m_cpu(ids)
+    loss_cpu = loss_fn(logits_cpu, target)
+    loss_cpu.backward(backend="c")
+    assert float(loss_metal.item()) == pytest.approx(
+        float(loss_cpu.item()), rel=1e-4, abs=1e-4
+    )
+    for i, (pm, pc) in enumerate(zip(m_metal.parameters(), m_cpu.parameters())):
+        assert pm.grad is not None and pc.grad is not None, i
+        got_g = np.asarray(pm.grad.data, dtype=np.float64)
+        want_g = np.asarray(pc.grad.data, dtype=np.float64)
+        assert np.allclose(got_g, want_g, rtol=1e-4, atol=1e-3), (
+            i,
+            float(np.max(np.abs(got_g - want_g))),
+        )

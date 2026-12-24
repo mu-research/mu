@@ -475,8 +475,10 @@ def test_backward_region_selection_uses_backend_policy():
         stitch = Stitch([loss.node] + [g.node for g in grads.values()])
         return _has_backward_region(Scheduler(stitch, backend=backend).schedule())
 
+    from mu.device.metal import has_metal
+
     assert run("c") is True
-    assert run("metal") is False
+    assert run("metal") is has_metal()
 
 
 def test_fused_region_replay_cache_hits(monkeypatch):
