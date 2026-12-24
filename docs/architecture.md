@@ -33,7 +33,7 @@ direction.
 ```text
 dim              leaf
 dtype            leaf
-regions          leaf
+regions          -> backends
 trace            leaf
 storage          -> dim, dtype
 stitch           -> dim, dtype
@@ -42,7 +42,7 @@ region_builders  -> dim, dtype, region_ir, regions, stitch
 region_groups    -> dim, dtype, region_ir, stitch
 region_match     -> regions, stitch
 scheduler        -> stitch, dim, region_match, regions
-backends         -> region_ir, storage, stitch, device
+backends         -> region_ir, storage, stitch, device, dtype
 executor         -> stitch, storage, region_ir, backends, scheduler, dim,
                     region_builders, region_groups, region_match, regions
 device           -> storage
@@ -88,8 +88,18 @@ Single-file layers stay flat (`dim.py`, `dtype.py`, `storage.py`, `stitch.py`,
   matmul schedules and threading), `runtime` (`CompiledRegion`,
   `plan_region`/`compile_region`, bundling, compile/load/allocate/launch), and
   `backend` (`CBackend`).
+- **`mu/backends/metal/`** — experimental Apple Silicon Metal Step 1a spike:
+  `runtime.mm` (Objective-C++ CPython extension with shared-memory
+  `MetalBufferOwner` and synchronous command-buffer execution), `lower.py`
+  (single `Region` -> MSL lowering entry), `runtime.py` (`CompiledMetalRegion`),
+  and `MetalBackend` (`backend="metal"` for static `float32` forward work,
+  including fused LayerNorm forward). `backend="c"` remains the default.
 - **`mu/device/`** — the device seam (`CpuAllocator`, `CpuCompiler`,
-  `CpuDevice`). Backends lower code; the device compiles, loads, and allocates.
+  `CpuDevice`, and lazy `metal.py` discovery/extension compiler). Backends lower
+  code; the device compiles, loads, and allocates.
+- **`mu/storage.py`** — CPU `bytearray`/`memoryview` buffers plus a minimal
+  owner protocol that lets Metal-backed shared buffers expose writable
+  `memoryview`s without importing Metal into storage.
 - **`mu/executor/`** — the reference interpreter (`interpreter.py`), planning
   and slot assignment (`plan.py`, `slots.py`), replay cache (`replay.py`), and
   compile sessions (`session.py`). This is the correctness oracle.

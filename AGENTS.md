@@ -36,9 +36,11 @@ explains why.
 Lazy `Tensor` graph (matmul, add/sub/mul/div, sum, views), autograd with
 checkpoint sharing, one `Region` execution IR with composed group builders and
 fused attention/LayerNorm regions, compiled C bundles, whole-step capture
-(`CompiledStep`), an `nn` surface over lazy Tensors with stdlib-only init, and
+(`CompiledStep`), an `nn` surface over lazy Tensors with stdlib-only init,
 Layer 1 tracing (`mu/trace.py`: taps, derived monitors, interventions,
-`stop_grad`).
+`stop_grad`), and an experimental Apple Silicon Metal Step 1a spike
+(`mu/backends/metal/`: static float32 forward elementwise/reduction/matmul/PAD/
+copy + fused LayerNorm via `backend="metal"`).
 `examples/train_mlp.py` trains a tiny MLP demo. Details in `README.md`;
 measured numbers and method in `docs/performance.md`. Working history lives
 in the private plan, not here — this file states rules, not status.

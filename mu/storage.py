@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import itertools
 import struct
+from typing import Any
 
 from mu.dim import (
     Expr,
@@ -64,25 +65,125 @@ def unpack(buffer):
 
 
 class Buffer:
-    __slots__ = ("data", "dtype")
-    data: bytearray | memoryview
+    __slots__ = (
+        "_data",
+        "dtype",
+        "_metal_owner",
+        "_metal_backed",
+        "_byte_offset",
+        "_nbytes",
+    )
+    _data: bytearray | memoryview | None
     dtype: DType
+    _metal_owner: Any
+    _metal_backed: bool
+    _byte_offset: int
+    _nbytes: int
 
     def __init__(self, data, dtype):
+        self._metal_owner = None
+        self._metal_backed = False
+        self._byte_offset = 0
         if isinstance(data, (bytes, bytearray, memoryview)):
             raw = bytearray(data)
             if len(raw) % dtype.itemsize:
                 raise ValueError(
                     f"{len(raw)} bytes do not fill {dtype} items of {dtype.itemsize} bytes"
                 )
-            self.data = raw
+            self._data = raw
         else:
-            self.data = pack(data, dtype)
+            self._data = pack(data, dtype)
+        self._nbytes = len(self._data)
         self.dtype = dtype
+
+    @property
+    def data(self) -> bytearray | memoryview:
+        if self._metal_backed:
+            if self._metal_owner is None:
+                return memoryview(b"")
+            self._metal_owner.sync()
+            view = memoryview(self._metal_owner)
+            if view.format != "B":
+                view = view.cast("B")
+            end = self._byte_offset + self._nbytes
+            return view[self._byte_offset : end]
+        assert self._data is not None
+        return self._data
+
+    @data.setter
+    def data(self, value):
+        if self._metal_backed:
+            raise AttributeError("cannot replace data on a Metal-backed Buffer")
+        self._data = value
+        self._nbytes = len(value)
+
+    @classmethod
+    def _from_metal_owner(
+        cls, owner, nbytes: int, dtype, byte_offset: int = 0
+    ) -> "Buffer":
+        if nbytes < 0 or byte_offset < 0:
+            raise ValueError("Metal buffer length/offset must be non-negative")
+        if nbytes % dtype.itemsize:
+            raise ValueError(
+                f"{nbytes} bytes do not fill {dtype} items of {dtype.itemsize} bytes"
+            )
+        buffer = cls.__new__(cls)
+        buffer._data = None
+        buffer._metal_owner = owner
+        buffer._metal_backed = True
+        buffer._byte_offset = byte_offset
+        buffer._nbytes = nbytes
+        buffer.dtype = dtype
+        return buffer
 
     @classmethod
     def wrap(cls, data, dtype) -> "Buffer":
         """Share an existing byte buffer under a dtype (no copy)."""
+        if isinstance(data, Buffer):
+            if data.dtype is not dtype:
+                if data.nbytes % dtype.itemsize:
+                    raise ValueError(
+                        f"{data.nbytes} bytes do not fill {dtype} items of {dtype.itemsize} bytes"
+                    )
+            if data._metal_backed:
+                if data.nbytes % dtype.itemsize:
+                    raise ValueError(
+                        f"{data.nbytes} bytes do not fill {dtype} items of {dtype.itemsize} bytes"
+                    )
+                return cls._from_metal_owner(
+                    data._metal_owner,
+                    data.nbytes,
+                    dtype,
+                    data._byte_offset,
+                )
+            return cls.wrap(memoryview(data.data), dtype)
+        if (
+            not isinstance(data, (bytearray, memoryview))
+            and hasattr(data, "sync")
+            and hasattr(data, "contents_addr")
+        ):
+            return cls._from_metal_owner(data, len(memoryview(data)), dtype)
+        if (
+            isinstance(data, memoryview)
+            and hasattr(data, "obj")
+            and hasattr(data.obj, "sync")
+        ):
+            owner = data.obj
+            if len(data) % dtype.itemsize:
+                raise ValueError(
+                    f"{len(data)} bytes do not fill {dtype} items of {dtype.itemsize} bytes"
+                )
+            if not hasattr(owner, "contents_addr"):
+                raise TypeError("invalid Metal buffer owner")
+            base = memoryview(owner)
+            if base.format != "B":
+                base = base.cast("B")
+            import ctypes
+
+            base_addr = ctypes.addressof((ctypes.c_char * len(base)).from_buffer(base))
+            view_addr = ctypes.addressof((ctypes.c_char * len(data)).from_buffer(data))
+            offset = view_addr - base_addr
+            return cls._from_metal_owner(owner, len(data), dtype, offset)
         if not isinstance(data, (bytearray, memoryview)):
             raise TypeError(f"wrap needs writable bytes, got {type(data).__name__}")
         if len(data) % dtype.itemsize:
@@ -90,23 +191,54 @@ class Buffer:
                 f"{len(data)} bytes do not fill {dtype} items of {dtype.itemsize} bytes"
             )
         buffer = cls.__new__(cls)
-        buffer.data = data
+        buffer._data = data
+        buffer._metal_owner = None
+        buffer._metal_backed = False
+        buffer._byte_offset = 0
+        buffer._nbytes = len(data)
         buffer.dtype = dtype
         return buffer
 
-    def slice(self, nbytes: int) -> "Buffer":
-        """A Buffer over the first `nbytes` bytes (shares memory, no copy)."""
-        if nbytes > self.nbytes:
-            raise ValueError(f"cannot slice {nbytes} bytes from {self.nbytes}")
-        return Buffer.wrap(memoryview(self.data)[:nbytes], self.dtype)
+    def slice(self, nbytes: int, offset: int = 0) -> "Buffer":
+        """A Buffer over `[offset:offset+nbytes)` bytes (shares memory, no copy)."""
+        if isinstance(nbytes, bool) or not isinstance(nbytes, int) or nbytes < 0:
+            raise ValueError(f"slice length must be a non-negative int, got {nbytes!r}")
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+            raise ValueError(f"slice offset must be a non-negative int, got {offset!r}")
+        if offset + nbytes > self.nbytes:
+            raise ValueError(
+                f"cannot slice [{offset}:{offset + nbytes}] from {self.nbytes} bytes"
+            )
+        if self._metal_backed:
+            return Buffer._from_metal_owner(
+                self._metal_owner,
+                nbytes,
+                self.dtype,
+                self._byte_offset + offset,
+            )
+        assert self._data is not None
+        return Buffer.wrap(memoryview(self._data)[offset : offset + nbytes], self.dtype)
 
     @property
     def numel(self):
-        return len(self.data) // self.dtype.itemsize
+        return self.nbytes // self.dtype.itemsize
 
     @property
     def nbytes(self):
-        return len(self.data)
+        return self._nbytes
+
+    @property
+    def byte_offset(self) -> int:
+        return self._byte_offset
+
+    @property
+    def _metal_backed_storage(self) -> bool:
+        return self._metal_backed
+
+    def _metal_contents_addr(self) -> int:
+        if not self._metal_backed or self._metal_owner is None:
+            raise ValueError("buffer is not Metal-backed")
+        return int(self._metal_owner.contents_addr())
 
     def to_list(self):
         return unpack(self)

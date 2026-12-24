@@ -213,8 +213,8 @@ def grad_expressions(
 
 def backward(tensor, gradient=None, backend="c", replay=None, targets=None):
     """Reverse-mode grads for INPUT leaves; needs a scalar or explicit grad."""
-    if backend not in ("c", "interp"):
-        raise ValueError(f"backend must be 'c' or 'interp', got {backend!r}")
+    if backend not in ("c", "interp", "metal"):
+        raise ValueError(f"backend must be 'c', 'interp', or 'metal', got {backend!r}")
     grads_out = grad_expressions(
         tensor, gradient, targets, accumulate=True, backend=backend
     )
@@ -229,11 +229,11 @@ def backward(tensor, gradient=None, backend="c", replay=None, targets=None):
     if ctx is not None:
         roots += ctx.extra_roots()
     stitch = Stitch(roots)
-    ex = Executor(stitch)
+    ex = Executor(stitch, backend=backend)
     if backend == "interp":
         values = ex.run(keep=keep) if ctx is not None else ex.run()
     else:
-        session = CompileSession()
+        session = CompileSession(backend=backend)
         scheduler = Scheduler(stitch, backend=backend)
         candidates = (
             scheduler.schedule(keep=keep) if ctx is not None else scheduler.schedule()
@@ -242,11 +242,11 @@ def backward(tensor, gradient=None, backend="c", replay=None, targets=None):
         session.compile()
         if ctx is not None:
             values = ex.run_candidates(
-                candidates, backend="c", replay=replay, session=session, keep=keep
+                candidates, backend=backend, replay=replay, session=session, keep=keep
             )
         else:
             values = ex.run_candidates(
-                candidates, backend="c", replay=replay, session=session
+                candidates, backend=backend, replay=replay, session=session
             )
     if ctx is not None:
         ctx.record_values(ex.retained, _wrap_trace_handle)

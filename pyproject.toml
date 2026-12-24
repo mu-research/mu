@@ -41,7 +41,7 @@ build-backend = "setuptools.build_meta"
 include = ["mu*"]
 
 [tool.setuptools.package-data]
-mu = ["py.typed"]
+mu = ["py.typed", "backends/metal/*.mm"]
 
 [dependency-groups]
 dev = [

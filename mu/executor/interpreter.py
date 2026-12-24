@@ -14,7 +14,7 @@ from typing import Any
 from mu import regions as _regions
 from mu.region_groups import build_region, copy_region
 from mu.region_match import AttentionMatch, BackwardMatch, LayerNormMatch
-from mu.backends import default_backend
+from mu.backends import default_backend, get_backend
 from mu.dim import is_contiguous, strides_for_shape
 from mu.region_builders import (
     attention_backward_region,
@@ -83,7 +83,14 @@ def _bytes_read(compiled, out, buffers) -> int:
 class Executor:
     def __init__(self, stitch, backend=None):
         self.stitch = stitch
-        self.backend = backend or default_backend()
+        if backend is None:
+            self.backend = default_backend()
+        elif isinstance(backend, str):
+            self.backend = (
+                default_backend() if backend == "interp" else get_backend(backend)
+            )
+        else:
+            self.backend = backend
         self.roots = tuple(stitch.roots)
         self._backend = "interp"
         self._capture_recorder = None
@@ -115,8 +122,56 @@ class Executor:
         # caller-owned INPUT bases never count). `peak_live_bytes` is the max.
         self.live_bytes = 0
         self.peak_live_bytes = 0
+        self.metal_launches = 0
+        self.metal_fallbacks = 0
+        self.staging_copies = 0
+        self.host_to_metal_copies = 0
+        self.interp_nodes = 0
         self._live_bases = {}
         self._input_bases = set()
+
+    def _resolve_backend(self, backend):
+        if backend == "interp":
+            return None
+        if not isinstance(backend, str):
+            return backend
+        current_name = getattr(self.backend, "name", None)
+        if backend == current_name:
+            return self.backend
+        return get_backend(backend)
+
+    def _compiled_launch(
+        self,
+        compiled,
+        output_count: int,
+        written: int,
+        read: int,
+        host_before: int | None,
+    ) -> None:
+        self.stats["launches"] += 1
+        self.stats["allocs"] += output_count
+        self.stats["bytes_written"] += written
+        self.stats["bytes_read"] += read
+        backend_name = getattr(self.backend, "name", None)
+        if backend_name == "c":
+            self.stats["c_launches"] += 1
+        elif backend_name == "metal":
+            self.metal_launches += 1
+        if host_before is not None:
+            self.host_to_metal_copies += max(
+                0, getattr(compiled, "host_to_metal_copies", 0) - host_before
+            )
+
+    def _run_compiled(self, compiled, buffers):
+        before = getattr(compiled, "host_to_metal_copies", None)
+        out = compiled.run(buffers)
+        return out, before
+
+    def _note_side_effects(self, compiled, host_before: int | None) -> None:
+        if host_before is not None:
+            self.host_to_metal_copies += max(
+                0, getattr(compiled, "host_to_metal_copies", 0) - host_before
+            )
 
     def run(self, keep=frozenset()):
         self._backend = "interp"
@@ -185,6 +240,10 @@ class Executor:
         execution serves its artifacts, compiling unplanned groups directly.
         """
         self._backend = backend
+        if backend != "interp":
+            resolved = self._resolve_backend(backend)
+            if resolved is not None:
+                self.backend = resolved
         self._reset_stats()
         self.retained = {}
         keep = frozenset(keep)
@@ -212,7 +271,7 @@ class Executor:
                         if FAMILY.get(cur.op) != "view":
                             break
                         (cur,) = cur.inputs
-        if backend == "c":
+        if backend != "interp":
             if session is None:
                 session = CompileSession(self.backend)
                 self.plan_into(candidates, keep, replay, session)
@@ -276,7 +335,7 @@ class Executor:
         if not compute:
             return
         region_match = getattr(candidate, "region", None)
-        if region_match is not None and backend == "c":
+        if region_match is not None and backend != "interp":
             self._execute_region(
                 region_match,
                 candidate,
@@ -291,7 +350,7 @@ class Executor:
         route = route_group(compute)
         terminals = self._group_terminals(candidate, compute, consumers, keep)
         pos_pro = {n: i for i, n in enumerate(route.prologue)} if route else {}
-        if backend == "c":
+        if backend != "interp":
             try:
                 if isinstance(route, MatmulRoute):
                     finals = [t for t in terminals if t not in route.pro_set]
@@ -329,6 +388,8 @@ class Executor:
                             replay.misses += 1
                     group_entries.append((terminal, cc, sub, kind))
             except (UnsupportedKernel, KeyError, TypeError, ValueError):
+                if backend == "metal":
+                    self.metal_fallbacks += 1
                 pass
             else:
                 for terminal, cc, sub, _kind in group_entries:
@@ -397,7 +458,15 @@ class Executor:
         cc = self.backend.compile_region(
             copy_region(shape, strides, offset, base.dtype)
         )
+        before = getattr(cc, "host_to_metal_copies", None)
         copied = cc.run([base])
+        self._note_side_effects(cc, before)
+        if getattr(self.backend, "name", None) == "metal":
+            self.metal_launches += 1
+            self.stats["launches"] += 1
+            self.stats["allocs"] += 1
+            self.stats["bytes_written"] += copied.nbytes
+            self.stats["bytes_read"] += base.nbytes
         if self._capture_recorder is not None:
             src_node = self._producer_node(node, values)
             self._capture_recorder.append(
@@ -508,6 +577,7 @@ class Executor:
                 input_nodes.append(match.weight_node)
                 input_nodes.append(match.bias_node)
         compiled_region = self._fused_compiled(region, replay, compiled)
+        before = getattr(compiled_region, "host_to_metal_copies", None)
         out = compiled_region.run(inputs)
         if self._capture_recorder is not None:
             self._capture_recorder.append(
@@ -519,11 +589,13 @@ class Executor:
                     tuple(buf.dtype for buf in inputs),
                 )
             )
-        self.stats["launches"] += 1
-        self.stats["c_launches"] += 1
-        self.stats["allocs"] += 1
-        self.stats["bytes_written"] += out.nbytes
-        self.stats["bytes_read"] += sum(buf.nbytes for buf in inputs)
+        self._compiled_launch(
+            compiled_region,
+            1,
+            out.nbytes,
+            sum(buf.nbytes for buf in inputs),
+            before,
+        )
         self._track_store(
             values,
             match.out_node,
@@ -560,12 +632,15 @@ class Executor:
         if match.mask_node is not None:
             inputs.append(self._region_input(match.mask_node, values))
         compiled_region = self._fused_compiled(region, replay, compiled)
+        before = getattr(compiled_region, "host_to_metal_copies", None)
         outputs = compiled_region.run(inputs)
-        self.stats["launches"] += 1
-        self.stats["c_launches"] += 1
-        self.stats["allocs"] += len(outputs)
-        self.stats["bytes_written"] += sum(buf.nbytes for buf in outputs)
-        self.stats["bytes_read"] += sum(buf.nbytes for buf in inputs)
+        self._compiled_launch(
+            compiled_region,
+            len(outputs),
+            sum(buf.nbytes for buf in outputs),
+            sum(buf.nbytes for buf in inputs),
+            before,
+        )
         for node in candidate.nodes:
             buf = outputs[match.nodes.index(node)]
             self._track_store(
@@ -577,13 +652,16 @@ class Executor:
 
     def _eval_compiled(self, terminal, compiled, buffers, compute, values):
         self._assert_fresh_binding(compute, values, buffers)
+        before = getattr(compiled, "host_to_metal_copies", None)
         out = compiled.run(buffers)
         self._record_call(terminal, compiled, compute, buffers)
-        self.stats["launches"] += 1
-        self.stats["c_launches"] += 1
-        self.stats["allocs"] += 1
-        self.stats["bytes_written"] += out.nbytes
-        self.stats["bytes_read"] += _bytes_read(compiled, out, buffers)
+        self._compiled_launch(
+            compiled,
+            1,
+            out.nbytes,
+            _bytes_read(compiled, out, buffers),
+            before,
+        )
         return Handle(
             node=terminal, shape=terminal.shape, dtype=terminal.dtype, buffer=out
         )
@@ -605,6 +683,7 @@ class Executor:
             )
         if FAMILY.get(node.op) == "view":
             return self._execute_view(node, values)
+        self.interp_nodes += 1
         if node.op == Op.SUM:
             return self._execute_sum(node, values)
         if node.op == Op.MAX:
@@ -794,6 +873,7 @@ class Executor:
         )
 
     def _eval_fused_terminal(self, terminal, in_group, values):
+        self.interp_nodes += len(in_group)
         out_shape = concrete(terminal.shape)
         mats = self._collect_externals(terminal, in_group, values)
         out = [
@@ -878,13 +958,21 @@ class Executor:
             )
         base, shape, strides, offset = self._unwrap_tensor(source)
         if node.op is Op.RESHAPE:
-            if self._backend == "c" and not is_contiguous(
+            if self._backend != "interp" and not is_contiguous(
                 concrete(shape), concrete(strides)
             ):
                 cc = self.backend.compile_region(
                     copy_region(shape, strides, concrete(offset), base.dtype)
                 )
+                before = getattr(cc, "host_to_metal_copies", None)
                 copied = cc.run([base])
+                self._note_side_effects(cc, before)
+                if getattr(self.backend, "name", None) == "metal":
+                    self.metal_launches += 1
+                    self.stats["launches"] += 1
+                    self.stats["allocs"] += 1
+                    self.stats["bytes_written"] += copied.nbytes
+                    self.stats["bytes_read"] += base.nbytes
                 if self._capture_recorder is not None:
                     self._capture_recorder.append(
                         (cc, node, (source.node,), node.dtype, (base.dtype,))

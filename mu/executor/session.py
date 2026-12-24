@@ -1,8 +1,6 @@
 """Compile sessions: plan many groups, compile once into shared bundles."""
 
-from typing import Any
-
-from mu.backends import default_backend
+from mu.backends import default_backend, get_backend
 
 
 class _PlannedBase:
@@ -38,10 +36,17 @@ class CompileSession:
     def __init__(self, backend=None):
         self.plans = {}
         self.compiled = {}
-        self.backend = backend or default_backend()
+        if backend is None:
+            self.backend = default_backend()
+        elif isinstance(backend, str):
+            self.backend = (
+                default_backend() if backend == "interp" else get_backend(backend)
+            )
+        else:
+            self.backend = backend
 
     def compile(self):
-        """Compile all pending plans into shared bundles. Idempotent."""
+        """Compile all pending plans through the backend batch hook. Idempotent."""
         pending = [
             (key, kind, plan)
             for key, (kind, plan) in self.plans.items()
@@ -49,19 +54,10 @@ class CompileSession:
         ]
         if not pending:
             return self
-        by_source: dict = {}
-        sources: list = []
-        for _, _, plan in pending:
-            if plan["source"] not in by_source:
-                by_source[plan["source"]] = len(sources)
-                sources.append(plan["source"])
-        lib, funcs = self.backend.bundle_and_load(sources)
+        items = []
         for key, kind, plan in pending:
-            func = funcs[by_source[plan["source"]]]
-            cc: Any
-            if kind == "region":
-                cc = self.backend.build_region(plan["region"], lib, func=func)
-            else:
+            if kind != "region":
                 raise ValueError(f"unknown plan kind {kind!r}")
-            self.compiled[key] = cc
+            items.append((key, plan["region"]))
+        self.compiled.update(self.backend.compile_batch(items))
         return self

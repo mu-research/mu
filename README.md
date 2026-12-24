@@ -30,8 +30,9 @@ replacement for a full framework.
 - **Built to grow.** A device seam already separates compilation, allocation,
   and execution, so GPU backends can be added without rewriting the stack.
 
-> **Backend status:** CPU only today (macOS and Linux). GPU backends are
-> planned but not implemented yet.
+> **Backend status:** CPU (`backend="c"`) is the default on macOS and Linux.
+> An experimental Apple Silicon Metal Step 1a spike supports opt-in static
+> `float32` forward lowering; the full GPU backend remains planned.
 
 ## Documentation
 
