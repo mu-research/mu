@@ -762,20 +762,20 @@ class Tensor(Handle):
         )
         return Tensor(shape=self.shape, dtype=self.dtype, node=node)
 
-    def detach(self):
+    def detach(self, backend="c"):
         """Realize into a fresh INPUT tensor, cut from the graph."""
         ctx = active_trace()
         keep = ctx.keep_nodes() if ctx is not None else frozenset()
         roots = [self.node] + (ctx.extra_roots() if ctx is not None else [])
         stitch = Stitch(roots)
-        ex = Executor(stitch)
-        scheduler = Scheduler(stitch)
+        ex = Executor(stitch, backend=backend)
+        scheduler = Scheduler(stitch, backend=backend)
         if ctx is not None:
             realized = ex.run_candidates(
-                scheduler.schedule(keep=keep), backend="c", keep=keep
+                scheduler.schedule(keep=keep), backend=backend, keep=keep
             )
         else:
-            realized = ex.run_candidates(scheduler.schedule(), backend="c")
+            realized = ex.run_candidates(scheduler.schedule(), backend=backend)
         if ctx is not None:
             ctx.record_values(ex.retained, _wrap_trace_handle)
         if len(roots) > 1:
@@ -788,7 +788,7 @@ class Tensor(Handle):
         return CompileSession()
 
     @staticmethod
-    def detach_all(tensors, session=None):
+    def detach_all(tensors, session=None, backend="c"):
         """Realize update expressions into fresh INPUTs, bunching compiles.
 
         Without a session each tensor detaches alone (one bundle per
@@ -798,7 +798,7 @@ class Tensor(Handle):
         """
         tensors = list(tensors)
         if session is None:
-            return [t.detach() for t in tensors]
+            return [t.detach(backend=backend) for t in tensors]
         if not tensors:
             return []
         # One multi-root graph: updates share no inputs, but planning and
@@ -809,19 +809,19 @@ class Tensor(Handle):
             ctx.extra_roots() if ctx is not None else []
         )
         stitch = Stitch(roots)
-        scheduler = Scheduler(stitch)
+        scheduler = Scheduler(stitch, backend=backend)
         candidates = (
             scheduler.schedule(keep=keep) if ctx is not None else scheduler.schedule()
         )
-        ex = Executor(stitch)
+        ex = Executor(stitch, backend=backend)
         ex.plan_into(candidates, keep, None, session)
         session.compile()
         if ctx is not None:
             realized = ex.run_candidates(
-                candidates, backend="c", session=session, keep=keep
+                candidates, backend=backend, session=session, keep=keep
             )
         else:
-            realized = ex.run_candidates(candidates, backend="c", session=session)
+            realized = ex.run_candidates(candidates, backend=backend, session=session)
         if ctx is not None:
             ctx.record_values(ex.retained, _wrap_trace_handle)
         if len(roots) == 1:

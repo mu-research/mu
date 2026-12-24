@@ -502,8 +502,11 @@ in [Performance](performance.md).
 After 3.5c and trace Layer 1, before Stage 4, a thin static-shape Apple Silicon
 Metal lowering on the Region IR (at least elementwise + matmul + one fused
 region) proves the IR lowers twice and forces `Buffer`/memory-space/
-`Program.replay` abstractions to face async command buffers before Stage 4. No
-Metal code starts before this stage.
+`Program.replay` abstractions to face async command buffers before Stage 4.
+Step 1a (generic float32 elementwise/reduction/matmul/PAD/copy + fused
+LayerNorm forward over shared Metal buffers) is implemented on the Region IR;
+Attention forward, trace parity/Program replay (1b), and multi-output
+backward/benchmarks (1c) follow.
 
 ### Stage 4: symbolic and dynamic shapes
 

@@ -1,0 +1,584 @@
+"""Single Region IR -> Metal Shading Language lowering entry (Step 1a)."""
+
+from __future__ import annotations
+
+import math
+import re
+from dataclasses import dataclass
+from typing import Any
+
+from mu.region_ir import (
+    Axis,
+    Buffer,
+    Const,
+    Elem,
+    For,
+    Index,
+    Let,
+    Load,
+    Matmul,
+    MM_ACCUM,
+    MM_COL_AXIS,
+    MM_K_AXIS,
+    MM_ROW_AXIS,
+    Reduce,
+    Ref,
+    Region,
+    Store,
+    UNARY_ELEM_OPS,
+    UnsupportedKernel,
+)
+from mu.stitch import Op
+
+__all__ = ["MetalKernelSpec", "lower_region", "supports_region"]
+
+_F32 = ("float", 32)
+_INFIX = {
+    Op.ADD: "+",
+    Op.SUB: "-",
+    Op.MUL: "*",
+    Op.DIV: "/",
+}
+_FUNCS = {
+    Op.EXP: "exp",
+    Op.LOG: "log",
+    Op.SQRT: "sqrt",
+    Op.TANH: "tanh",
+}
+_IDENT_RE = re.compile(r"[^A-Za-z0-9_]")
+
+
+def _is_f32(dtype: Any) -> bool:
+    return (
+        getattr(dtype, "kind", None) == "float" and getattr(dtype, "bits", None) == 32
+    )
+
+
+def _is_supported_buffer_dtype(dtype: Any) -> bool:
+    return (
+        _is_f32(dtype)
+        or (
+            getattr(dtype, "kind", None) == "int" and getattr(dtype, "bits", None) == 32
+        )
+        or getattr(dtype, "kind", None) == "bool"
+    )
+
+
+def _msl_type(dtype: Any) -> str:
+    if _is_f32(dtype):
+        return "float"
+    if getattr(dtype, "kind", None) == "int" and getattr(dtype, "bits", None) == 32:
+        return "int"
+    if getattr(dtype, "kind", None) == "bool":
+        return "uchar"
+    raise UnsupportedKernel(f"unsupported Metal dtype {dtype}")
+
+
+def _ident(name: str) -> str:
+    cleaned = _IDENT_RE.sub("_", name)
+    if not cleaned or cleaned[0].isdigit():
+        cleaned = "x_" + cleaned
+    return cleaned
+
+
+def _literal(value: float | int, dtype: Any) -> str:
+    if getattr(dtype, "kind", None) == "bool":
+        return "1" if bool(value) else "0"
+    if getattr(dtype, "kind", None) == "int":
+        return str(int(value))
+    numeric = float(value)
+    if not math.isfinite(numeric):
+        raise UnsupportedKernel(f"non-finite MSL literal {value!r}")
+    text = repr(numeric)
+    if "e" not in text and "." not in text:
+        text += ".0"
+    return text + "f"
+
+
+def _index_expr(index: Index, axes: dict[str, str], buffers: dict[str, str]) -> str:
+    terms: list[str] = []
+    for axis, stride in index.terms:
+        if axis not in axes:
+            raise UnsupportedKernel(f"index axis {axis!r} is not in scope")
+        if stride == 0:
+            continue
+        terms.append(f"(({axes[axis]})*{stride})")
+    if index.offset:
+        terms.append(str(index.offset))
+    return " + ".join(terms) if terms else "0"
+
+
+def _buffer_ident(buffers: dict[str, str], name: str) -> str:
+    if name not in buffers:
+        raise UnsupportedKernel(f"undeclared region buffer {name!r}")
+    return buffers[name]
+
+
+class _Emitter:
+    def __init__(self, region: Region, limits: dict[str, Any] | None) -> None:
+        self.region = region
+        self.limits = limits or {}
+        self.buffer_ids = {b.name: f"b_{_ident(b.name)}" for b in region.buffers}
+        self.scratch_ids = {b.name: f"s_{_ident(b.name)}" for b in region.scratch}
+        self.buffer_map = {**self.buffer_ids, **self.scratch_ids}
+        self.counter = 0
+        self.scratch_bytes = sum(b.numel * b.dtype.itemsize for b in region.scratch)
+
+    def fresh(self, prefix: str, name: str) -> str:
+        self.counter += 1
+        return f"{prefix}_{_ident(name)}_{self.counter}"
+
+    def expr(
+        self,
+        value: Any,
+        axes: dict[str, str],
+        refs: dict[str, str],
+    ) -> str:
+        if isinstance(value, Const):
+            return _literal(value.value, value.dtype)
+        if isinstance(value, Load):
+            name = _buffer_ident(self.buffer_map, value.buffer.name)
+            return f"{name}[{_index_expr(value.index, axes, self.buffer_map)}]"
+        if isinstance(value, Ref):
+            if value.name not in refs:
+                raise UnsupportedKernel(f"ref {value.name!r} is not in scope")
+            return refs[value.name]
+        if isinstance(value, Elem):
+            if value.op is Op.EQ:
+                left = self.expr(value.args[0], axes, refs)
+                right = self.expr(value.args[1], axes, refs)
+                return f"(({left}) == ({right}))"
+            if value.op in UNARY_ELEM_OPS:
+                arg = self.expr(value.args[0], axes, refs)
+                fn = _FUNCS[value.op]
+                return f"((float)({fn}((float)({arg}))))"
+            if value.op not in _INFIX:
+                raise UnsupportedKernel(f"unsupported Metal elementwise op {value.op}")
+            left = self.expr(value.args[0], axes, refs)
+            right = self.expr(value.args[1], axes, refs)
+            return f"((float)(((float)({left})) {_INFIX[value.op]} ((float)({right}))))"
+        raise UnsupportedKernel(f"unsupported Metal expression {type(value).__name__}")
+
+    def stmt(
+        self,
+        stmt: Any,
+        lines: list[str],
+        pad: str,
+        axes: dict[str, str],
+        refs: dict[str, str],
+    ) -> None:
+        if isinstance(stmt, For):
+            av = self.fresh("i", stmt.axis.name)
+            child_axes = dict(axes)
+            child_axes[stmt.axis.name] = av
+            lines.append(
+                f"{pad}for (int {av} = 0; {av} < {int(stmt.axis.extent)}; ++{av}) {{"
+            )
+            for child in stmt.body:
+                self.stmt(child, lines, pad + "  ", child_axes, refs)
+            lines.append(f"{pad}}}")
+            return
+        if isinstance(stmt, Let):
+            name = self.fresh("v", stmt.name)
+            value = self.expr(stmt.value, axes, refs)
+            lines.append(f"{pad}float {name} = {value};")
+            child_refs = dict(refs)
+            child_refs[stmt.name] = name
+            refs[stmt.name] = name
+            return
+        if isinstance(stmt, Reduce):
+            name = self.fresh("v", stmt.name)
+            red_axes = stmt.axis if isinstance(stmt.axis, tuple) else (stmt.axis,)
+            init = "0.0f" if stmt.kind is Op.SUM else "-INFINITY"
+            lines.append(f"{pad}float {name} = {init};")
+            child_axes = dict(axes)
+            for ax in red_axes:
+                av = self.fresh("i", ax.name)
+                child_axes[ax.name] = av
+                lines.append(
+                    f"{pad}for (int {av} = 0; {av} < {int(ax.extent)}; ++{av}) {{"
+                )
+            of = self.expr(stmt.of, child_axes, refs)
+            tmp = self.fresh("t", "red")
+            if stmt.kind is Op.SUM:
+                lines.append(f"{pad}  {name} += {of};")
+            else:
+                lines.append(f"{pad}  float {tmp} = {of};")
+                lines.append(f"{pad}  if ({tmp} > {name}) {name} = {tmp};")
+            for _ in range(len(red_axes)):
+                lines.append(f"{pad}}}")
+            refs[stmt.name] = name
+            return
+        if isinstance(stmt, Store):
+            bname = _buffer_ident(self.buffer_map, stmt.buffer.name)
+            idx = _index_expr(stmt.index, axes, self.buffer_map)
+            value = self.expr(stmt.value, axes, refs)
+            lines.append(
+                f"{pad}{bname}[{idx}] = ({_msl_type(stmt.buffer.dtype)})({value});"
+            )
+            return
+        if isinstance(stmt, Matmul):
+            self.matmul_stmt(stmt, lines, pad, axes, refs)
+            return
+        raise UnsupportedKernel(f"unsupported Metal statement {type(stmt).__name__}")
+
+    def matmul_stmt(
+        self,
+        st: Matmul,
+        lines: list[str],
+        pad: str,
+        axes: dict[str, str],
+        refs: dict[str, str],
+        *,
+        row_expr: str | None = None,
+        col_expr: str | None = None,
+    ) -> None:
+        c_name = _buffer_ident(self.buffer_map, st.c.name)
+        a_base = _index_expr(st.a_index, axes, self.buffer_map)
+        b_base = _index_expr(st.b_index, axes, self.buffer_map)
+        c_base = _index_expr(st.c_index, axes, self.buffer_map)
+        a0, a1 = st.a_strides
+        b0, b1 = st.b_strides
+        c0, c1 = st.c_strides
+        lines.append(f"{pad}{{")
+        lines.append(f"{pad}  int mu_a_base = ({a_base});")
+        lines.append(f"{pad}  int mu_b_base = ({b_base});")
+        lines.append(f"{pad}  int mu_c_base = ({c_base});")
+        row = row_expr or self.fresh("mm_i", "row")
+        if row_expr is None:
+            lines.append(f"{pad}  for (int {row} = 0; {row} < {st.m}; ++{row}) {{")
+        col = col_expr or self.fresh("mm_j", "col")
+        inner_pad = pad + ("    " if row_expr is None else "  ")
+        if col_expr is None:
+            lines.append(f"{inner_pad}for (int {col} = 0; {col} < {st.n}; ++{col}) {{")
+        body_pad = inner_pad + ("  " if col_expr is None else "")
+        acc = self.fresh("mm_acc", "acc")
+        kdim = self.fresh("mm_k", "dim")
+        lines.append(f"{body_pad}float {acc} = 0.0f;")
+        mm_axes = dict(axes)
+        mm_axes[MM_ROW_AXIS] = row
+        mm_axes[MM_COL_AXIS] = col
+        mm_axes[MM_K_AXIS] = kdim
+        if st.a_expr is not None:
+            a_val = self.expr(st.a_expr, mm_axes, refs)
+        else:
+            a_buf = _buffer_ident(self.buffer_map, st.a.name)
+            a_val = f"{a_buf}[mu_a_base + ({row})*{a0} + ({kdim})*{a1}]"
+        if st.b_expr is not None:
+            b_val = self.expr(st.b_expr, mm_axes, refs)
+        else:
+            b_buf = _buffer_ident(self.buffer_map, st.b.name)
+            b_val = f"{b_buf}[mu_b_base + ({kdim})*{b0} + ({col})*{b1}]"
+        lines.append(f"{body_pad}for (int {kdim} = 0; {kdim} < {st.k}; ++{kdim}) {{")
+        lines.append(f"{body_pad}  {acc} += (float)({a_val}) * (float)({b_val});")
+        lines.append(f"{body_pad}}}")
+        if st.epilogue is not None:
+            epi_axes = dict(axes)
+            epi_axes[MM_ROW_AXIS] = row
+            epi_axes[MM_COL_AXIS] = col
+            epi_refs = dict(refs)
+            epi_refs[MM_ACCUM] = acc
+            value = self.expr(st.epilogue, epi_axes, epi_refs)
+        else:
+            value = acc
+        c_idx = f"mu_c_base + ({row})*{c0} + ({col})*{c1}"
+        op = "+=" if st.accumulate else "="
+        lines.append(f"{body_pad}{c_name}[{c_idx}] {op} (float)({value});")
+        if col_expr is None:
+            lines.append(f"{inner_pad}}}")
+        if row_expr is None:
+            lines.append(f"{pad}  }}")
+        lines.append(f"{pad}}}")
+
+
+def _leading_axes(region: Region) -> tuple[list[Axis], list[Any]]:
+    mapped: list[Axis] = []
+    stmts = list(region.body)
+    while len(stmts) == 1 and isinstance(stmts[0], For):
+        mapped.append(stmts[0].axis)
+        stmts = list(stmts[0].body)
+    return mapped, stmts
+
+
+def _check_value(
+    value: Any,
+    buffers: dict[str, Buffer],
+    axes: set[str],
+    refs: set[str],
+) -> None:
+    if isinstance(value, Const):
+        if not _is_supported_buffer_dtype(value.dtype):
+            raise UnsupportedKernel(f"unsupported Metal dtype {value.dtype}")
+        return
+    if isinstance(value, Load):
+        if value.buffer.name not in buffers:
+            raise UnsupportedKernel(f"undeclared region buffer {value.buffer.name!r}")
+        if not _is_supported_buffer_dtype(value.buffer.dtype):
+            raise UnsupportedKernel(f"unsupported Metal dtype {value.buffer.dtype}")
+        for axis, _stride in value.index.terms:
+            if axis not in axes:
+                raise UnsupportedKernel(f"index axis {axis!r} is not in scope")
+        return
+    if isinstance(value, Ref):
+        if value.name not in refs:
+            raise UnsupportedKernel(f"ref {value.name!r} is not in scope")
+        return
+    if isinstance(value, Elem):
+        if value.op is Op.EQ:
+            if getattr(value.dtype, "kind", None) != "bool":
+                raise UnsupportedKernel("Metal EQ must have bool dtype")
+            for arg in value.args:
+                _check_value(arg, buffers, axes, refs)
+            return
+        if not _is_f32(value.dtype):
+            raise UnsupportedKernel(
+                f"Metal supports float32 arithmetic only, got {value.dtype}"
+            )
+        if value.op not in UNARY_ELEM_OPS and value.op not in _INFIX:
+            raise UnsupportedKernel(f"unsupported Metal elementwise op {value.op}")
+        for arg in value.args:
+            _check_value(arg, buffers, axes, refs)
+        return
+    raise UnsupportedKernel(f"unsupported Metal value {type(value).__name__}")
+
+
+def _check_stmts(
+    stmts: tuple[Any, ...] | list[Any],
+    buffers: dict[str, Buffer],
+    axes: set[str],
+    refs: set[str],
+) -> None:
+    local_refs = set(refs)
+    for stmt in stmts:
+        if isinstance(stmt, For):
+            if stmt.axis.kind not in ("serial", "parallel"):
+                raise UnsupportedKernel("For axis must be serial or parallel")
+            child_axes = set(axes)
+            child_axes.add(stmt.axis.name)
+            _check_stmts(stmt.body, buffers, child_axes, local_refs)
+        elif isinstance(stmt, Let):
+            _check_value(stmt.value, buffers, axes, local_refs)
+            local_refs.add(stmt.name)
+        elif isinstance(stmt, Reduce):
+            if not _is_f32(stmt.dtype) or not _is_f32(stmt.acc_dtype):
+                raise UnsupportedKernel(
+                    f"Metal supports float32 accumulation only, got {stmt.acc_dtype}"
+                )
+            if stmt.kind not in (Op.SUM, Op.MAX):
+                raise UnsupportedKernel(f"unsupported Metal reduction {stmt.kind}")
+            red_axes = stmt.axis if isinstance(stmt.axis, tuple) else (stmt.axis,)
+            child_axes = set(axes)
+            for ax in red_axes:
+                if ax.kind != "reduction":
+                    raise UnsupportedKernel("Reduce axis must have kind reduction")
+                child_axes.add(ax.name)
+            _check_value(stmt.of, buffers, child_axes, local_refs)
+            local_refs.add(stmt.name)
+        elif isinstance(stmt, Store):
+            if stmt.buffer.name not in buffers:
+                raise UnsupportedKernel(f"undeclared store buffer {stmt.buffer.name!r}")
+            if not _is_f32(stmt.buffer.dtype):
+                raise UnsupportedKernel(
+                    f"Metal supports float32 only, got {stmt.buffer.dtype}"
+                )
+            for axis, _stride in stmt.index.terms:
+                if axis not in axes:
+                    raise UnsupportedKernel(f"store axis {axis!r} is not in scope")
+            _check_value(stmt.value, buffers, axes, local_refs)
+        elif isinstance(stmt, Matmul):
+            if not _is_f32(stmt.acc_dtype):
+                raise UnsupportedKernel(
+                    f"Metal supports float32 accumulation only, got {stmt.acc_dtype}"
+                )
+            if stmt.c.name not in buffers:
+                raise UnsupportedKernel(f"undeclared matmul output {stmt.c.name!r}")
+            if not _is_f32(stmt.c.dtype):
+                raise UnsupportedKernel("Metal matmul must be float32")
+            if stmt.a_expr is not None:
+                if not _is_supported_buffer_dtype(stmt.a.dtype):
+                    raise UnsupportedKernel("unsupported Metal matmul operand")
+                if stmt.b_expr is not None:
+                    raise UnsupportedKernel("both matmul operands have prologues")
+                if stmt.b.name not in buffers:
+                    raise UnsupportedKernel(
+                        f"undeclared matmul operand {stmt.b.name!r}"
+                    )
+                if not _is_f32(stmt.b.dtype):
+                    raise UnsupportedKernel("Metal matmul must be float32")
+                expr_axes = set(axes) | {MM_ROW_AXIS, MM_K_AXIS, MM_COL_AXIS}
+                _check_value(stmt.a_expr, buffers, expr_axes, local_refs)
+            elif stmt.b_expr is not None:
+                if stmt.a.name not in buffers:
+                    raise UnsupportedKernel(
+                        f"undeclared matmul operand {stmt.a.name!r}"
+                    )
+                if not _is_f32(stmt.a.dtype):
+                    raise UnsupportedKernel("Metal matmul operand must be float32")
+                expr_axes = set(axes) | {MM_ROW_AXIS, MM_K_AXIS, MM_COL_AXIS}
+                _check_value(stmt.b_expr, buffers, expr_axes, local_refs)
+            else:
+                for b in (stmt.a, stmt.b):
+                    if b.name not in buffers:
+                        raise UnsupportedKernel(f"undeclared matmul operand {b.name!r}")
+                    if not _is_f32(b.dtype):
+                        raise UnsupportedKernel("Metal matmul must be float32")
+            for axis, _stride in stmt.a_index.terms:
+                if axis not in axes:
+                    raise UnsupportedKernel(f"matmul axis {axis!r} is not in scope")
+            for axis, _stride in stmt.b_index.terms:
+                if axis not in axes:
+                    raise UnsupportedKernel(f"matmul axis {axis!r} is not in scope")
+            for axis, _stride in stmt.c_index.terms:
+                if axis not in axes:
+                    raise UnsupportedKernel(f"matmul axis {axis!r} is not in scope")
+            if stmt.epilogue is not None:
+                epi_refs = set(local_refs) | {MM_ACCUM}
+                epi_axes = set(axes) | {MM_ROW_AXIS, MM_COL_AXIS}
+                _check_value(stmt.epilogue, buffers, epi_axes, epi_refs)
+        else:
+            raise UnsupportedKernel(f"unsupported Metal stmt {type(stmt).__name__}")
+
+
+def _validate(region: Region, limits: dict[str, Any] | None) -> None:
+    for buf in region.buffers[: region.n_outputs]:
+        if not _is_f32(buf.dtype):
+            raise UnsupportedKernel(f"Metal outputs must be float32, got {buf.dtype}")
+    for buf in region.buffers[region.n_outputs :]:
+        if not _is_supported_buffer_dtype(buf.dtype):
+            raise UnsupportedKernel(f"unsupported Metal dtype {buf.dtype}")
+    for buf in region.scratch:
+        if not _is_f32(buf.dtype):
+            raise UnsupportedKernel(f"Metal scratch must be float32, got {buf.dtype}")
+    scratch_bytes = sum(b.numel * b.dtype.itemsize for b in region.scratch)
+    max_tg = (limits or {}).get("max_threadgroup_memory_length")
+    if max_tg is not None and scratch_bytes > int(max_tg):
+        raise UnsupportedKernel(
+            f"scratchpad {scratch_bytes} bytes exceeds Metal threadgroup limit {max_tg}"
+        )
+    buffers = {b.name: b for b in (*region.buffers, *region.scratch)}
+    _check_stmts(region.body, buffers, set(), set())
+
+
+def supports_region(
+    region: Region, limits: dict[str, Any] | None = None
+) -> tuple[bool, str]:
+    try:
+        _validate(region, limits)
+    except UnsupportedKernel as exc:
+        return False, str(exc)
+    return True, ""
+
+
+@dataclass(frozen=True)
+class MetalKernelSpec:
+    source: str
+    function: str
+    work_items: int
+    groups: int
+    threads_per_threadgroup: int
+    label: str
+    scratch_bytes: int
+    empty: bool = False
+
+
+def _label(region: Region) -> str:
+    dims = (
+        "_".join(str(d) for d in region.buffers[0].shape)
+        if region.buffers
+        else "scalar"
+    )
+    return f"region.{region.name}[{dims}]"
+
+
+def lower_region(
+    region: Region, device_limits: dict[str, Any] | None = None
+) -> MetalKernelSpec:
+    _validate(region, device_limits)
+    emitter = _Emitter(region, device_limits)
+    mapped, leaf = _leading_axes(region)
+    special_matmul = False
+    matmul: Matmul | None = None
+    if len(leaf) == 1 and isinstance(leaf[0], Matmul):
+        matmul = leaf[0]
+        special_matmul = True
+
+    params: list[str] = []
+    for index, buf in enumerate(region.buffers):
+        params.append(
+            f"device {_msl_type(buf.dtype)}* {emitter.buffer_ids[buf.name]} [[buffer({index})]]"
+        )
+    params.append("uint mu_tid [[thread_position_in_grid]]")
+    lines = [
+        "#include <metal_stdlib>",
+        "using namespace metal;",
+        f"kernel void mu_kernel({', '.join(params)}) {{",
+    ]
+    for buf in region.scratch:
+        lines.append(
+            f"  threadgroup float {emitter.scratch_ids[buf.name]}[{int(buf.numel)}];"
+        )
+
+    if special_matmul and matmul is not None:
+        work_items = 1
+        for ax in mapped:
+            work_items *= int(ax.extent)
+        work_items *= matmul.m * matmul.n
+        lines.append("  uint mu_tid_v = mu_tid;")
+        lines.append(f"  if (mu_tid_v >= {work_items}u) return;")
+        lines.append("  int mu_rem = (int)mu_tid_v;")
+        lines.append(f"  int mu_mm_col = mu_rem % {matmul.n}; mu_rem /= {matmul.n};")
+        lines.append(f"  int mu_mm_row = mu_rem % {matmul.m}; mu_rem /= {matmul.m};")
+        axes: dict[str, str] = {}
+        for ax in mapped:
+            av = emitter.fresh("i", ax.name)
+            lines.append(
+                f"  int {av} = mu_rem % {int(ax.extent)}; mu_rem /= {int(ax.extent)};"
+            )
+            axes[ax.name] = av
+        axes[MM_ROW_AXIS] = "mu_mm_row"
+        axes[MM_COL_AXIS] = "mu_mm_col"
+        emitter.matmul_stmt(
+            matmul,
+            lines,
+            "  ",
+            axes,
+            {},
+            row_expr="mu_mm_row",
+            col_expr="mu_mm_col",
+        )
+    else:
+        work_items = 1
+        for ax in mapped:
+            work_items *= int(ax.extent)
+        lines.append("  uint mu_tid_v = mu_tid;")
+        lines.append(f"  if (mu_tid_v >= {work_items}u) return;")
+        axes = {}
+        if mapped:
+            lines.append("  int mu_rem = (int)mu_tid_v;")
+            for ax in reversed(mapped):
+                av = emitter.fresh("i", ax.name)
+                lines.append(
+                    f"  int {av} = mu_rem % {int(ax.extent)}; mu_rem /= {int(ax.extent)};"
+                )
+                axes[ax.name] = av
+        refs: dict[str, str] = {}
+        for stmt in leaf:
+            emitter.stmt(stmt, lines, "  ", axes, refs)
+
+    lines.append("}")
+    if region.scratch:
+        threads = 1
+        groups = max(1, work_items)
+    else:
+        threads = 64 if work_items >= 64 else max(1, work_items)
+        groups = max(1, (work_items + threads - 1) // threads)
+    return MetalKernelSpec(
+        source="\n".join(lines) + "\n",
+        function="mu_kernel",
+        work_items=work_items,
+        groups=groups,
+        threads_per_threadgroup=threads,
+        label=_label(region),
+        scratch_bytes=emitter.scratch_bytes,
+        empty=not region.body,
+    )

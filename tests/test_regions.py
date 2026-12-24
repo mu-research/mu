@@ -6,6 +6,7 @@ scheduler and backward seam apply to structurally matched candidates.
 
 import pytest
 
+from mu.device.metal import has_metal
 from mu.regions import (
     AttentionRegion,
     LayerNormRegion,
@@ -93,7 +94,7 @@ def test_policy_selects_legal_long_attention_on_cpu():
     assert should_fuse_region(_desc(seq=300), single_consumer=True, keep=False) is False
     assert (
         should_fuse_region(legal, single_consumer=True, keep=False, backend="metal")
-        is False
+        is has_metal()
     )
 
 
@@ -116,7 +117,7 @@ def test_layernorm_policy_selects_large_float32():
     assert should_fuse_region(big, single_consumer=True, keep=True) is False
     assert (
         should_fuse_region(big, single_consumer=True, keep=False, backend="metal")
-        is False
+        is has_metal()
     )
     with pytest.raises(ValueError, match="rows"):
         LayerNormRegion(0, 4)

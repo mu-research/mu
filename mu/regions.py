@@ -165,17 +165,28 @@ def should_fuse_region(
     single_consumer: bool,
     keep: bool,
     backend: str = "c",
+    backward: bool = False,
 ) -> bool:
     """One policy seam for selecting the fused region.
 
     Legality plus the measured crossover thresholds and tile divisibility.
-    Attention's threshold is the tile minimum after the 3.5a-1 region matmul
-    schedule (the region wins time/memory at every tile-aligned measured
-    size); LayerNorm requires both wide columns and enough elements. Below a
-    threshold the composed path is selected. No caller compares shapes itself.
+    Backend capability is delegated to descriptor-level
+    `backend.supports_region_desc(desc)`; the policy thresholds stay here.
     """
+    from mu.backends import get_backend
+
+    backend_obj = get_backend(backend) if isinstance(backend, str) else backend
+    supported, _reason = backend_obj.supports_region_desc(desc)
+    if not supported:
+        return False
+    if backward:
+        can_backward = getattr(backend_obj, "supports_backward_region_desc", None)
+        if can_backward is not None:
+            ok, _why = can_backward(desc)
+            if not ok:
+                return False
     if isinstance(desc, LayerNormRegion):
-        if backend != "c" or not single_consumer or keep:
+        if not single_consumer or keep:
             return False
         if desc.dtype not in SUPPORTED_DTYPES:
             return False
@@ -184,8 +195,6 @@ def should_fuse_region(
             and desc.rows * desc.cols >= LAYERNORM_MIN_ELEMS
         )
     if not attention_legal(desc, single_consumer=single_consumer, keep=keep):
-        return False
-    if backend != "c":
         return False
     if desc.seq < ATTENTION_MIN_SEQ:
         return False

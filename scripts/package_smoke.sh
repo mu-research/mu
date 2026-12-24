@@ -16,6 +16,7 @@ import zipfile
 names = set(zipfile.ZipFile(sys.argv[1]).namelist())
 assert "mu/__init__.py" in names, "wheel is missing mu/__init__.py"
 assert "mu/py.typed" in names, "wheel is missing mu/py.typed"
+assert "mu/backends/metal/runtime.mm" in names, "wheel is missing Metal runtime source"
 for forbidden in ("tests/", "bench/", "docs/", "docs/notes/"):
     assert not any(name.startswith(forbidden) for name in names), (
         f"wheel unexpectedly contains {forbidden}"

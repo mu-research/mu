@@ -12,8 +12,12 @@ deciding whether to use it.
 
 ## Hardware and platform
 
-- CPU only. No GPU, Metal, or CUDA backend yet; the device seam exists so one
-  can be added, but none is implemented.
+- CPU (`backend="c"`) is the default and complete training path. An experimental
+  Apple Silicon Metal spike (`backend="metal"`) implements static `float32`
+  forward elementwise/reduction/matmul/PAD/copy regions, fused LayerNorm and
+  Attention forward, multi-output Attention backward, tracing, and captured
+  `Program` replay. Symbolic shapes and quantization are deferred. No CUDA
+  backend.
 - macOS and Linux only. Windows is not supported.
 - A system C compiler (`cc`, `gcc`, or `clang`) is required at run time.
 - Matmul, elementwise, and reduction threading (`MU_THREADS`,
