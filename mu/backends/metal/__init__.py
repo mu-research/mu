@@ -12,7 +12,7 @@ from mu.storage import Buffer
 
 from .lower import lower_region
 from .lower import supports_region as _lower_supports_region
-from .runtime import CompiledMetalRegion
+from .runtime import CompiledMetalRegion, MetalProgram
 
 __all__ = ["MetalBackend"]
 
@@ -71,9 +71,7 @@ class MetalBackend:
 
     def supports_region_desc(self, desc: Any) -> tuple[bool, str]:
         kind = type(desc).__name__
-        if kind == "AttentionRegion":
-            return False, "Metal Attention forward is deferred to Step 1b"
-        if kind != "LayerNormRegion":
+        if kind not in ("AttentionRegion", "LayerNormRegion"):
             return False, f"unsupported region descriptor {kind}"
         if getattr(desc, "dtype", None) != "float32":
             return False, f"Metal supports float32 only, got {desc.dtype}"
@@ -82,11 +80,25 @@ class MetalBackend:
                 False,
                 f"Metal supports float32 accumulation only, got {desc.acc_dtype}",
             )
+        if kind == "AttentionRegion":
+            if getattr(desc, "stat_dtype", None) != "float32":
+                return (
+                    False,
+                    f"Metal Attention requires float32 stats, got {desc.stat_dtype}",
+                )
+            mask = getattr(desc, "mask", None)
+            if getattr(mask, "kind", None) not in ("none", "additive", "causal"):
+                return False, "unsupported Metal Attention mask"
         try:
             self._ensure_runtime()
         except UnsupportedKernel as exc:
             return False, str(exc)
         return True, ""
+
+    def supports_backward_region_desc(self, desc: Any) -> tuple[bool, str]:
+        if type(desc).__name__ == "AttentionRegion":
+            return False, "Metal fused Attention backward is deferred to Step 1c"
+        return False, f"unsupported backward region descriptor {type(desc).__name__}"
 
     def supports_region(self, region: Region) -> tuple[bool, str]:
         try:
@@ -157,7 +169,8 @@ class MetalBackend:
         self.pool_bytes = 0
 
     def create_program(self, calls, slots, input_slots):
-        raise UnsupportedKernel("Metal Program replay is deferred to Step 1b")
+        self._ensure_runtime()
+        return MetalProgram(self, calls, slots, input_slots)
 
     def sync(self) -> None:
         # Step 1a waits synchronously after every Metal dispatch.

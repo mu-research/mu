@@ -14,7 +14,6 @@ normal path.
 from dataclasses import dataclass
 
 from mu.stitch import Op
-from mu.storage import Buffer
 
 
 @dataclass(frozen=True)
@@ -31,9 +30,16 @@ class Call:
 class Program:
     """A replayable sequence of compiled calls over a `SlotPlan`."""
 
-    __slots__ = ("calls", "plan", "input_slots", "output_slots", "key", "_workspace")
+    __slots__ = (
+        "calls",
+        "plan",
+        "input_slots",
+        "output_slots",
+        "key",
+        "runner",
+    )
 
-    def __init__(self, calls, plan, stitch):
+    def __init__(self, calls, plan, stitch, runner=None):
         self.calls = tuple(calls)
         self.plan = plan
         self.input_slots = {
@@ -46,7 +52,7 @@ class Program:
                 (call.out_slot, call.in_slots, call.out_dtype) for call in self.calls
             ),
         )
-        self._workspace = None
+        self.runner = runner
 
     def replay(self, bindings):
         """Run the program; `bindings` maps external slot -> Buffer."""
@@ -55,29 +61,17 @@ class Program:
             raise ValueError(
                 f"program is missing input bindings for slots {sorted(missing)}"
             )
-        if self._workspace is None:
-            self._workspace = {
-                index: bytearray(spec.nbytes)
-                for index, spec in enumerate(self.plan.slots)
-            }
-        workspace = self._workspace
-        for call in self.calls:
-            ins = []
-            for slot, dtype in zip(call.in_slots, call.in_dtypes):
-                bound = bindings.get(slot)
-                ins.append(
-                    bound if bound is not None else Buffer.wrap(workspace[slot], dtype)
-                )
-            out = Buffer.wrap(workspace[call.out_slot], call.out_dtype)
-            call.artifact.run_into(out, ins)
+        if self.runner is None:
+            raise RuntimeError("program has no backend runner")
+        self.runner.replay(bindings)
         return self
 
     def value(self, node):
         """Buffer holding `node`'s value after a replay (views resolve)."""
-        if self._workspace is None:
-            raise RuntimeError("program has not been replayed yet")
+        if self.runner is None:
+            raise RuntimeError("program has no backend runner")
         slot = self.plan.slot_of(node)
-        return Buffer.wrap(self._workspace[slot], node.dtype)
+        return self.runner.value(slot, node.dtype)
 
 
 __all__ = ["Call", "Program"]

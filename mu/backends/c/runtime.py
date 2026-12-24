@@ -163,3 +163,34 @@ def compile_region(
     """Compile one region IR program into a `CompiledRegion` runner."""
     lib = compile_source(lower_region(region, matmul_schedule=matmul_schedule))
     return CompiledRegion(region, lib, allocator=allocator)
+
+
+class CProgramRunner:
+    """Synchronous CPU workspace runner for captured `Program` calls."""
+
+    def __init__(self, calls, slots):
+        self.calls = tuple(calls)
+        self.slots = slots
+        self._workspace = None
+
+    def replay(self, bindings):
+        if self._workspace is None:
+            self._workspace = {
+                index: bytearray(spec.nbytes)
+                for index, spec in enumerate(self.slots.slots)
+            }
+        workspace = self._workspace
+        for call in self.calls:
+            ins = []
+            for slot, dtype in zip(call.in_slots, call.in_dtypes):
+                bound = bindings.get(slot)
+                ins.append(
+                    bound if bound is not None else Buffer.wrap(workspace[slot], dtype)
+                )
+            out = Buffer.wrap(workspace[call.out_slot], call.out_dtype)
+            call.artifact.run_into(out, ins)
+
+    def value(self, slot, dtype):
+        if self._workspace is None:
+            raise RuntimeError("program has not been replayed yet")
+        return Buffer.wrap(self._workspace[slot], dtype)

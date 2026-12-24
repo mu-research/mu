@@ -165,6 +165,7 @@ def should_fuse_region(
     single_consumer: bool,
     keep: bool,
     backend: str = "c",
+    backward: bool = False,
 ) -> bool:
     """One policy seam for selecting the fused region.
 
@@ -178,6 +179,12 @@ def should_fuse_region(
     supported, _reason = backend_obj.supports_region_desc(desc)
     if not supported:
         return False
+    if backward:
+        can_backward = getattr(backend_obj, "supports_backward_region_desc", None)
+        if can_backward is not None:
+            ok, _why = can_backward(desc)
+            if not ok:
+                return False
     if isinstance(desc, LayerNormRegion):
         if not single_consumer or keep:
             return False

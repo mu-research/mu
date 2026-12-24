@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <vector>
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -421,6 +422,198 @@ static PyObject *py_run_pipeline(PyObject *, PyObject *args) {
     Py_RETURN_NONE;
 }
 
+
+struct MuSequenceCall {
+    PyObject *buffers = nullptr;
+    PyObject *offsets = nullptr;
+    void *pipeline = nullptr;
+    unsigned long long groups = 0;
+    unsigned long long threads = 0;
+    std::string label;
+    bool barrier = false;
+};
+
+static void release_call_refs(std::vector<MuSequenceCall> &calls) {
+    for (auto &call : calls) {
+        Py_XDECREF(call.buffers);
+        Py_XDECREF(call.offsets);
+    }
+    calls.clear();
+}
+
+static PyObject *py_run_sequence(PyObject *, PyObject *args) {
+    PyObject *calls_obj = nullptr;
+    if (!PyArg_ParseTuple(args, "O", &calls_obj)) {
+        return nullptr;
+    }
+    PyObject *calls_seq = PySequence_Fast(calls_obj, "calls must be a sequence");
+    if (calls_seq == nullptr) {
+        return nullptr;
+    }
+    std::vector<MuSequenceCall> calls;
+    Py_ssize_t ncalls = PySequence_Fast_GET_SIZE(calls_seq);
+    calls.reserve((size_t)ncalls);
+    for (Py_ssize_t ci = 0; ci < ncalls; ++ci) {
+        PyObject *item = PySequence_Fast_GET_ITEM(calls_seq, ci);
+        PyObject *fields = PySequence_Fast(item, "call must be a sequence");
+        if (fields == nullptr) {
+            release_call_refs(calls);
+            Py_DECREF(calls_seq);
+            return nullptr;
+        }
+        if (PySequence_Fast_GET_SIZE(fields) != 7) {
+            Py_DECREF(fields);
+            release_call_refs(calls);
+            Py_DECREF(calls_seq);
+            PyErr_SetString(PyExc_ValueError, "call needs 7 fields");
+            return nullptr;
+        }
+        MuSequenceCall call;
+        PyObject *pipeline_obj = PySequence_Fast_GET_ITEM(fields, 0);
+        PyObject *buffers_obj = PySequence_Fast_GET_ITEM(fields, 1);
+        PyObject *offsets_obj = PySequence_Fast_GET_ITEM(fields, 2);
+        PyObject *groups_obj = PySequence_Fast_GET_ITEM(fields, 3);
+        PyObject *threads_obj = PySequence_Fast_GET_ITEM(fields, 4);
+        PyObject *label_obj = PySequence_Fast_GET_ITEM(fields, 5);
+        PyObject *barrier_obj = PySequence_Fast_GET_ITEM(fields, 6);
+        call.pipeline = PyCapsule_GetPointer(pipeline_obj, "mu.metal.pipeline");
+        if (call.pipeline == nullptr) {
+            Py_DECREF(fields);
+            release_call_refs(calls);
+            Py_DECREF(calls_seq);
+            return nullptr;
+        }
+        call.buffers = PySequence_Fast(buffers_obj, "buffers must be a sequence");
+        if (call.buffers == nullptr) {
+            Py_DECREF(fields);
+            release_call_refs(calls);
+            Py_DECREF(calls_seq);
+            return nullptr;
+        }
+        call.offsets = PySequence_Fast(offsets_obj, "offsets must be a sequence");
+        if (call.offsets == nullptr) {
+            Py_DECREF(fields);
+            release_call_refs(calls);
+            Py_DECREF(calls_seq);
+            return nullptr;
+        }
+        Py_ssize_t nbuffers = PySequence_Fast_GET_SIZE(call.buffers);
+        if (PySequence_Fast_GET_SIZE(call.offsets) != nbuffers || nbuffers > 31) {
+            Py_DECREF(fields);
+            release_call_refs(calls);
+            Py_DECREF(calls_seq);
+            PyErr_SetString(PyExc_ValueError, "invalid buffer/offset bindings");
+            return nullptr;
+        }
+        for (Py_ssize_t bi = 0; bi < nbuffers; ++bi) {
+            PyObject *obj = PySequence_Fast_GET_ITEM(call.buffers, bi);
+            if (!PyObject_TypeCheck(
+                    obj, reinterpret_cast<PyTypeObject *>(MetalBufferOwnerTypeObj)) ||
+                reinterpret_cast<MetalBufferOwner *>(obj)->buffer == nullptr) {
+                Py_DECREF(fields);
+                release_call_refs(calls);
+                Py_DECREF(calls_seq);
+                PyErr_SetString(PyExc_TypeError, "invalid Metal buffer binding");
+                return nullptr;
+            }
+            long long offset = PyLong_AsLongLong(PySequence_Fast_GET_ITEM(call.offsets, bi));
+            if ((offset == -1 && PyErr_Occurred()) || offset < 0) {
+                Py_DECREF(fields);
+                release_call_refs(calls);
+                Py_DECREF(calls_seq);
+                if (!PyErr_Occurred()) {
+                    PyErr_SetString(PyExc_ValueError, "negative buffer offset");
+                }
+                return nullptr;
+            }
+        }
+        call.groups = PyLong_AsUnsignedLongLong(groups_obj);
+        if (PyErr_Occurred()) {
+            Py_DECREF(fields);
+            release_call_refs(calls);
+            Py_DECREF(calls_seq);
+            return nullptr;
+        }
+        call.threads = PyLong_AsUnsignedLongLong(threads_obj);
+        if (PyErr_Occurred() || call.groups == 0 || call.threads == 0) {
+            Py_DECREF(fields);
+            release_call_refs(calls);
+            Py_DECREF(calls_seq);
+            if (!PyErr_Occurred()) {
+                PyErr_SetString(PyExc_ValueError, "groups/threads must be positive");
+            }
+            return nullptr;
+        }
+        const char *label = PyUnicode_AsUTF8(label_obj);
+        if (label == nullptr) {
+            Py_DECREF(fields);
+            release_call_refs(calls);
+            Py_DECREF(calls_seq);
+            return nullptr;
+        }
+        call.label = label;
+        call.barrier = PyObject_IsTrue(barrier_obj) == 1;
+        if (PyErr_Occurred()) {
+            Py_DECREF(fields);
+            release_call_refs(calls);
+            Py_DECREF(calls_seq);
+            return nullptr;
+        }
+        Py_DECREF(fields);
+        calls.push_back(std::move(call));
+    }
+    Py_DECREF(calls_seq);
+    if (calls.empty()) {
+        Py_RETURN_NONE;
+    }
+    @autoreleasepool {
+        id<MTLCommandQueue> queue = mu_queue();
+        if (queue == nil) {
+            release_call_refs(calls);
+            PyErr_SetString(PyExc_RuntimeError, "no Metal command queue available");
+            return nullptr;
+        }
+        id<MTLCommandBuffer> cmd_buf = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> encoder = [cmd_buf computeCommandEncoder];
+        if (cmd_buf == nil || encoder == nil) {
+            release_call_refs(calls);
+            PyErr_SetString(PyExc_RuntimeError, "failed to create Metal command encoder");
+            return nullptr;
+        }
+        [encoder setLabel:@"mu.program"];
+        for (size_t ci = 0; ci < calls.size(); ++ci) {
+            auto &call = calls[ci];
+            if (ci > 0 && call.barrier) {
+                [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            }
+            [encoder setComputePipelineState:(__bridge id<MTLComputePipelineState>)call.pipeline];
+            Py_ssize_t nbuffers = PySequence_Fast_GET_SIZE(call.buffers);
+            for (Py_ssize_t bi = 0; bi < nbuffers; ++bi) {
+                PyObject *obj = PySequence_Fast_GET_ITEM(call.buffers, bi);
+                auto *owner = reinterpret_cast<MetalBufferOwner *>(obj);
+                PyObject *off_obj = PySequence_Fast_GET_ITEM(call.offsets, bi);
+                long long offset = PyLong_AsLongLong(off_obj);
+                id<MTLBuffer> buf = (__bridge id<MTLBuffer>)owner->buffer;
+                [encoder setBuffer:buf offset:(NSUInteger)offset atIndex:(NSUInteger)bi];
+            }
+            [encoder dispatchThreadgroups:MTLSizeMake(call.groups, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(call.threads, 1, 1)];
+        }
+        [encoder endEncoding];
+        [cmd_buf commit];
+        [cmd_buf waitUntilCompleted];
+        if (cmd_buf.status == MTLCommandBufferStatusError) {
+            NSString *desc = cmd_buf.error != nil ? [cmd_buf.error localizedDescription]
+                                                  : @"unknown Metal command buffer error";
+            release_call_refs(calls);
+            PyErr_Format(PyExc_RuntimeError, "Metal command buffer failed: %s", [desc UTF8String]);
+            return nullptr;
+        }
+    }
+    release_call_refs(calls);
+    Py_RETURN_NONE;
+}
+
 static PyMethodDef module_methods[] = {
     {"available", py_available, METH_NOARGS, "True when a Metal device is available."},
     {"device_info", py_device_info, METH_NOARGS, "Query Metal device limits."},
@@ -429,6 +622,8 @@ static PyMethodDef module_methods[] = {
      "Compile MSL source and a named kernel into a pipeline capsule."},
     {"run_pipeline", py_run_pipeline, METH_VARARGS,
      "Submit one compute dispatch and wait for completion."},
+    {"run_sequence", py_run_sequence, METH_VARARGS,
+     "Submit ordered dispatches in one command buffer and wait once."},
     {nullptr, nullptr, 0, nullptr},
 };
 

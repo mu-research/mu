@@ -28,6 +28,11 @@ class CBackend:
             return True, ""
         return False, f"unsupported region descriptor {name}"
 
+    def supports_backward_region_desc(self, desc) -> tuple[bool, str]:
+        if type(desc).__name__ == "AttentionRegion":
+            return True, ""
+        return False, f"unsupported backward region descriptor {type(desc).__name__}"
+
     def supports_region(self, region) -> tuple[bool, str]:
         return True, ""
 
@@ -60,7 +65,7 @@ class CBackend:
         return out
 
     def create_program(self, calls, slots, input_slots):
-        raise NotImplementedError("C program runner is constructed by Executor.capture")
+        return runtime.CProgramRunner(calls, slots)
 
     def plan_region(self, region):
         return runtime.plan_region(region)

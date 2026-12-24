@@ -8,6 +8,7 @@ from typing import Any
 from mu.region_ir import For as RegionFor
 from mu.region_ir import Matmul as RegionMatmul
 from mu.region_ir import Reduce as RegionReduce
+from mu.dtype import dtypes
 from mu.region_ir import UnsupportedKernel
 from mu.storage import Buffer
 
@@ -147,3 +148,110 @@ class CompiledMetalRegion:
         self._launch([temp], buffers)
         out_buffer.data[:] = temp.data[:]
         return out_buffer
+
+
+class MetalProgram:
+    """Opaque Metal runner for generic `Program` slots (Step 1b replay)."""
+
+    def __init__(self, backend, calls, slots, input_slots) -> None:
+        self.backend = backend
+        self.calls = tuple(calls)
+        self.slots = slots
+        self.input_slots = dict(input_slots)
+        self._workspace: dict[int, Buffer] | None = None
+        self._promoted: dict[int, tuple[Any, Buffer]] = {}
+
+    @property
+    def cmd_buffer_commits(self) -> int:
+        return int(self.backend.cmd_buffer_commits)
+
+    def _ensure_workspace(self) -> dict[int, Buffer]:
+        if self._workspace is not None:
+            return self._workspace
+        dtypes_by_slot: dict[int, Any] = {}
+        for call in self.calls:
+            dtypes_by_slot[call.out_slot] = call.out_dtype
+            for slot, dtype in zip(call.in_slots, call.in_dtypes):
+                dtypes_by_slot.setdefault(slot, dtype)
+        workspace = {}
+        for index, spec in enumerate(self.slots.slots):
+            dtype = dtypes_by_slot.get(index, dtypes.float32)
+            workspace[index] = self.backend.alloc_buffer(spec.nbytes, dtype)
+        self._workspace = workspace
+        return workspace
+
+    def _promoted_binding(self, slot: int, buf: Buffer) -> Buffer:
+        if buf._metal_backed:
+            return buf
+        cached = self._promoted.get(slot)
+        if cached is not None and cached[0] is buf and cached[1].nbytes == buf.nbytes:
+            return cached[1]
+        promoted = self.backend.alloc_buffer(buf.nbytes, buf.dtype)
+        if buf.nbytes:
+            promoted.data[:] = memoryview(buf.data).cast("B")
+        self._promoted[slot] = (buf, promoted)
+        return promoted
+
+    def replay(self, bindings) -> None:
+        workspace = self._ensure_workspace()
+        resolved = {
+            slot: self._promoted_binding(slot, buf) for slot, buf in bindings.items()
+        }
+        specs = []
+        dirty: set[int] = set()
+        read: set[int] = set()
+        for call in self.calls:
+            in_bufs = []
+            for slot in call.in_slots:
+                if slot in resolved:
+                    in_bufs.append(resolved[slot])
+                elif slot in workspace:
+                    in_bufs.append(workspace[slot])
+                else:
+                    raise RuntimeError(f"unbound program input slot {slot}")
+            out_buf = workspace[call.out_slot]
+            barrier = bool(
+                (set(call.in_slots) & dirty)
+                or (call.out_slot in dirty)
+                or (call.out_slot in read)
+            )
+            artifact = call.artifact
+            promoted: list[Any] = []
+            owners: list[Any] = []
+            offsets: list[int] = []
+            owner, offset = artifact._binding(out_buf, promoted)
+            owners.append(owner)
+            offsets.append(offset)
+            for buf in in_bufs:
+                owner, offset = artifact._binding(buf, promoted)
+                owners.append(owner)
+                offsets.append(offset)
+            specs.append(
+                (
+                    artifact.pipeline,
+                    owners,
+                    offsets,
+                    artifact.spec.groups,
+                    artifact.spec.threads_per_threadgroup,
+                    artifact.spec.label,
+                    barrier,
+                )
+            )
+            dirty.add(call.out_slot)
+            read.update(call.in_slots)
+        self.backend._ensure_runtime().run_sequence(specs)
+        self.backend.cmd_buffer_commits += 1
+
+    def value(self, slot: int, dtype: Any) -> Buffer:
+        if self._workspace is None:
+            raise RuntimeError("program has not been replayed yet")
+        if slot not in self._workspace:
+            raise RuntimeError(f"program has no workspace slot {slot}")
+        buf = self._workspace[slot]
+        if buf.nbytes == 0:
+            return Buffer._from_metal_owner(None, 0, dtype)
+        if buf.nbytes % dtype.itemsize:
+            raise RuntimeError("workspace slot size is not a multiple of dtype size")
+        return Buffer._from_metal_owner(
+            buf._metal_owner, buf.nbytes, dtype, buf.byte_offset
+        )

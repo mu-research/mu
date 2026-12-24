@@ -163,6 +163,7 @@ def grad_expressions(
                 single_consumer=True,
                 keep=False,
                 backend=backend,
+                backward=True,
             ):
                 continue
             matches[match.out_node] = match

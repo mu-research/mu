@@ -204,13 +204,15 @@ class Executor:
         """
         recorder: list = []
         self._capture_recorder = recorder
+        backend_name = getattr(self.backend, "name", "c")
         try:
-            self.run_candidates(candidates, backend="c", keep=keep)
+            self.run_candidates(candidates, backend=backend_name, keep=keep)
         finally:
             self._capture_recorder = None
         if not recorder:
             raise UnsupportedKernel("graph produced no compiled calls")
-        if self.stats["launches"] != self.stats["c_launches"]:
+        accelerated = self.stats["c_launches"] + self.metal_launches
+        if self.stats["launches"] != accelerated:
             raise UnsupportedKernel("graph has interpreter groups; cannot capture")
         plan = assign_from_calls(recorder, self.stitch, keep)
         calls = [
@@ -223,7 +225,11 @@ class Executor:
             )
             for artifact, out, ins, out_dtype, in_dtypes in recorder
         ]
-        return Program(calls, plan, self.stitch)
+        input_slots = {
+            node: plan.slot_of(node) for node in plan.assignment if node.op is Op.INPUT
+        }
+        runner = self.backend.create_program(calls, plan, input_slots)
+        return Program(calls, plan, self.stitch, runner=runner)
 
     def run_candidates(
         self, candidates, backend="interp", replay=None, keep=frozenset(), session=None

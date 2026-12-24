@@ -54,6 +54,26 @@ def _is_f32(dtype: Any) -> bool:
     )
 
 
+def _is_supported_buffer_dtype(dtype: Any) -> bool:
+    return (
+        _is_f32(dtype)
+        or (
+            getattr(dtype, "kind", None) == "int" and getattr(dtype, "bits", None) == 32
+        )
+        or getattr(dtype, "kind", None) == "bool"
+    )
+
+
+def _msl_type(dtype: Any) -> str:
+    if _is_f32(dtype):
+        return "float"
+    if getattr(dtype, "kind", None) == "int" and getattr(dtype, "bits", None) == 32:
+        return "int"
+    if getattr(dtype, "kind", None) == "bool":
+        return "uchar"
+    raise UnsupportedKernel(f"unsupported Metal dtype {dtype}")
+
+
 def _ident(name: str) -> str:
     cleaned = _IDENT_RE.sub("_", name)
     if not cleaned or cleaned[0].isdigit():
@@ -61,7 +81,11 @@ def _ident(name: str) -> str:
     return cleaned
 
 
-def _f32_literal(value: float | int) -> str:
+def _literal(value: float | int, dtype: Any) -> str:
+    if getattr(dtype, "kind", None) == "bool":
+        return "1" if bool(value) else "0"
+    if getattr(dtype, "kind", None) == "int":
+        return str(int(value))
     numeric = float(value)
     if not math.isfinite(numeric):
         raise UnsupportedKernel(f"non-finite MSL literal {value!r}")
@@ -111,7 +135,7 @@ class _Emitter:
         refs: dict[str, str],
     ) -> str:
         if isinstance(value, Const):
-            return _f32_literal(value.value)
+            return _literal(value.value, value.dtype)
         if isinstance(value, Load):
             name = _buffer_ident(self.buffer_map, value.buffer.name)
             return f"{name}[{_index_expr(value.index, axes, self.buffer_map)}]"
@@ -120,15 +144,19 @@ class _Emitter:
                 raise UnsupportedKernel(f"ref {value.name!r} is not in scope")
             return refs[value.name]
         if isinstance(value, Elem):
+            if value.op is Op.EQ:
+                left = self.expr(value.args[0], axes, refs)
+                right = self.expr(value.args[1], axes, refs)
+                return f"(({left}) == ({right}))"
             if value.op in UNARY_ELEM_OPS:
                 arg = self.expr(value.args[0], axes, refs)
                 fn = _FUNCS[value.op]
-                return f"((float)({fn}({arg})))"
+                return f"((float)({fn}((float)({arg}))))"
             if value.op not in _INFIX:
                 raise UnsupportedKernel(f"unsupported Metal elementwise op {value.op}")
             left = self.expr(value.args[0], axes, refs)
             right = self.expr(value.args[1], axes, refs)
-            return f"((float)(({left}) {_INFIX[value.op]} ({right})))"
+            return f"((float)(((float)({left})) {_INFIX[value.op]} ((float)({right}))))"
         raise UnsupportedKernel(f"unsupported Metal expression {type(value).__name__}")
 
     def stmt(
@@ -185,7 +213,9 @@ class _Emitter:
             bname = _buffer_ident(self.buffer_map, stmt.buffer.name)
             idx = _index_expr(stmt.index, axes, self.buffer_map)
             value = self.expr(stmt.value, axes, refs)
-            lines.append(f"{pad}{bname}[{idx}] = (float)({value});")
+            lines.append(
+                f"{pad}{bname}[{idx}] = ({_msl_type(stmt.buffer.dtype)})({value});"
+            )
             return
         if isinstance(stmt, Matmul):
             self.matmul_stmt(stmt, lines, pad, axes, refs)
@@ -277,16 +307,14 @@ def _check_value(
     refs: set[str],
 ) -> None:
     if isinstance(value, Const):
-        if not _is_f32(value.dtype):
-            raise UnsupportedKernel(f"Metal supports float32 only, got {value.dtype}")
+        if not _is_supported_buffer_dtype(value.dtype):
+            raise UnsupportedKernel(f"unsupported Metal dtype {value.dtype}")
         return
     if isinstance(value, Load):
         if value.buffer.name not in buffers:
             raise UnsupportedKernel(f"undeclared region buffer {value.buffer.name!r}")
-        if not _is_f32(value.buffer.dtype):
-            raise UnsupportedKernel(
-                f"Metal supports float32 only, got {value.buffer.dtype}"
-            )
+        if not _is_supported_buffer_dtype(value.buffer.dtype):
+            raise UnsupportedKernel(f"unsupported Metal dtype {value.buffer.dtype}")
         for axis, _stride in value.index.terms:
             if axis not in axes:
                 raise UnsupportedKernel(f"index axis {axis!r} is not in scope")
@@ -296,10 +324,16 @@ def _check_value(
             raise UnsupportedKernel(f"ref {value.name!r} is not in scope")
         return
     if isinstance(value, Elem):
-        if not _is_f32(value.dtype):
-            raise UnsupportedKernel(f"Metal supports float32 only, got {value.dtype}")
         if value.op is Op.EQ:
-            raise UnsupportedKernel("Metal elementwise EQ is not supported")
+            if getattr(value.dtype, "kind", None) != "bool":
+                raise UnsupportedKernel("Metal EQ must have bool dtype")
+            for arg in value.args:
+                _check_value(arg, buffers, axes, refs)
+            return
+        if not _is_f32(value.dtype):
+            raise UnsupportedKernel(
+                f"Metal supports float32 arithmetic only, got {value.dtype}"
+            )
         if value.op not in UNARY_ELEM_OPS and value.op not in _INFIX:
             raise UnsupportedKernel(f"unsupported Metal elementwise op {value.op}")
         for arg in value.args:
@@ -361,8 +395,8 @@ def _check_stmts(
             if not _is_f32(stmt.c.dtype):
                 raise UnsupportedKernel("Metal matmul must be float32")
             if stmt.a_expr is not None:
-                if not _is_f32(stmt.a.dtype):
-                    raise UnsupportedKernel("Metal matmul operand must be float32")
+                if not _is_supported_buffer_dtype(stmt.a.dtype):
+                    raise UnsupportedKernel("unsupported Metal matmul operand")
                 if stmt.b_expr is not None:
                     raise UnsupportedKernel("both matmul operands have prologues")
                 if stmt.b.name not in buffers:
@@ -408,9 +442,15 @@ def _check_stmts(
 def _validate(region: Region, limits: dict[str, Any] | None) -> None:
     if region.n_outputs != 1:
         raise UnsupportedKernel("multi-output regions are deferred to Step 1c")
-    for buf in (*region.buffers, *region.scratch):
+    for buf in region.buffers[: region.n_outputs]:
         if not _is_f32(buf.dtype):
-            raise UnsupportedKernel(f"Metal supports float32 only, got {buf.dtype}")
+            raise UnsupportedKernel(f"Metal outputs must be float32, got {buf.dtype}")
+    for buf in region.buffers[region.n_outputs :]:
+        if not _is_supported_buffer_dtype(buf.dtype):
+            raise UnsupportedKernel(f"unsupported Metal dtype {buf.dtype}")
+    for buf in region.scratch:
+        if not _is_f32(buf.dtype):
+            raise UnsupportedKernel(f"Metal scratch must be float32, got {buf.dtype}")
     scratch_bytes = sum(b.numel * b.dtype.itemsize for b in region.scratch)
     max_tg = (limits or {}).get("max_threadgroup_memory_length")
     if max_tg is not None and scratch_bytes > int(max_tg):
@@ -467,7 +507,7 @@ def lower_region(
     params: list[str] = []
     for index, buf in enumerate(region.buffers):
         params.append(
-            f"device float* {emitter.buffer_ids[buf.name]} [[buffer({index})]]"
+            f"device {_msl_type(buf.dtype)}* {emitter.buffer_ids[buf.name]} [[buffer({index})]]"
         )
     params.append("uint mu_tid [[thread_position_in_grid]]")
     lines = [

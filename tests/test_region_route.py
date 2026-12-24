@@ -446,9 +446,14 @@ def test_scheduler_selects_region_by_backend():
         getattr(g, "region", None) is not None
         for g in Scheduler(stitch, backend="c").schedule()
     )
-    assert not any(
-        getattr(g, "region", None) is not None
-        for g in Scheduler(stitch, backend="metal").schedule()
+    from mu.device.metal import has_metal
+
+    assert (
+        any(
+            getattr(g, "region", None) is not None
+            for g in Scheduler(stitch, backend="metal").schedule()
+        )
+        is has_metal()
     )
 
 

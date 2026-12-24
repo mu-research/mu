@@ -88,12 +88,13 @@ Single-file layers stay flat (`dim.py`, `dtype.py`, `storage.py`, `stitch.py`,
   matmul schedules and threading), `runtime` (`CompiledRegion`,
   `plan_region`/`compile_region`, bundling, compile/load/allocate/launch), and
   `backend` (`CBackend`).
-- **`mu/backends/metal/`** — experimental Apple Silicon Metal Step 1a spike:
+- **`mu/backends/metal/`** — experimental Apple Silicon Metal spike:
   `runtime.mm` (Objective-C++ CPython extension with shared-memory
-  `MetalBufferOwner` and synchronous command-buffer execution), `lower.py`
-  (single `Region` -> MSL lowering entry), `runtime.py` (`CompiledMetalRegion`),
-  and `MetalBackend` (`backend="metal"` for static `float32` forward work,
-  including fused LayerNorm forward). `backend="c"` remains the default.
+  `MetalBufferOwner`, synchronous dispatch, and single-command-buffer sequence
+  replay), `lower.py` (single `Region` -> MSL lowering entry), `runtime.py`
+  (`CompiledMetalRegion` and `MetalProgram`), and `MetalBackend`
+  (`backend="metal"` for static `float32` forward work, including fused
+  LayerNorm and Attention forward). `backend="c"` remains the default.
 - **`mu/device/`** — the device seam (`CpuAllocator`, `CpuCompiler`,
   `CpuDevice`, and lazy `metal.py` discovery/extension compiler). Backends lower
   code; the device compiles, loads, and allocates.

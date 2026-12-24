@@ -94,7 +94,7 @@ def test_policy_selects_legal_long_attention_on_cpu():
     assert should_fuse_region(_desc(seq=300), single_consumer=True, keep=False) is False
     assert (
         should_fuse_region(legal, single_consumer=True, keep=False, backend="metal")
-        is False
+        is has_metal()
     )
 
 

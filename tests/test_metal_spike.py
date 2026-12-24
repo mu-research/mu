@@ -12,6 +12,7 @@ import pytest
 
 from mu import Tensor
 from mu.backends.metal import MetalBackend
+from mu.backends.metal.runtime import MetalProgram
 from mu.backends.metal.lower import supports_region
 from mu.dtype import dtypes
 from mu.executor.interpreter import Executor
@@ -50,7 +51,7 @@ def _run(t: Tensor, backend: str = "metal"):
 
 def _to_np(handle_or_buf, shape):
     if hasattr(handle_or_buf, "buffer"):
-        data = handle_or_buf.buffer.to_list()
+        data = handle_or_buf.data
     else:
         data = handle_or_buf.to_list()
     return np.asarray(data, dtype=np.float64).reshape(shape)
@@ -315,3 +316,226 @@ def test_metal_g5_fused_layernorm_forward(monkeypatch):
         atol=1e-4,
     )
     assert ex.metal_launches == 1 and ex.metal_fallbacks == 0 and ex.interp_nodes == 0
+
+
+def test_metal_g6_fused_attention_and_transformerlm_forward(monkeypatch):
+    from mu.nn import TransformerLM
+    from mu.region_match import AttentionMatch
+    import mu.regions as regions
+
+    # Standalone core attention graph with additive causal mask.
+    rng = np.random.default_rng(61)
+    b, h, s, d = 2, 4, 64, 32
+    q_np = rng.standard_normal((b, h, s, d)).astype(np.float32)
+    k_np = rng.standard_normal((b, h, s, d)).astype(np.float32)
+    v_np = rng.standard_normal((b, h, s, d)).astype(np.float32)
+    mask_np = np.triu(np.full((s, s), -np.inf, dtype=np.float32), 1)
+    q, k, v, mask = [Tensor(arr.tolist()) for arr in (q_np, k_np, v_np, mask_np)]
+    scale = float(1.0 / np.sqrt(d))
+    t = ((q * scale).matmul(k.permute(0, 1, 3, 2)) + mask).softmax(dim=3).matmul(v)
+    st = Stitch(t.node)
+    groups = Scheduler(st, backend="metal").schedule()
+    att_matches = [
+        g.region
+        for g in groups
+        if isinstance(getattr(g, "region", None), AttentionMatch)
+    ]
+    assert len(att_matches) == 1
+    ex = Executor(st, backend="metal")
+    out = ex.run_candidates(groups, backend="metal")
+    ref = Executor(Stitch(t.node)).run()
+    got = _to_np(out, t.shape)
+    want = np.asarray(ref.data, dtype=np.float64).reshape(t.shape)
+    assert np.allclose(got, want, rtol=1e-4, atol=1e-4)
+    assert ex.metal_launches == 1 and ex.metal_fallbacks == 0 and ex.interp_nodes == 0
+    assert ex.staging_copies == 0
+
+    emitted = np.asarray(
+        (
+            (q_np.astype(np.float64) * scale)
+            @ k_np.astype(np.float64).transpose(0, 1, 3, 2)
+        )
+        + mask_np.astype(np.float64),
+        dtype=np.float64,
+    )
+    emitted = emitted - emitted.max(axis=-1, keepdims=True)
+    probs = np.exp(emitted)
+    probs = probs / probs.sum(axis=-1, keepdims=True)
+    want_attn = probs @ v_np.astype(np.float64)
+    assert np.allclose(got, want_attn, rtol=1e-4, atol=1e-4)
+
+    score_bytes = b * h * s * s * 4
+    qkvo_bytes = b * h * s * d * 4
+    assert score_bytes == 131072 and qkvo_bytes == 65536
+    prog = Executor(st, backend="metal").capture(groups)
+    assert max(slot.nbytes for slot in prog.plan.slots) < score_bytes
+    original_policy = regions.should_fuse_region
+    regions.should_fuse_region = lambda *a, **k: False  # type: ignore[assignment]
+    try:
+        composed = Executor(st, backend="c")
+        composed.run_candidates(Scheduler(st, backend="c").schedule(), backend="c")
+    finally:
+        regions.should_fuse_region = original_policy  # type: ignore[assignment]
+    assert ex.peak_live_bytes <= composed.peak_live_bytes - score_bytes
+
+    # tiny-lm TransformerLM forward with forced LayerNorm fusion so every op is
+    # inside a supported Metal region (the default D=32 shape is below the
+    # LayerNorm policy threshold and would fall back on composed reductions).
+    monkeypatch.setattr(regions, "LAYERNORM_MIN_ELEMS", 0)
+    monkeypatch.setattr(regions, "LAYERNORM_MIN_COLS", 1)
+    import random
+
+    random.seed(0)
+    model = TransformerLM(64, 32, 4, 64, 2, 32)
+    ids = Tensor([[(i + j) % 64 for j in range(32)] for i in range(4)])
+    logits = model(ids)
+    st2 = Stitch(logits.node)
+    groups2 = Scheduler(st2, backend="metal").schedule()
+    assert (
+        sum(isinstance(getattr(g, "region", None), AttentionMatch) for g in groups2)
+        == 2
+    )
+    ex2 = Executor(st2, backend="metal")
+    out2 = ex2.run_candidates(groups2, backend="metal")
+    cpu2 = Executor(st2, backend="c")
+    out2_c = cpu2.run_candidates(Scheduler(st2, backend="c").schedule(), backend="c")
+    got2 = _to_np(out2, logits.shape)
+    want2 = np.asarray(out2_c.data, dtype=np.float64).reshape(logits.shape)
+    assert np.allclose(got2, want2, rtol=1e-4, atol=1e-4)
+    assert ex2.metal_fallbacks == 0 and ex2.interp_nodes == 0
+    assert ex2.staging_copies == 0
+
+
+def test_metal_g7_trace_parity_and_selective_defusion():
+    from mu import trace
+    from mu.nn import TransformerLM
+    from mu.region_match import AttentionMatch
+    import random
+
+    random.seed(0)
+    model = TransformerLM(16, 8, 2, 16, 2, 32)
+    ids = Tensor([[(i + j) % 16 for j in range(32)] for i in range(1)])
+
+    with trace(
+        capture=["block0.resid_post", "block0.attn.probs"],
+        monitors={"probe": ("block*.resid_post", lambda x: (x * x).sum())},
+    ) as ctx:
+        logits = model(ids)
+        logits.realize(backend="metal")
+
+    with trace(
+        capture=["block0.resid_post", "block0.attn.probs"],
+        monitors={"probe": ("block*.resid_post", lambda x: (x * x).sum())},
+    ) as ref_ctx:
+        ref_logits = model(ids)
+        ref_logits.realize(backend="interp")
+
+    assert set(ctx.captured) == {"block0.resid_post", "block0.attn.probs"}
+    for name in ctx.captured:
+        got = np.asarray(ctx.captured[name].tolist(), dtype=np.float64)
+        want = np.asarray(ref_ctx.captured[name].tolist(), dtype=np.float64)
+        assert np.allclose(got, want, rtol=1e-4, atol=1e-4)
+    for name in ctx.monitored:
+        got = np.asarray(ctx.monitored[name].tolist(), dtype=np.float64)
+        want = np.asarray(ref_ctx.monitored[name].tolist(), dtype=np.float64)
+        assert np.allclose(got, want, rtol=1e-4, atol=1e-4)
+
+    # Tapping block0 attention probabilities de-fuses only block 0.
+    with trace(capture=["block0.attn.probs"]) as tap_ctx:
+        probe = model(ids)
+        st = Stitch(probe.node)
+        groups = Scheduler(st, backend="metal").schedule(keep=tap_ctx.keep_nodes())
+        tap_node = tap_ctx.tapped_nodes["block0.attn.probs"]
+    attentions = [
+        g.region
+        for g in groups
+        if isinstance(getattr(g, "region", None), AttentionMatch)
+    ]
+    assert len(attentions) == 1
+    assert not any(tap_node in match.nodes for match in attentions)
+
+    # Clean -> corrupt patch intervention matches the clean oracle.
+    clean_ids = Tensor([[(i + j) % 16 for j in range(32)] for i in range(1)])
+    corrupt_ids = Tensor([[(i + j + 3) % 16 for j in range(32)] for i in range(1)])
+    with trace(capture=["block0.resid_post", "logits"]) as clean_ctx:
+        clean_logits = model(clean_ids)
+        clean_logits.realize(backend="metal")
+    with trace(capture=["logits"]) as corrupt_ctx:
+        corrupt_logits = model(corrupt_ids)
+        corrupt_logits.realize(backend="metal")
+    clean_np = np.asarray(clean_ctx.captured["logits"].tolist(), dtype=np.float64)
+    corrupt_np = np.asarray(corrupt_ctx.captured["logits"].tolist(), dtype=np.float64)
+    assert not np.allclose(clean_np, corrupt_np, rtol=1e-4, atol=1e-4)
+    clean_act = clean_ctx.captured["block0.resid_post"]
+    with trace(
+        capture=["logits"], interventions={"block0.resid_post": lambda _: clean_act}
+    ) as patch_ctx:
+        patched = model(corrupt_ids)
+        patched.realize(backend="metal")
+    patched_np = np.asarray(patch_ctx.captured["logits"].tolist(), dtype=np.float64)
+    assert np.allclose(patched_np, clean_np, rtol=1e-4, atol=1e-5)
+
+    # CompiledStep still refuses active traces loudly in Step 1b.
+    from mu.nn import Linear, MSELoss, SGD
+    from mu.tensor.compiled_step import CompiledStep
+
+    linear = Linear(2, 1)
+    opt = SGD(linear.parameters(), lr=0.1)
+    with pytest.raises(RuntimeError, match="trace contexts"):
+        with trace(capture=["x"]):
+            CompiledStep(
+                lambda x, target: MSELoss()(linear(x), target), opt, backend="metal"
+            )
+
+
+def test_metal_g8_program_replay_and_bounded_pool(monkeypatch):
+    from mu.nn import TransformerLM
+    import mu.regions as regions
+    import random
+
+    assert not hasattr(
+        __import__("mu.executor.program", fromlist=["Program"]).Program,
+        "cmd_buffer_commits",
+    )
+    monkeypatch.setattr(regions, "LAYERNORM_MIN_ELEMS", 0)
+    monkeypatch.setattr(regions, "LAYERNORM_MIN_COLS", 1)
+    random.seed(0)
+    model = TransformerLM(64, 32, 4, 64, 2, 32)
+    ids = Tensor([[(i + j) % 64 for j in range(32)] for i in range(4)])
+    logits = model(ids)
+    st = Stitch(logits.node)
+    groups = Scheduler(st, backend="metal").schedule()
+    ex = Executor(st, backend="metal")
+    program = ex.capture(groups)
+    assert isinstance(program.runner, MetalProgram)
+    assert not hasattr(program, "cmd_buffer_commits")
+    bindings = {
+        slot: node.value
+        for node, slot in program.input_slots.items()
+        if node.value is not None
+    }
+    assert len(bindings) == len(program.input_slots)
+
+    cpu = Executor(st, backend="c")
+    out_c = cpu.run_candidates(Scheduler(st, backend="c").schedule(), backend="c")
+    want = np.asarray(out_c.data, dtype=np.float64).reshape(logits.shape)
+    for _ in range(5):
+        before = ex.backend.cmd_buffer_commits
+        program.replay(bindings)
+        assert ex.backend.cmd_buffer_commits - before == 1
+        assert program.runner.cmd_buffer_commits == ex.backend.cmd_buffer_commits
+        got = np.asarray(
+            program.value(logits.node).to_list(), dtype=np.float64
+        ).reshape(logits.shape)
+        assert np.allclose(got, want, rtol=1e-4, atol=1e-4)
+    assert ex.backend.pool_bytes <= ex.backend.pool_limit_bytes
+    assert ex.backend.pool_bytes == 0
+    ex.backend.clear_cache()
+    assert ex.backend.pool_bytes == 0
+    # Bounded cap respects configured cap and device half-working-set.
+    capped = MetalBackend(pool_cap=1024)
+    assert capped.pool_limit_bytes <= 1024
+    # Program.value before replay raises through the runner.
+    fresh = Executor(st, backend="metal").capture(groups)
+    with pytest.raises(RuntimeError, match="not been replayed"):
+        fresh.value(logits.node)
