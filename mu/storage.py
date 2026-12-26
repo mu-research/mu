@@ -17,6 +17,8 @@ from mu.dim import (
     Var,
     is_contiguous,
     is_one,
+    max_value,
+    min_value,
     prod,
     resolve,
     resolve_shape,
@@ -72,6 +74,9 @@ class Buffer:
         "_metal_backed",
         "_byte_offset",
         "_nbytes",
+        "_backend",
+        "_shape",
+        "_strides",
     )
     _data: bytearray | memoryview | None
     dtype: DType
@@ -79,10 +84,16 @@ class Buffer:
     _metal_backed: bool
     _byte_offset: int
     _nbytes: int
+    _backend: str
+    _shape: tuple[int, ...] | None
+    _strides: tuple[int, ...] | None
 
     def __init__(self, data, dtype):
         self._metal_owner = None
         self._metal_backed = False
+        self._backend = "c"
+        self._shape = None
+        self._strides = None
         self._byte_offset = 0
         if isinstance(data, (bytes, bytearray, memoryview)):
             raw = bytearray(data)
@@ -131,6 +142,9 @@ class Buffer:
         buffer._data = None
         buffer._metal_owner = owner
         buffer._metal_backed = True
+        buffer._backend = "metal"
+        buffer._shape = None
+        buffer._strides = None
         buffer._byte_offset = byte_offset
         buffer._nbytes = nbytes
         buffer.dtype = dtype
@@ -194,6 +208,9 @@ class Buffer:
         buffer._data = data
         buffer._metal_owner = None
         buffer._metal_backed = False
+        buffer._backend = "c"
+        buffer._shape = None
+        buffer._strides = None
         buffer._byte_offset = 0
         buffer._nbytes = len(data)
         buffer.dtype = dtype
@@ -230,6 +247,25 @@ class Buffer:
     @property
     def byte_offset(self) -> int:
         return self._byte_offset
+
+    @property
+    def backend(self) -> str:
+        return self._backend
+
+    @property
+    def shape(self) -> tuple[int, ...] | None:
+        return self._shape
+
+    @property
+    def strides(self) -> tuple[int, ...] | None:
+        return self._strides
+
+    def with_layout(self, shape, strides) -> "Buffer":
+        """A same-storage Buffer carrying resolved logical shape/strides."""
+        out = self.slice(self.nbytes, 0)
+        out._shape = tuple(shape)
+        out._strides = tuple(strides)
+        return out
 
     @property
     def _metal_backed_storage(self) -> bool:
@@ -389,20 +425,48 @@ def expand_view(source, shape, strides, offset, new_shape):
     return View(base, new_shape, tuple(out_strides), off)
 
 
+def check_narrow_bounds(dim, start, length, size) -> None:
+    """Static checks for narrow start/length against a parent dim size."""
+    if isinstance(dim, bool) or not isinstance(dim, int):
+        raise TypeError(f"narrow dim must be an int, got {dim!r}")
+    for name, value in (("start", start), ("length", length)):
+        if isinstance(value, bool) or not isinstance(value, (int, Var, Expr)):
+            raise TypeError(f"narrow {name} must be int or symbolic Dim, got {value!r}")
+    if isinstance(size, bool) or not isinstance(size, (int, Var, Expr)):
+        raise ValueError(f"narrow parent dim must be int or symbolic Dim, got {size!r}")
+    if min_value(start) < 0:
+        raise ValueError(f"narrow start={start!r} must be non-negative")
+    if min_value(length) < 1:
+        raise ValueError(f"narrow length={length!r} must be at least 1")
+    try:
+        end_max = max_value(start + length)
+        size_max = max_value(size)
+    except ValueError as exc:
+        raise ValueError(f"cannot narrow symbolic dim of size {size!r}: {exc}") from exc
+    if end_max > size_max:
+        raise ValueError(f"narrow [{start}:{start + length}] exceeds dim size {size}")
+
+
+def resolve_narrow_bounds(
+    start, length, size, bindings: dict[str, int] | None = None
+) -> tuple[int, int, int]:
+    """Runtime bound validation for a symbolic narrow view."""
+    bindings = {} if bindings is None else bindings
+    s = resolve(start, bindings)
+    n = resolve(length, bindings)
+    z = resolve(size, bindings)
+    if s < 0 or n < 1 or s + n > z:
+        raise ValueError(f"narrow [{s}:{s + n}] is out of bounds for dim size {z}")
+    return s, n, z
+
+
 def narrow_view(source, shape, strides, offset, dim, start, length):
     base, shp, strd, off = _parts(source, shape, strides, offset)
-    for name, value in (("dim", dim), ("start", start), ("length", length)):
-        if isinstance(value, bool) or not isinstance(value, int):
-            raise TypeError(f"narrow {name} must be an int, got {value!r}")
+    if isinstance(dim, bool) or not isinstance(dim, int):
+        raise TypeError(f"narrow dim must be an int, got {dim!r}")
     if not 0 <= dim < len(shp):
         raise ValueError(f"narrow dim {dim} out of range for shape {shp}")
-    if not (0 <= start and 0 <= length):
-        raise ValueError(f"narrow start={start} length={length} must be non-negative")
-    size = shp[dim]
-    if isinstance(size, bool) or not isinstance(size, int):
-        raise ValueError(f"cannot narrow symbolic dim of size {size!r}")
-    if start + length > size:
-        raise ValueError(f"narrow [{start}:{start + length}] exceeds dim size {size}")
+    check_narrow_bounds(dim, start, length, shp[dim])
     new_shape = list(shp)
     new_shape[dim] = length
     return View(base, tuple(new_shape), tuple(strd), off + start * strd[dim])

@@ -21,9 +21,11 @@ _IS_DARWIN: bool = sys.platform == "darwin"
 
 class MetalBackend:
     name = "metal"
+    supports_float64_accum = False
 
     def __init__(self, pool_cap: int | None = None) -> None:
         self.cmd_buffer_commits = 0
+        self.compile_count = 0
         self.pool_bytes = 0
         self._pool: dict[tuple[int, Any], list[Buffer]] = {}
         self._configured_pool_cap = pool_cap
@@ -134,6 +136,7 @@ class MetalBackend:
             return cached
         module = self._ensure_runtime()
         pipeline = module.compile_pipeline(spec.source, spec.function)
+        self.compile_count += 1
         self._pipelines[key] = pipeline
         return pipeline
 

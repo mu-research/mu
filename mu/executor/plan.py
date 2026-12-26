@@ -120,7 +120,9 @@ class Planner:
         )
         return Handle(node=node, shape=node.shape, dtype=node.dtype, buffer=view)
 
-    def plan_into(self, candidates, keep, replay, session):
+    def plan_into(
+        self, candidates, keep, replay, session, *, allow_f32_reduction_accum=None
+    ):
         """Register plannable C groups of this graph into a session.
 
         Planning is static (no execution, no compilation). Groups that already
@@ -128,6 +130,12 @@ class Planner:
         execution compiles them directly with identical stats. Any planning
         failure degrades to registering nothing, never to a wrong artifact.
         """
+        if allow_f32_reduction_accum is None:
+            allow_f32 = self.ex._use_f32_reduction_accum()
+        else:
+            allow_f32 = bool(allow_f32_reduction_accum) and not bool(
+                getattr(self.ex.backend, "supports_float64_accum", True)
+            )
         consumers: dict = {}
         for node in self.ex.stitch.topo_sort():
             for inp in node.inputs:
@@ -193,7 +201,12 @@ class Planner:
                         continue
                     if key in session.compiled or key in session.plans:
                         continue
-                    region = build_region(sub, t, resolve)
+                    region = build_region(
+                        sub,
+                        t,
+                        resolve,
+                        allow_f32_reduction_accum=allow_f32,
+                    )
                     planned_region, source = self.ex.backend.plan_region(region)
                     session.plans[key] = (
                         "region",

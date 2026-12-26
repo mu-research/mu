@@ -1,24 +1,44 @@
 """Structural fingerprints used as replay and session cache keys."""
 
+from mu.dim import Expr, Var, free_vars
 from mu.stitch import FAMILY, Op
-from mu.storage import concrete
 
 
-def _norm_arg(arg):
-    """Hashable form of a node arg (reduction axes are lists)."""
-    if isinstance(arg, list):
-        return tuple(arg)
-    return arg
+def _dim_enc(value):
+    if isinstance(value, bool) or isinstance(value, int):
+        return ("int", int(value))
+    if isinstance(value, Var):
+        return ("var", value.name, value.lo, value.hi)
+    if isinstance(value, Expr):
+        return (value.op, tuple(_dim_enc(a) for a in value.args))
+    raise TypeError(f"unexpected dimension value {value!r}")
+
+
+def _encode(value):
+    if isinstance(value, (Var, Expr)) or isinstance(value, int):
+        return _dim_enc(value)
+    if isinstance(value, (list, tuple)):
+        return tuple(_encode(v) for v in value)
+    return value
+
+
+def _collect_var_values(value, out: list) -> None:
+    if isinstance(value, Var):
+        out.append(value)
+    elif isinstance(value, Expr):
+        out.append(value)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _collect_var_values(item, out)
 
 
 def _fingerprint_group(compute, values, ex):
     """Structural key for replay, or None if not replayable.
 
-    Covers one fused group, one single-matmul group, or one sum group
-    (a lone SUM or a SUM with an elementwise prologue): op sequence,
-    shapes, dtypes, and every external input (buffers with concrete
-    strides/offsets, consts by value). Symbolic shapes make a group
-    unreplayable.
+    Covers one fused group, one single-matmul group, one sum group, or one
+    write group: op sequence, shapes/args, dtypes, and every external input.
+    Static and symbolic groups use distinct key tags; symbolic keys carry the
+    variable domain plus expression structure, never runtime values.
     """
     sums = [n for n in compute if FAMILY.get(n.op) == "reduction"]
     heavies = [n for n in compute if FAMILY.get(n.op) == "heavy"]
@@ -30,24 +50,29 @@ def _fingerprint_group(compute, values, ex):
         FAMILY.get(n.op) == "elementwise" or n is sums[0] for n in compute
     ):
         kind = "sum"
-    elif len(compute) == 1 and compute[0].op is Op.PAD:
-        kind = "pad"
+    elif len(compute) == 1 and compute[0].op in (Op.PAD, Op.SLICE_WRITE):
+        kind = "write"
     elif all(FAMILY.get(n.op) == "elementwise" for n in compute):
         kind = "fused"
     else:
         return None
+    var_values: list = []
     try:
         in_group = set(compute)
-        node_sigs = tuple(
-            (
-                n.op.name,
-                tuple(concrete(n.shape)),
-                n.dtype.kind,
-                n.dtype.bits,
-                _norm_arg(n.arg),
+        node_sigs = []
+        for n in compute:
+            shape = tuple(n.shape)
+            _collect_var_values(shape, var_values)
+            _collect_var_values(n.arg, var_values)
+            node_sigs.append(
+                (
+                    n.op.name,
+                    _encode(shape),
+                    n.dtype.kind,
+                    n.dtype.bits,
+                    _encode(n.arg),
+                )
             )
-            for n in compute
-        )
         exts: list = []
         seen = set()
         for n in compute:
@@ -61,19 +86,22 @@ def _fingerprint_group(compute, values, ex):
                     )
                 else:
                     base, shape, strides, offset = ex._unwrap_tensor(values[inp])
+                    _collect_var_values(shape, var_values)
+                    _collect_var_values(strides, var_values)
+                    _collect_var_values(offset, var_values)
                     exts.append(
                         (
                             "buf",
-                            tuple(concrete(shape)),
-                            tuple(concrete(strides)),
-                            concrete(offset),
+                            _encode(shape),
+                            _encode(strides),
+                            _encode(offset),
                             base.dtype.kind,
                             base.dtype.bits,
                         )
                     )
     except KeyError:
         return None
-    return (kind, node_sigs, tuple(exts))
-
-
-"""Reference interpreter: executes the Stitch graph into Buffers."""
+    vars_tuple = free_vars(*var_values)
+    tag = "static" if not vars_tuple else "symbolic"
+    var_domain = tuple((v.name, v.lo, v.hi) for v in vars_tuple)
+    return (tag, kind, var_domain, tuple(node_sigs), tuple(exts))

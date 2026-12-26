@@ -260,7 +260,7 @@ No performance claim without a before/after number on a named workload.
    are designed.
 7. **Stage 4a** designs symbolic dimensions, persistent state, and KV-cache
    decode once across CPU and Metal rather than retrofitting async buffers
-   later; see [the Stage 4a contract](stage4-symbolic-kv-contract.md). **Stage
+   later; see [the Stage 4a contract](symbolic-kv-contract.md). **Stage
    4b** (open-weight dense LLM ops, quantization, safetensors, and manual model
    benchmarks) follows as a separate contract after Stage 4a's gates pass.
 

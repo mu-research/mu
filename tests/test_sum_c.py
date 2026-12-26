@@ -6,7 +6,6 @@ import pytest
 from mu.dim import Var
 from mu.executor.interpreter import Executor
 from mu.region_groups import build_region
-from mu.region_ir import UnsupportedKernel
 from mu.scheduler import Scheduler
 from mu.stitch import Stitch
 from mu.tensor.core import Tensor
@@ -91,12 +90,13 @@ def test_sum_traffic():
     }
 
 
-def test_sum_symbolic_rejected():
-    b = Tensor([1.0]).expand(Var("B"))
-    node = b.sum().node
-    with pytest.raises(UnsupportedKernel, match="symbolic"):
-        build_region(
-            [node],
-            node,
-            lambda n: ("buf", b.buffer, (Var("B"),), (1,), 0),
-        )
+def test_sum_symbolic_compiled():
+    from mu.backends import get_backend
+
+    b = Tensor([1.0])
+    bv = Var("B", lo=1, hi=8)
+    node = b.expand(bv).sum().node
+    region = build_region([node], node, lambda n: ("buf", b.buffer, (bv,), (0,), 0))
+    assert region.sym_params == (bv,)
+    cc = get_backend("c").compile_region(region)
+    assert cc.run([b.buffer], sym_env={"B": 4}).to_list() == pytest.approx([4.0])

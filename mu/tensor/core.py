@@ -1,10 +1,20 @@
-from mu.dim import Expr, Var, is_contiguous, is_one, prod, strides_for_shape
+from mu.dim import (
+    Expr,
+    Var,
+    is_contiguous,
+    is_one,
+    max_value,
+    min_value,
+    prod,
+    strides_for_shape,
+)
 from mu.dtype import dtypes, infer_dtype, least_upper_dtype
+from mu.executor.alloc import alloc_zeros
 from mu.executor.interpreter import CompileSession, Executor, materialize_view
 from mu.scheduler import Scheduler
 from mu.stitch import Node, Op, ShapeInference, Stitch
 from mu.trace import active_trace
-from mu.storage import Buffer, Handle, View, concrete
+from mu.storage import Buffer, Handle, View, check_narrow_bounds, concrete
 
 import random as _random
 from contextvars import ContextVar
@@ -182,10 +192,27 @@ class Tensor(Handle):
         return cls(node=node, shape=shape, dtype=dtype, buffer=buf)
 
     @classmethod
-    def zeros(cls, *shape, dtype=None, requires_grad: bool = False) -> "Tensor":
+    def zeros(
+        cls, *shape, dtype=None, requires_grad: bool = False, backend: str = "c"
+    ) -> "Tensor":
         """All-zero Tensor. Defaults to float32 like the standard frameworks."""
         shape = Tensor._shape_arg(shape, "zeros")
-        return cls._full(shape, 0, dtype, requires_grad)
+        for d in shape:
+            if isinstance(d, bool) or not isinstance(d, int):
+                raise TypeError(f"zeros/ones needs concrete int dims, got {d!r}")
+            if d < 0:
+                raise ValueError(f"zeros needs non-negative dims, got {d!r}")
+        dtype = dtype or dtypes.float32
+        buf = alloc_zeros(shape, dtype=dtype, backend=backend)
+        node = Node(
+            op=Op.INPUT,
+            inputs=[],
+            shape=shape,
+            dtype=dtype,
+            value=buf,
+            requires_grad=requires_grad,
+        )
+        return cls(node=node, shape=shape, dtype=dtype, buffer=buf)
 
     @classmethod
     def ones(cls, *shape, dtype=None, requires_grad: bool = False) -> "Tensor":
@@ -518,22 +545,11 @@ class Tensor(Handle):
 
     def narrow(self, dim, start, length):
         """Slice along one dim; forward-only (no grad rule yet)."""
-        for name, value in (("dim", dim), ("start", start), ("length", length)):
-            if isinstance(value, bool) or not isinstance(value, int):
-                raise TypeError(f"narrow {name} must be an int, got {value!r}")
+        if isinstance(dim, bool) or not isinstance(dim, int):
+            raise TypeError(f"narrow dim must be an int, got {dim!r}")
         if not 0 <= dim < len(self.shape):
             raise ValueError(f"narrow dim {dim} out of range for shape {self.shape}")
-        if not (0 <= start and 0 <= length):
-            raise ValueError(
-                f"narrow start={start} length={length} must be non-negative"
-            )
-        size = self.shape[dim]
-        if isinstance(size, bool) or not isinstance(size, int):
-            raise ValueError(f"cannot narrow symbolic dim of size {size!r}")
-        if start + length > size:
-            raise ValueError(
-                f"narrow [{start}:{start + length}] exceeds dim size {size}"
-            )
+        check_narrow_bounds(dim, start, length, self.shape[dim])
         new_shape = tuple(length if i == dim else s for i, s in enumerate(self.shape))
         node = _make_node(
             op=Op.NARROW,
@@ -543,6 +559,57 @@ class Tensor(Handle):
             arg=(dim, start, length),
         )
         return Tensor(shape=new_shape, dtype=self.dtype, node=node)
+
+    def slice_write(self, src: "Tensor", dim: int, start) -> "Tensor":
+        """Write `src` into this leaf state tensor at `(dim, start)`."""
+        if not isinstance(src, Tensor):
+            raise TypeError(
+                f"slice_write source must be a Tensor, got {type(src).__name__}"
+            )
+        if self.requires_grad or src.requires_grad:
+            raise RuntimeError("slice_write does not support requires_grad tensors")
+        if self.node.op is not Op.INPUT:
+            raise ValueError("slice_write destination must be an Op.INPUT leaf")
+        if self.buffer is None or not isinstance(self.buffer, Buffer):
+            raise ValueError("slice_write destination must own a Buffer")
+        if self.strides != strides_for_shape(self.shape):
+            raise ValueError("slice_write destination must be contiguous")
+        if isinstance(dim, bool) or not isinstance(dim, int):
+            raise TypeError(f"slice_write dim must be an int, got {dim!r}")
+        if not 0 <= dim < len(self.shape):
+            raise ValueError(
+                f"slice_write dim {dim} out of range for shape {self.shape}"
+            )
+        if src.dtype is not self.dtype:
+            raise TypeError(f"slice_write dtype mismatch: {src.dtype} vs {self.dtype}")
+        if len(src.shape) != len(self.shape):
+            raise ValueError(f"slice_write rank mismatch: {src.shape} vs {self.shape}")
+        for i, (a, b) in enumerate(zip(src.shape, self.shape)):
+            if i != dim and a != b:
+                raise ValueError(
+                    f"slice_write non-slice dim {i} mismatch: {a!r} vs {b!r}"
+                )
+        if isinstance(start, bool) or not isinstance(start, (int, Var, Expr)):
+            raise TypeError(f"slice_write start must be int or Dim, got {start!r}")
+        if min_value(start) < 0:
+            raise ValueError(f"slice_write start {start!r} must be non-negative")
+        try:
+            if max_value(start + src.shape[dim]) > max_value(self.shape[dim]):
+                raise ValueError(
+                    f"slice_write [{start}, {start} + {src.shape[dim]!r}) "
+                    f"exceeds dim size {self.shape[dim]}"
+                )
+        except ValueError as exc:
+            raise ValueError(f"slice_write bounds cannot be verified: {exc}") from exc
+        node = Node(
+            op=Op.SLICE_WRITE,
+            inputs=[self.node, src.node],
+            shape=self.shape,
+            dtype=self.dtype,
+            arg=(dim, start),
+            requires_grad=False,
+        )
+        return Tensor(node=node, shape=self.shape, dtype=self.dtype)
 
     def numel(self) -> int:
         """Total element count."""
@@ -646,7 +713,26 @@ class Tensor(Handle):
     def mean(self, dim=None) -> "Tensor":
         """Mean over all elements, or over dims (no keepdim yet)."""
         out = self.sum() if dim is None else self.sum(dim)
-        return out / float(self.numel() // out.numel())
+        if dim is None:
+            reduced = tuple(self.shape)
+        else:
+            axes = (dim,) if isinstance(dim, int) else tuple(dim)
+            rank = len(self.shape)
+            norm = []
+            for a in axes:
+                if isinstance(a, bool) or not isinstance(a, int):
+                    raise TypeError(f"mean dim must be an int, got {a!r}")
+                a = a + rank if a < 0 else a
+                if not 0 <= a < rank:
+                    raise ValueError(f"mean dim {a} out of range for {self.shape}")
+                norm.append(a)
+            reduced = tuple(self.shape[a] for a in sorted(set(norm)))
+        count = prod(reduced)
+        if not isinstance(count, int):
+            raise ValueError(
+                f"mean over symbolic dimensions is not supported: {reduced}"
+            )
+        return out / float(count)
 
     def softmax(self, dim: int = -1) -> "Tensor":
         """Stable softmax over one dim (max-subtracted, then exp and divide).

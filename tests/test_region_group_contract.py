@@ -1,4 +1,4 @@
-"""Region group-builder contract: concrete-shape gate and builder rejections."""
+"""Region group-builder contract: shape handling and builder rejections."""
 
 import pytest
 
@@ -34,22 +34,27 @@ def _find(stmts, kind):
     return None
 
 
-def test_symbolic_shape_rejected_by_build_region():
-    b = Tensor([1.0]).expand(Var("B"))
-    node = b.sum().node
-    with pytest.raises(UnsupportedKernel, match="symbolic shape"):
-        build_region([node], node, lambda n: ("buf", b.buffer, (Var("B"),), (1,), 0))
+def test_symbolic_shape_accepted_by_build_region():
+    b = Tensor([1.0])
+    bv = Var("B", lo=1, hi=8)
+    node = b.expand(bv).sum().node
+    region = build_region([node], node, lambda n: ("buf", b.buffer, (bv,), (0,), 0))
+    assert region.sym_params == (bv,)
+    red = _find(region.body, Reduce)
+    assert red is not None and red.axis.extent == bv
 
 
-def test_symbolic_stride_rejected_by_build_region():
+def test_symbolic_stride_accepted_by_build_region():
     b = Tensor([[1.0, 2.0]])
+    sv = Var("S")
     node = b.sum(dim=1).node
-    with pytest.raises(UnsupportedKernel, match="symbolic shape"):
-        build_region(
-            [node],
-            node,
-            lambda n: ("buf", b.buffer, (1, 2), (Var("S"), 1), 0),
-        )
+    region = build_region(
+        [node],
+        node,
+        lambda n: ("buf", b.buffer, (1, 2), (sv, 1), 0),
+    )
+    assert region.sym_params == (sv,)
+    assert region.buffers[1].strides[0] == sv
 
 
 def test_build_region_builds_reduce():

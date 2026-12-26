@@ -635,3 +635,9 @@ def test_metal_g9_attention_backward_and_transformerlm_backward(monkeypatch):
             i,
             float(np.max(np.abs(got_g - want_g))),
         )
+
+
+def test_metal_tensor_zeros_backend_allocation():
+    z = Tensor.zeros((2, 3), dtype=dtypes.float32, backend="metal")
+    assert z.buffer.backend == "metal"
+    assert z.buffer.to_list() == [0.0] * 6

@@ -11,6 +11,7 @@ from typing import Any, Protocol, runtime_checkable
 @runtime_checkable
 class Backend(Protocol):
     name: str
+    supports_float64_accum: bool
 
     def alloc_buffer(self, nbytes: int, dtype: Any = None) -> Any: ...
 

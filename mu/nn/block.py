@@ -28,6 +28,9 @@ class TransformerBlock(Module):
         mask: Tensor | None = None,
         *,
         prefix: str = "block",
+        cache=None,
+        layer_idx=None,
+        pos=None,
     ) -> Tensor:
         """Pre-norm transformer block with residual (batch, seq, d).
 
@@ -38,7 +41,14 @@ class TransformerBlock(Module):
         if len(x.shape) != 3:
             raise ValueError(f"TransformerBlock needs (batch, seq, d), got {x.shape}")
         x = x.tap(f"{prefix}.resid_pre")
-        h = x + self.attn(self.norm1(x), mask, prefix=f"{prefix}.attn")
+        h = x + self.attn(
+            self.norm1(x),
+            mask,
+            prefix=f"{prefix}.attn",
+            cache=cache,
+            layer_idx=layer_idx,
+            pos=pos,
+        )
         mlp_in = self.norm2(h).tap(f"{prefix}.mlp.in")
         mlp_out = self.ff2(self.act(self.ff1(mlp_in))).tap(f"{prefix}.mlp.out")
         return (h + mlp_out).tap(f"{prefix}.resid_post")

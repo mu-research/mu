@@ -516,7 +516,7 @@ and Metal (so async buffers/command buffers are not retrofitted).
 Stage 4 is split into two contracts/gates:
 
 - **Stage 4a — symbolic shapes, persistent state, and KV-cache decode (CPU and
-  Metal):** [the Stage 4a contract](stage4-symbolic-kv-contract.md).
+  Metal):** [the Stage 4a contract](symbolic-kv-contract.md).
   Support symbolic outer dimensions through the Region IR and kernel cache key,
   add in-place persistent state (`Op.SLICE_WRITE`/pinned state slots), and carry
   a standard KV cache with an appending sequence dimension across CPU and Metal.

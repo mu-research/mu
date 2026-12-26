@@ -15,6 +15,11 @@ class CBackend:
     """`backends.protocol.Backend` implemented over the C backend modules."""
 
     name = "c"
+    supports_float64_accum = True
+
+    @property
+    def compile_count(self) -> int:
+        return runtime.compile_count()
 
     def alloc_buffer(self, nbytes: int, dtype=None) -> Buffer:
         dtype = dtype or dtypes.float32

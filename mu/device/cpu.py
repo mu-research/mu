@@ -57,6 +57,7 @@ class CpuCompiler:
 
     def __init__(self) -> None:
         self._libs: dict[str, ctypes.CDLL] = {}
+        self.compile_count = 0
 
     @staticmethod
     def cache_dir() -> str:
@@ -102,6 +103,7 @@ class CpuCompiler:
                 raise RuntimeError(f"C compile failed:\n{e.stderr}") from e
         lib = ctypes.CDLL(so_path)
         self._libs[key] = lib
+        self.compile_count += 1
         return lib
 
     @staticmethod
@@ -185,6 +187,7 @@ class CpuCompiler:
                 raise RuntimeError(f"C bundle compile failed:\n{e.stderr}") from e
         lib = ctypes.CDLL(so_path)
         self._libs[key] = lib
+        self.compile_count += 1
         return lib, [f"mu_k{i}" for i in range(len(sources))]
 
 

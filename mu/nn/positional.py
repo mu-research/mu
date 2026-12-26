@@ -29,8 +29,8 @@ class PositionalEncoding(Module):
         ]
         self.table = Parameter(table)
 
-    def forward(self, x: Tensor) -> Tensor:
-        """Add positional offsets to `x`; requires `x.shape[-2] <= max_seq`."""
+    def forward(self, x: Tensor, pos=0) -> Tensor:
+        """Add positional offsets to `x` starting at `pos`."""
         if not isinstance(x, Tensor):
             raise TypeError(
                 f"PositionalEncoding needs a Tensor, got {type(x).__name__}"
@@ -42,6 +42,6 @@ class PositionalEncoding(Module):
             raise ValueError(
                 f"PositionalEncoding({self.max_seq}, {self.d_model}) got d_model {d}"
             )
-        if s > self.max_seq:
+        if isinstance(s, int) and isinstance(pos, int) and pos + s > self.max_seq:
             raise ValueError(f"seq len {s} exceeds max_seq {self.max_seq}")
-        return x + self.table.narrow(0, 0, s)
+        return x + self.table.narrow(0, pos, s)

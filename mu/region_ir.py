@@ -16,9 +16,10 @@ materialization.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
+from mu.dim import Dim, Expr, Var, free_vars, min_value
 from mu.stitch import Op
 
 __all__ = [
@@ -100,14 +101,21 @@ MM_COL_AXIS = "mu_mm_col"
 MM_ACCUM = "mu_mm_acc"
 
 
-def _positive(name: str, value: int) -> None:
-    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-        raise ValueError(f"{name} must be a positive int, got {value!r}")
+def _dim(value: Any, name: str) -> None:
+    if isinstance(value, bool) or not isinstance(value, (int, Var, Expr)):
+        raise ValueError(f"{name} must be int or symbolic Dim, got {value!r}")
 
 
-def _non_negative(name: str, value: int) -> None:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        raise ValueError(f"{name} must be a non-negative int, got {value!r}")
+def _positive(name: str, value: Any) -> None:
+    _dim(value, name)
+    if min_value(value) < 1:
+        raise ValueError(f"{name} must be a positive Dim, got {value!r}")
+
+
+def _non_negative(name: str, value: Any) -> None:
+    _dim(value, name)
+    if min_value(value) < 0:
+        raise ValueError(f"{name} must be a non-negative Dim, got {value!r}")
 
 
 def _dtype(obj: object, name: str = "dtype") -> None:
@@ -125,17 +133,14 @@ class Axis:
     """A loop axis: extent, execution kind, optional tile factor."""
 
     name: str
-    extent: int
+    extent: Dim
     kind: str = "serial"
     tile: int | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not self.name:
             raise ValueError(f"axis needs a non-empty string name, got {self.name!r}")
-        extent = self.extent
-        if type(extent) is not int or extent <= 0:
-            if isinstance(extent, bool) or not isinstance(extent, int) or extent <= 0:
-                raise ValueError(f"axis extent must be a positive int, got {extent!r}")
+        _positive("axis extent", self.extent)
         if self.kind not in AXIS_KINDS:
             raise ValueError(
                 f"axis kind must be one of {AXIS_KINDS}, got {self.kind!r}"
@@ -152,11 +157,11 @@ class Buffer:
     """A region-visible buffer: dtype plus layout, and global or scratchpad."""
 
     name: str
-    shape: tuple[int, ...]
-    strides: tuple[int, ...]
+    shape: tuple[Dim, ...]
+    strides: tuple[Dim, ...]
     dtype: Any
     space: str = "global"
-    offset: int = 0
+    offset: Dim = 0
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not self.name:
@@ -164,11 +169,9 @@ class Buffer:
         if len(self.shape) != len(self.strides):
             raise ValueError("buffer shape and strides ranks differ")
         for dim in self.shape:
-            if isinstance(dim, bool) or not isinstance(dim, int) or dim < 0:
-                raise ValueError(f"buffer dim must be a non-negative int, got {dim!r}")
+            _non_negative("buffer dim", dim)
         for stride in self.strides:
-            if isinstance(stride, bool) or not isinstance(stride, int):
-                raise ValueError(f"buffer stride must be an int, got {stride!r}")
+            _dim(stride, "buffer stride")
         dtype = self.dtype
         if not (hasattr(dtype, "kind") and hasattr(dtype, "bits")):
             raise TypeError(f"dtype must be a DType-like object, got {dtype!r}")
@@ -176,26 +179,96 @@ class Buffer:
             raise ValueError(
                 f"buffer space must be one of {BUFFER_SPACES}, got {self.space!r}"
             )
-        offset = self.offset
-        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
-            raise ValueError(
-                f"buffer offset must be a non-negative int, got {offset!r}"
-            )
+        _non_negative("buffer offset", self.offset)
 
     @property
-    def numel(self) -> int:
-        out = 1
+    def numel(self) -> Dim:
+        out: Dim = 1
         for dim in self.shape:
-            out *= dim
+            out = out * dim
         return out
+
+
+def _collect_dims(value: Any, out: list[Any]) -> None:
+    if isinstance(value, bool):
+        return
+    if isinstance(value, int):
+        return
+    if isinstance(value, (Var, Expr)):
+        out.append(value)
+        return
+    if isinstance(value, Axis):
+        out.append(value.extent)
+        return
+    if isinstance(value, Buffer):
+        out.extend(value.shape)
+        out.extend(value.strides)
+        out.append(value.offset)
+        return
+    if isinstance(value, Index):
+        for _axis, stride in value.terms:
+            out.append(stride)
+        out.append(value.offset)
+        return
+    if isinstance(value, Const):
+        return
+    if isinstance(value, Load):
+        _collect_dims(value.buffer, out)
+        _collect_dims(value.index, out)
+        return
+    if isinstance(value, Ref):
+        return
+    if isinstance(value, Elem):
+        for arg in value.args:
+            _collect_dims(arg, out)
+        return
+    if isinstance(value, Let):
+        _collect_dims(value.value, out)
+        return
+    if isinstance(value, For):
+        _collect_dims(value.axis, out)
+        for stmt in value.body:
+            _collect_dims(stmt, out)
+        return
+    if isinstance(value, Reduce):
+        axes = value.axis if isinstance(value.axis, tuple) else (value.axis,)
+        for axis in axes:
+            _collect_dims(axis, out)
+        _collect_dims(value.of, out)
+        return
+    if isinstance(value, Store):
+        _collect_dims(value.buffer, out)
+        _collect_dims(value.index, out)
+        _collect_dims(value.value, out)
+        return
+    if isinstance(value, Matmul):
+        _collect_dims(value.a, out)
+        _collect_dims(value.b, out)
+        _collect_dims(value.c, out)
+        out.extend((value.m, value.n, value.k))
+        _collect_dims(value.a_index, out)
+        _collect_dims(value.b_index, out)
+        _collect_dims(value.c_index, out)
+        out.extend(value.a_strides)
+        out.extend(value.b_strides)
+        out.extend(value.c_strides)
+        for expr in (value.a_expr, value.b_expr, value.epilogue):
+            if expr is not None:
+                _collect_dims(expr, out)
+        return
+    if isinstance(value, (tuple, list)):
+        for item in value:
+            _collect_dims(item, out)
+        return
+    raise TypeError(f"unexpected value in region: {type(value).__name__}")
 
 
 @dataclass(frozen=True)
 class Index:
     """Affine address: `offset + sum(axis * stride)` over loop axes."""
 
-    terms: tuple[tuple[str, int], ...] = ()
-    offset: int = 0
+    terms: tuple[tuple[str, Dim], ...] = ()
+    offset: Dim = 0
 
     def __post_init__(self) -> None:
         for axis, stride in self.terms:
@@ -203,10 +276,8 @@ class Index:
                 raise ValueError(
                     f"index axis needs a non-empty string name, got {axis!r}"
                 )
-            if isinstance(stride, bool) or not isinstance(stride, int):
-                raise ValueError(f"index stride must be an int, got {stride!r}")
-        if isinstance(self.offset, bool) or not isinstance(self.offset, int):
-            raise ValueError(f"index offset must be an int, got {self.offset!r}")
+            _dim(stride, "index stride")
+        _dim(self.offset, "index offset")
 
 
 @dataclass(frozen=True)
@@ -343,15 +414,15 @@ class Matmul:
     a: Buffer
     b: Buffer
     c: Buffer
-    m: int
-    n: int
-    k: int
+    m: Dim
+    n: Dim
+    k: Dim
     a_index: Index
     b_index: Index
     c_index: Index
-    a_strides: tuple[int, int]
-    b_strides: tuple[int, int]
-    c_strides: tuple[int, int]
+    a_strides: tuple[Dim, Dim]
+    b_strides: tuple[Dim, Dim]
+    c_strides: tuple[Dim, Dim]
     acc_dtype: Any
     a_expr: Any = None
     b_expr: Any = None
@@ -360,18 +431,16 @@ class Matmul:
 
     def __post_init__(self) -> None:
         for name, value in (("m", self.m), ("n", self.n), ("k", self.k)):
-            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-                raise ValueError(f"{name} must be a positive int, got {value!r}")
+            _positive(name, value)
         for name, strides in (
             ("a_strides", self.a_strides),
             ("b_strides", self.b_strides),
             ("c_strides", self.c_strides),
         ):
             if len(strides) != 2:
-                raise ValueError(f"{name} needs two ints, got {strides!r}")
+                raise ValueError(f"{name} needs two strides, got {strides!r}")
             for stride in strides:
-                if isinstance(stride, bool) or not isinstance(stride, int):
-                    raise ValueError(f"{name} entries must be ints, got {stride!r}")
+                _dim(stride, f"{name} entry")
         acc_dtype = self.acc_dtype
         if not (hasattr(acc_dtype, "kind") and hasattr(acc_dtype, "bits")):
             raise TypeError(f"acc_dtype must be a DType-like object, got {acc_dtype!r}")
@@ -405,6 +474,7 @@ class Region:
     scratch: tuple[Buffer, ...] = ()
     body: tuple[Stmt, ...] = ()
     n_outputs: int = 1
+    sym_params: tuple[Var, ...] = field(default=(), init=False, compare=True)
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not self.name:
@@ -433,3 +503,18 @@ class Region:
             if buf.name in seen:
                 raise ValueError(f"duplicate buffer name {buf.name!r}")
             seen.add(buf.name)
+            for value in (*buf.shape, *buf.strides, buf.offset):
+                if isinstance(value, (Var, Expr)):
+                    raise ValueError(
+                        f"scratch buffer {buf.name!r} layout must be concrete ints"
+                    )
+        dims: list[Any] = []
+
+        def walk(value: Any) -> None:
+            _collect_dims(value, dims)
+
+        walk(self.buffers)
+        walk(self.scratch)
+        for stmt in self.body:
+            walk(stmt)
+        object.__setattr__(self, "sym_params", free_vars(*dims))

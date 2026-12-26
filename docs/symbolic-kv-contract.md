@@ -1,8 +1,9 @@
 # Stage 4a Contract: Symbolic Shapes, Persistent State & Pluggable KV-Cache Decode (CPU & Metal)
 
-Status: Proposed for review, 2026-12-26. Base commit `95076c5f01dc7292abf1ecb887799fb426830cb0`
-(`main`); evidence verified with `uv run pytest -q` (`763 passed`). Stage 4a code
-has not started; review this contract before implementation.
+Status: Accepted and implemented (Stage 4a-1), 2026-12-26. Base commit
+`95076c5f01dc7292abf1ecb887799fb426830cb0` (`main`); evidence verified with
+`uv run pytest -q` (`763 passed`); implementation gates pass (`785 passed`,
+ruff/format/mypy clean).
 Roadmap position: `Metal Spike (1a-1c)` -> **Stage 4a (this contract)** ->
 `Stage 4b (open-weight dense LLM stack, separate contract)` ->
 `Step 2 (Metal 4 TensorOps)` / `Stage 5 (sparse & modular ops)`.
@@ -89,9 +90,9 @@ Verified on `main` at `95076c5f01dc7292abf1ecb887799fb426830cb0` (2026-12-26):
 4. **Core stays cache-agnostic, Metal-free, and dependency-clean.** Core never
    imports `mu.nn` or `KVCache`; `mu/nn/` never imports `mu.backends.metal`;
    `mu/tensor` does not import `mu.backends` (allocation goes through a thin
-   `mu/executor/` helper). Adding the active-trace guard to `Program.replay` adds
-   exactly one allowed dependency edge `executor -> trace` in
-   `tests/test_architecture.py` and `docs/architecture.md`.
+   `mu/executor/` helper). The implementation adds only lower-layer edges in
+   `tests/test_architecture.py` and `docs/architecture.md`: `executor -> trace`,
+   `executor -> dtype`, `region_ir -> dim`, and `backends -> dim`.
 5. **Pinned in-place state safety.** State buffers updated via `Op.SLICE_WRITE`
    are external pinned `state_slots` in `SlotPlan`: never allocated in scratch
    `_workspace`, never liveness-freed or reused for temporaries, never promoted
@@ -657,7 +658,8 @@ replace all `min_val`/`max_val` wording with `lo`/`hi` and the helpers below.
 
 ## Metric and proof
 
-### A. Automated pytest gates (`tests/test_stage4_symbolic_kv.py`)
+### A. Automated pytest gates (`tests/test_symbolic_shapes.py`,
+`tests/test_slice_write.py`, `tests/test_kv_cache.py`)
 
 Metal assertions skip when `not has_metal()` and are enforced when
 `MU_REQUIRE_METAL=1`. Metal baseline numbers are recorded in

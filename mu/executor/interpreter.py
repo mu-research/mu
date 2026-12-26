@@ -15,7 +15,11 @@ from mu import regions as _regions
 from mu.region_groups import build_region, copy_region
 from mu.region_match import AttentionMatch, BackwardMatch, LayerNormMatch
 from mu.backends import default_backend, get_backend
-from mu.dim import is_contiguous, strides_for_shape
+from mu.dim import (
+    is_contiguous,
+    resolve_shape,
+    strides_for_shape,
+)
 from mu.region_builders import (
     attention_backward_region,
     attention_region,
@@ -32,6 +36,7 @@ from mu.storage import (
     narrow_view,
     permute_view,
     reshape_view,
+    resolve_narrow_bounds,
 )
 
 from .fingerprint import _fingerprint_group
@@ -58,21 +63,24 @@ def materialize_view(view, backend=None) -> Buffer:
     return (backend or default_backend()).compile_region(region).run([view.base])
 
 
-def _bytes_read(compiled, out, buffers) -> int:
+def _bytes_read(compiled, out, buffers, bindings=None) -> int:
     """Traffic one compiled region reads, per stage.
 
-    Formulas are the historical ones, kept byte-identical so recorded
-    numbers stay comparable: a write reads the input slice, a matmul reads
-    `out_numel * k` elements per operand, a reduction reads its input once,
-    and a fused group reads one output-sized pass per buffer.
+    Formulas are the historical ones, kept byte-identical for static regions
+    so recorded numbers stay comparable: a write reads the input slice, a
+    matmul reads `out_numel * k` elements per operand, a reduction reads its
+    input once, and a fused group reads one output-sized pass per buffer.
+    Symbolic shapes resolve `k` with the active bindings.
     """
+    bindings = {} if bindings is None else bindings
     if compiled.write is not None:
         return sum(b.nbytes for b in buffers)
     if compiled.matmul is not None:
-        out_numel = 1
-        for d in compiled.out_shape:
-            out_numel *= d
-        return out_numel * compiled.matmul.k * sum(b.dtype.itemsize for b in buffers)
+        out_numel = out.numel
+        k = compiled.matmul.k
+        if not isinstance(k, int):
+            k = concrete(k, bindings)
+        return out_numel * k * sum(b.dtype.itemsize for b in buffers)
     if compiled.reduce is not None:
         if len(buffers) == 1:
             return buffers[0].nbytes
@@ -81,7 +89,13 @@ def _bytes_read(compiled, out, buffers) -> int:
 
 
 class Executor:
-    def __init__(self, stitch, backend=None):
+    def __init__(
+        self,
+        stitch,
+        backend=None,
+        *,
+        allow_f32_reduction_accum: bool = False,
+    ):
         self.stitch = stitch
         if backend is None:
             self.backend = default_backend()
@@ -93,8 +107,84 @@ class Executor:
             self.backend = backend
         self.roots = tuple(stitch.roots)
         self._backend = "interp"
-        self._capture_recorder = None
+        self._capture_recorder: list | None = None
+        self.allow_f32_reduction_accum = bool(allow_f32_reduction_accum)
+        self._sym_env: dict[str, int] = {}
         self._reset_stats()
+
+    def _concrete(self, value):
+        return concrete(value, self._sym_env)
+
+    def _exec_backend_name(self):
+        if self._backend == "interp":
+            return "c"
+        return getattr(self.backend, "name", "c")
+
+    def _use_f32_reduction_accum(self) -> bool:
+        return self.allow_f32_reduction_accum and not bool(
+            getattr(self.backend, "supports_float64_accum", True)
+        )
+
+    def _slice_write_nodes(self):
+        return [node for node in self.stitch.topo_sort() if node.op is Op.SLICE_WRITE]
+
+    def _validate_slice_writes(self) -> None:
+        backend_name = self._exec_backend_name()
+        writers: dict = {}
+        consumers: dict = {}
+        topo = self.stitch.topo_sort()
+        for node in topo:
+            for inp in node.inputs:
+                consumers.setdefault(inp, []).append(node)
+        for node in self._slice_write_nodes():
+            if len(node.inputs) != 2:
+                raise ValueError("SLICE_WRITE needs dst and src inputs")
+            dst, src = node.inputs
+            if dst.op is not Op.INPUT:
+                raise ValueError("SLICE_WRITE destination must be an Op.INPUT leaf")
+            if dst.requires_grad or src.requires_grad:
+                raise RuntimeError("SLICE_WRITE does not support requires_grad tensors")
+            if dst in writers:
+                raise ValueError("SLICE_WRITE destination has more than one writer")
+            writers[dst] = node
+            dst_consumers = consumers.get(dst, [])
+            if dst_consumers != [node]:
+                raise ValueError(
+                    "SLICE_WRITE destination has other consumers before its write"
+                )
+            buf = dst.value
+            if not isinstance(buf, Buffer):
+                raise ValueError("SLICE_WRITE destination must own a Buffer")
+            if buf.backend != backend_name:
+                raise ValueError(
+                    f"SLICE_WRITE state buffer backend {buf.backend!r} does not "
+                    f"match execution backend {backend_name!r}"
+                )
+            dim, start = node.arg
+            src_shape = resolve_shape(tuple(src.shape), self._sym_env)
+            dst_shape = resolve_shape(tuple(dst.shape), self._sym_env)
+            s = concrete(start, self._sym_env)
+            if s < 0 or s + src_shape[dim] > dst_shape[dim]:
+                raise ValueError(
+                    f"SLICE_WRITE [{s}:{s + src_shape[dim]}] exceeds "
+                    f"dim {dim} size {dst_shape[dim]}"
+                )
+
+    def _snapshot_state(self):
+        snapshots = []
+        seen = set()
+        for node in self._slice_write_nodes():
+            buf = node.inputs[0].value
+            if isinstance(buf, Buffer) and id(buf) not in seen:
+                seen.add(id(buf))
+                snapshots.append((buf, bytes(buf.data)))
+        return snapshots
+
+    @staticmethod
+    def _restore_state(snapshots):
+        for buf, data in snapshots:
+            if len(data):
+                buf.data[:] = data
 
     _operations: dict[Any, Any] = {
         Op.ADD: lambda a, b: a + b,
@@ -164,7 +254,7 @@ class Executor:
 
     def _run_compiled(self, compiled, buffers):
         before = getattr(compiled, "host_to_metal_copies", None)
-        out = compiled.run(buffers)
+        out = compiled.run(buffers, sym_env=self._sym_env)
         return out, before
 
     def _note_side_effects(self, compiled, host_before: int | None) -> None:
@@ -173,11 +263,13 @@ class Executor:
                 0, getattr(compiled, "host_to_metal_copies", 0) - host_before
             )
 
-    def run(self, keep=frozenset()):
+    def run(self, keep=frozenset(), *, sym_env=None):
         self._backend = "interp"
+        self._sym_env = {} if sym_env is None else dict(sym_env)
         self._reset_stats()
         self.retained = {}
         keep = frozenset(keep)
+        self._validate_slice_writes()
         values: dict = {}
         topo = self.stitch.topo_sort()
         remaining: dict = {}
@@ -195,7 +287,14 @@ class Executor:
                 self.retained[node] = values[node]
         return self._roots_result(values)
 
-    def capture(self, candidates, keep=frozenset()):
+    def capture(
+        self,
+        candidates,
+        keep=frozenset(),
+        *,
+        sym_env=None,
+        allow_f32_reduction_accum=None,
+    ):
         """Run once and return a replayable `Program`.
 
         Raises `UnsupportedKernel` when the graph is not fully compiled (an
@@ -205,10 +304,20 @@ class Executor:
         recorder: list = []
         self._capture_recorder = recorder
         backend_name = getattr(self.backend, "name", "c")
+        env = {} if sym_env is None else dict(sym_env)
+        self._sym_env = env
+        snapshots = self._snapshot_state()
         try:
-            self.run_candidates(candidates, backend=backend_name, keep=keep)
+            self.run_candidates(
+                candidates,
+                backend=backend_name,
+                keep=keep,
+                sym_env=env,
+                allow_f32_reduction_accum=allow_f32_reduction_accum,
+            )
         finally:
             self._capture_recorder = None
+            self._restore_state(snapshots)
         if not recorder:
             raise UnsupportedKernel("graph produced no compiled calls")
         accelerated = self.stats["c_launches"] + self.metal_launches
@@ -232,7 +341,15 @@ class Executor:
         return Program(calls, plan, self.stitch, runner=runner)
 
     def run_candidates(
-        self, candidates, backend="interp", replay=None, keep=frozenset(), session=None
+        self,
+        candidates,
+        backend="interp",
+        replay=None,
+        keep=frozenset(),
+        session=None,
+        *,
+        sym_env=None,
+        allow_f32_reduction_accum=None,
     ):
         """Execute scheduled groups, freeing dead values at last use.
 
@@ -245,11 +362,16 @@ class Executor:
         spans calls: it must already be compiled (see `plan_into`), and
         execution serves its artifacts, compiling unplanned groups directly.
         """
+        old_allow = self.allow_f32_reduction_accum
+        if allow_f32_reduction_accum is not None:
+            self.allow_f32_reduction_accum = bool(allow_f32_reduction_accum)
         self._backend = backend
+        self._sym_env = {} if sym_env is None else dict(sym_env)
         if backend != "interp":
             resolved = self._resolve_backend(backend)
             if resolved is not None:
                 self.backend = resolved
+        self._validate_slice_writes()
         self._reset_stats()
         self.retained = {}
         keep = frozenset(keep)
@@ -318,6 +440,7 @@ class Executor:
         for node in keep:
             if node in values:
                 self.retained[node] = values[node]
+        self.allow_f32_reduction_accum = old_allow
         return self._roots_result(values)
 
     def _roots_result(self, values):
@@ -387,6 +510,7 @@ class Executor:
                             sub,
                             terminal,
                             lambda n: self._resolve_for_kernel(n, values),
+                            allow_f32_reduction_accum=self._use_f32_reduction_accum(),
                         )
                         cc = self.backend.compile_region(region)
                         if replay is not None and key is not None:
@@ -399,12 +523,12 @@ class Executor:
                 pass
             else:
                 for terminal, cc, sub, _kind in group_entries:
-                    buffers = self._bind_buffers(sub, values)
-                    self._track_store(
-                        values,
-                        terminal,
-                        self._eval_compiled(terminal, cc, buffers, sub, values),
-                    )
+                    if terminal.op is Op.SLICE_WRITE:
+                        handle = self._eval_slice_write_compiled(terminal, cc, values)
+                    else:
+                        buffers = self._bind_buffers(sub, values)
+                        handle = self._eval_compiled(terminal, cc, buffers, sub, values)
+                    self._track_store(values, terminal, handle)
                 self._release_group(values, candidate, remaining, keep)
                 return
         if route is None and all(FAMILY.get(n.op) == "elementwise" for n in compute):
@@ -419,6 +543,35 @@ class Executor:
             for node in compute:
                 self._track_store(values, node, self._execute_node(node, values))
         self._release_group(values, candidate, remaining, keep)
+
+    def _eval_slice_write_compiled(self, terminal, compiled, values):
+        dst_node, src_node = terminal.inputs
+        dst_buf = self._unwrap_tensor(values[dst_node])[0]
+        src_buf = self._unwrap_tensor(values[src_node])[0]
+        before = getattr(compiled, "host_to_metal_copies", None)
+        out = compiled.run_into(dst_buf, [src_buf], sym_env=self._sym_env)
+        src_shape = resolve_shape(tuple(src_node.shape), self._sym_env)
+        numel = 1
+        for size in src_shape:
+            numel *= size
+        written = numel * src_buf.dtype.itemsize
+        self._compiled_launch(compiled, 0, written, src_buf.nbytes, before)
+        if self._capture_recorder is not None:
+            self._capture_recorder.append(
+                (
+                    compiled,
+                    terminal,
+                    (src_node,),
+                    terminal.dtype,
+                    (src_buf.dtype,),
+                )
+            )
+        return Handle(
+            node=terminal,
+            shape=terminal.shape,
+            dtype=terminal.dtype,
+            buffer=out,
+        )
 
     def _record_call(self, terminal, compiled, binding_nodes, buffers):
         if self._capture_recorder is None:
@@ -457,15 +610,15 @@ class Executor:
         if (
             not isinstance(value.buffer, View)
             and tuple(shape) == tuple(node.shape)
-            and is_contiguous(concrete(shape), concrete(strides))
-            and concrete(offset) == 0
+            and is_contiguous(self._concrete(shape), self._concrete(strides))
+            and self._concrete(offset) == 0
         ):
             return base
         cc = self.backend.compile_region(
             copy_region(shape, strides, offset, base.dtype)
         )
         before = getattr(cc, "host_to_metal_copies", None)
-        copied = cc.run([base])
+        copied = cc.run([base], sym_env=self._sym_env)
         self._note_side_effects(cc, before)
         if getattr(self.backend, "name", None) == "metal":
             self.metal_launches += 1
@@ -659,13 +812,13 @@ class Executor:
     def _eval_compiled(self, terminal, compiled, buffers, compute, values):
         self._assert_fresh_binding(compute, values, buffers)
         before = getattr(compiled, "host_to_metal_copies", None)
-        out = compiled.run(buffers)
+        out = compiled.run(buffers, sym_env=self._sym_env)
         self._record_call(terminal, compiled, compute, buffers)
         self._compiled_launch(
             compiled,
             1,
             out.nbytes,
-            _bytes_read(compiled, out, buffers),
+            _bytes_read(compiled, out, buffers, self._sym_env),
             before,
         )
         return Handle(
@@ -696,6 +849,8 @@ class Executor:
             return self._execute_max(node, values)
         if node.op == Op.PAD:
             return self._execute_pad(node, values)
+        if node.op == Op.SLICE_WRITE:
+            return self._execute_slice_write(node, values)
         if node.op == Op.MATMUL:
             return self._execute_matmul(node, values)
         raise NotImplementedError(f"executor cannot run {node.op}")
@@ -708,9 +863,9 @@ class Executor:
         """
         (source,) = [values[i] for i in node.inputs]
         base, shape, strides, offset = self._unwrap_tensor(source)
-        shape = concrete(shape)
-        strides = concrete(strides)
-        offset = concrete(offset)
+        shape = self._concrete(shape)
+        strides = self._concrete(strides)
+        offset = self._concrete(offset)
         axes = node.arg
         kept = [i for i in range(len(shape)) if i not in set(axes)]
         out_shape = tuple(shape[i] for i in kept)
@@ -743,7 +898,7 @@ class Executor:
     def _execute_max(self, node, values):
         (source,) = [values[i] for i in node.inputs]
         _, shape, _, _ = self._unwrap_tensor(source)
-        shape = concrete(shape)
+        shape = self._concrete(shape)
         if any(shape[a] == 0 for a in node.arg):
             raise ValueError(f"max over empty axis: shape {shape}, axes {node.arg}")
         return self._execute_reduction(
@@ -756,8 +911,8 @@ class Executor:
         if b is None:
             raise RuntimeError("pad needs a tensor input")
         dim, start = int(node.arg[0]), int(node.arg[1])
-        out_shape = concrete(node.shape)
-        out_strides = concrete(strides_for_shape(out_shape))
+        out_shape = self._concrete(node.shape)
+        out_strides = self._concrete(strides_for_shape(out_shape))
         numel = 1
         for d in out_shape:
             numel *= d
@@ -775,18 +930,66 @@ class Executor:
         self.stats["bytes_read"] += b.nbytes
         return Handle(node=node, shape=node.shape, dtype=node.dtype, buffer=realized)
 
+    def _execute_slice_write(self, node, values):
+        dst_node, src_node = node.inputs
+        dst_base, dst_shape, dst_strides, dst_offset = self._array_parts(
+            values[dst_node]
+        )
+        src_base, src_shape, src_strides, src_offset = self._array_parts(
+            values[src_node]
+        )
+        if dst_base is None or src_base is None:
+            raise RuntimeError("slice_write needs tensor inputs")
+        dim, start = node.arg
+        dim = int(dim)
+        start_val = self._concrete(start)
+        if not 0 <= dim < len(dst_shape):
+            raise ValueError(f"slice_write dim {dim} out of range for {dst_shape}")
+        if start_val < 0 or start_val + src_shape[dim] > dst_shape[dim]:
+            raise ValueError(
+                f"slice_write [{start_val}:{start_val + src_shape[dim]}] "
+                f"exceeds dim {dim} size {dst_shape[dim]}"
+            )
+        if dst_base.dtype is not src_base.dtype:
+            raise TypeError("slice_write dtype mismatch")
+        dst_data = dst_base.to_list()
+        src_data = src_base.to_list()
+        for pos in itertools.product(*[range(d) for d in src_shape]):
+            src_flat = src_offset + int(sum(i * s for i, s in zip(pos, src_strides)))
+            dst_pos = list(pos)
+            dst_pos[dim] = start_val + pos[dim]
+            dst_flat = dst_offset + int(
+                sum(i * s for i, s in zip(dst_pos, dst_strides))
+            )
+            dst_data[dst_flat] = src_data[src_flat]
+        packed = Buffer(dst_data, dst_base.dtype)
+        dst_base.copy_from(packed)
+        numel = 1
+        for size in src_shape:
+            numel *= size
+        written = numel * src_base.dtype.itemsize
+        self.stats["launches"] += 1
+        self.stats["bytes_written"] += written
+        self.stats["bytes_read"] += src_base.nbytes
+        return Handle(
+            node=node,
+            shape=node.shape,
+            dtype=node.dtype,
+            buffer=dst_base,
+        )
+
     def _execute_matmul(self, node, values):
         left, right = (values[i] for i in node.inputs)
         b1, s1, st1, off1 = self._array_parts(left)
         b2, s2, st2, off2 = self._array_parts(right)
         if b1 is None or b2 is None:
             raise RuntimeError("matmul needs tensor inputs")
-        s1 = concrete(s1)
-        s2 = concrete(s2)
-        st1 = concrete(st1)
-        st2 = concrete(st2)
-        off1 = concrete(off1)
-        off2 = concrete(off2)
+        s1 = self._concrete(s1)
+        s2 = self._concrete(s2)
+        st1 = self._concrete(st1)
+        st2 = self._concrete(st2)
+        off1 = self._concrete(off1)
+        off2 = self._concrete(off2)
         batch, (m, k1) = s1[:-2], s1[-2:]
         if tuple(batch) != tuple(s2[:-2]):
             raise ValueError(f"matmul batch dims differ: {s1} @ {s2}")
@@ -824,7 +1027,7 @@ class Executor:
 
     def _execute_elementwise(self, input1, input2, node, operation):
         out = []
-        out_shape = concrete(node.shape)
+        out_shape = self._concrete(node.shape)
         b1, s1, st1, off1 = self._array_parts(input1)
         b2, s2, st2, off2 = self._array_parts(input2)
 
@@ -854,7 +1057,7 @@ class Executor:
 
     def _execute_unary(self, input1, node, operation):
         out = []
-        out_shape = concrete(node.shape)
+        out_shape = self._concrete(node.shape)
         b1, s1, st1, off1 = self._array_parts(input1)
 
         bcd_i1_shape = self._align_shape(s1, out_shape)
@@ -880,7 +1083,7 @@ class Executor:
 
     def _eval_fused_terminal(self, terminal, in_group, values):
         self.interp_nodes += len(in_group)
-        out_shape = concrete(terminal.shape)
+        out_shape = self._concrete(terminal.shape)
         mats = self._collect_externals(terminal, in_group, values)
         out = [
             self._eval_node_at(terminal, index, in_group, mats)
@@ -910,8 +1113,8 @@ class Executor:
                     base, shape, strides, offset = self._unwrap_tensor(values[inp])
                     mats[inp] = (
                         base.to_list(),
-                        concrete(strides),
-                        concrete(offset),
+                        self._concrete(strides),
+                        self._concrete(offset),
                         base.dtype.itemsize,
                     )
         return mats
@@ -923,8 +1126,8 @@ class Executor:
             return self._external_load(node, index, mats)
         if len(node.inputs) == 1:
             (n1,) = node.inputs
-            s1 = () if n1.op == Op.CONST else concrete(n1.shape)
-            out_shape = concrete(node.shape)
+            s1 = () if n1.op == Op.CONST else self._concrete(n1.shape)
+            out_shape = self._concrete(node.shape)
             bcd_i1_shape = self._align_shape(s1, out_shape)
             i1_mrule = self._get_mrule(bcd_i1_shape, out_shape)
             i1_index = self._get_input_index_from_output(
@@ -933,9 +1136,9 @@ class Executor:
             operation = self._operations[node.op]
             return operation(self._eval_node_at(n1, i1_index, in_group, mats))
         n1, n2 = node.inputs
-        s1 = () if n1.op == Op.CONST else concrete(n1.shape)
-        s2 = () if n2.op == Op.CONST else concrete(n2.shape)
-        out_shape = concrete(node.shape)
+        s1 = () if n1.op == Op.CONST else self._concrete(n1.shape)
+        s2 = () if n2.op == Op.CONST else self._concrete(n2.shape)
+        out_shape = self._concrete(node.shape)
         bcd_i1_shape, bcd_i2_shape = self._broadcast(s1, s2, out_shape)
         i1_mrule, i2_mrule = self._get_mrules(bcd_i1_shape, bcd_i2_shape, out_shape)
         i1_index = self._get_input_index_from_output(i1_mrule, index, bcd_i1_shape, s1)
@@ -965,13 +1168,13 @@ class Executor:
         base, shape, strides, offset = self._unwrap_tensor(source)
         if node.op is Op.RESHAPE:
             if self._backend != "interp" and not is_contiguous(
-                concrete(shape), concrete(strides)
+                self._concrete(shape), self._concrete(strides)
             ):
                 cc = self.backend.compile_region(
-                    copy_region(shape, strides, concrete(offset), base.dtype)
+                    copy_region(shape, strides, offset, base.dtype)
                 )
                 before = getattr(cc, "host_to_metal_copies", None)
-                copied = cc.run([base])
+                copied = cc.run([base], sym_env=self._sym_env)
                 self._note_side_effects(cc, before)
                 if getattr(self.backend, "name", None) == "metal":
                     self.metal_launches += 1
@@ -983,9 +1186,7 @@ class Executor:
                     self._capture_recorder.append(
                         (cc, node, (source.node,), node.dtype, (base.dtype,))
                     )
-                out = View(
-                    copied, node.shape, strides_for_shape(concrete(node.shape)), 0
-                )
+                out = View(copied, node.shape, strides_for_shape(node.shape), 0)
             else:
                 out = reshape_view(base, shape, strides, offset, node.shape)
         elif node.op is Op.PERMUTE:
@@ -993,7 +1194,9 @@ class Executor:
         elif node.op is Op.EXPAND:
             out = expand_view(base, shape, strides, offset, node.shape)
         elif node.op is Op.NARROW:
-            out = narrow_view(base, shape, strides, offset, *node.arg)
+            dim, start, length = node.arg
+            resolve_narrow_bounds(start, length, shape[dim], self._sym_env)
+            out = narrow_view(base, shape, strides, offset, dim, start, length)
         else:
             raise NotImplementedError(f"executor cannot run {node.op}")
         if out.base is not base:
@@ -1020,7 +1223,12 @@ class Executor:
         if not isinstance(value, Handle):
             return None, (), (), 0
         base, shape, strides, offset = self._unwrap_tensor(value)
-        return base, concrete(shape), concrete(strides), concrete(offset)
+        return (
+            base,
+            self._concrete(shape),
+            self._concrete(strides),
+            self._concrete(offset),
+        )
 
     def _resolve_for_kernel(self, node, values):
         value = values[node]
@@ -1032,14 +1240,28 @@ class Executor:
     def _group_terminals(self, candidate, compute, consumers, keep):
         return group_terminals(compute, consumers, self.roots, keep)
 
-    def plan_into(self, candidates, keep, replay, session):
+    def plan_into(
+        self,
+        candidates,
+        keep,
+        replay,
+        session,
+        *,
+        allow_f32_reduction_accum=None,
+    ):
         """Register plannable C groups of this graph into a session.
 
         Delegates to `plan.Planner`, which composes this executor (it reads
         the backend, stitch, and roots). See that method for the planning
         contract.
         """
-        return Planner(self).plan_into(candidates, keep, replay, session)
+        old_allow = self.allow_f32_reduction_accum
+        if allow_f32_reduction_accum is not None:
+            self.allow_f32_reduction_accum = bool(allow_f32_reduction_accum)
+        try:
+            return Planner(self).plan_into(candidates, keep, replay, session)
+        finally:
+            self.allow_f32_reduction_accum = old_allow
 
     def _bind_buffers(self, compute, values):
         """Base buffers in bind order (one helper: region_ir.bound_input_nodes)."""

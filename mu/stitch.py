@@ -26,6 +26,7 @@ class Op(Enum):
     EXPAND = "expand"
     NARROW = "narrow"
     PAD = "pad"
+    SLICE_WRITE = "slice_write"
     INPUT = "input"
     CONST = "const"
 
@@ -50,6 +51,7 @@ FAMILY = {
     Op.SUM: "reduction",
     Op.MAX: "reduction",
     Op.PAD: "write",
+    Op.SLICE_WRITE: "write",
     Op.STOP_GRAD: "view",
     Op.MATMUL: "heavy",
 }
@@ -137,5 +139,7 @@ class ShapeInference:
         if self.op in (Op.ADD, Op.SUB, Op.MUL, Op.DIV, Op.EQ):
             return broadcast_shapes(self.inputs_shape[0], self.inputs_shape[1])
         if self.op in (Op.EXP, Op.LOG, Op.SQRT, Op.TANH, Op.STOP_GRAD):
+            return self.inputs_shape[0]
+        if self.op is Op.SLICE_WRITE:
             return self.inputs_shape[0]
         raise NotImplementedError(f"no shape rule for {self.op}")

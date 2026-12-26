@@ -12,7 +12,7 @@ from __future__ import annotations
 import os
 from typing import Any
 
-from mu.dim import resolve
+from mu.dim import Dim, max_value, min_value
 from mu.dtype import dtypes
 from mu.region_ir import (
     Axis,
@@ -83,11 +83,11 @@ _INDEX_CACHE: dict = {}
 
 def _make_buffer(
     name: str,
-    shape: tuple[int, ...],
-    strides: tuple[int, ...],
+    shape: tuple[Dim, ...],
+    strides: tuple[Dim, ...],
     dtype: Any,
     space: str = "global",
-    offset: int = 0,
+    offset: Dim = 0,
 ) -> Buffer:
     key = (name, shape, strides, dtype, space, offset)
     cached = _BUFFER_CACHE.get(key)
@@ -102,7 +102,7 @@ def _make_buffer(
 
 def _make_axis(
     name: str,
-    extent: int,
+    extent: Dim,
     kind: str = "serial",
 ) -> Axis:
     key = (name, extent, kind)
@@ -116,7 +116,7 @@ def _make_axis(
     return axis
 
 
-def _make_index(terms: tuple, offset: int = 0) -> Index:
+def _make_index(terms: tuple, offset: Dim = 0) -> Index:
     key = (terms, offset)
     cached = _INDEX_CACHE.get(key)
     if cached is not None:
@@ -128,46 +128,30 @@ def _make_index(terms: tuple, offset: int = 0) -> Index:
     return index
 
 
-def _cshape(shape) -> tuple[int, ...]:
-    """Resolve a shape/strides tuple to concrete ints (fast path for ints)."""
+def _shape_tuple(shape) -> tuple[Dim, ...]:
+    """Normalize a shape/strides tuple; symbolic Dims are preserved."""
     try:
         cached = _SHAPE_CACHE.get(shape)
     except TypeError:
         cached = None
     if cached is not None:
         return cached
-    out = []
-    for dim in shape:
-        if type(dim) is int:
-            out.append(dim)
-        else:
-            try:
-                out.append(resolve(dim, {}))
-            except KeyError as exc:
-                raise UnsupportedKernel(f"symbolic shape {shape}: {exc}") from exc
-    result = tuple(out)
-    if type(shape) is tuple and all(type(d) is int for d in result):
-        if len(_SHAPE_CACHE) >= 4096:
-            _SHAPE_CACHE.clear()
+    result = tuple(shape)
+    if len(_SHAPE_CACHE) >= 4096:
+        _SHAPE_CACHE.clear()
+    try:
         _SHAPE_CACHE[shape] = result
+    except TypeError:
+        pass
     return result
 
 
-def _cdim(dim) -> int:
-    if type(dim) is int:
-        return dim
-    try:
-        return resolve(dim, {})
-    except KeyError as exc:
-        raise UnsupportedKernel(f"symbolic dim {dim!r}: {exc}") from exc
-
-
-def _contiguous_strides(shape: tuple[int, ...]) -> tuple[int, ...]:
+def _contiguous_strides(shape: tuple[Dim, ...]) -> tuple[Dim, ...]:
     cached = _STRIDES_CACHE.get(shape)
     if cached is not None:
         return cached
-    out = [0] * len(shape)
-    stride = 1
+    out: list[Dim] = [0] * len(shape)
+    stride: Dim = 1
     for i in range(len(shape) - 1, -1, -1):
         out[i] = stride
         dim = shape[i]
@@ -180,7 +164,7 @@ def _contiguous_strides(shape: tuple[int, ...]) -> tuple[int, ...]:
     return result
 
 
-def _fast_out_buffer(name: str, shape: tuple[int, ...], dtype: Any) -> Buffer:
+def _fast_out_buffer(name: str, shape: tuple[Dim, ...], dtype: Any) -> Buffer:
     return _make_buffer(name, shape, _contiguous_strides(shape), dtype)
 
 
@@ -193,7 +177,7 @@ def _const_from_resolved(resolved) -> Const:
 
 def _load_index_for(
     buf: Buffer,
-    out_shape: tuple[int, ...],
+    out_shape: tuple[Dim, ...],
     axis_names: list[str],
 ) -> Index:
     """Affine broadcast Index addressing `buf` at `out_shape` coordinates."""
@@ -203,7 +187,7 @@ def _load_index_for(
         return cached
     rank = len(out_shape)
     pad = rank - len(buf.shape)
-    terms: list[tuple[str, int]] = []
+    terms: list[tuple[str, Dim]] = []
     append = terms.append
     buf_shape = buf.shape
     buf_strides = buf.strides
@@ -235,10 +219,10 @@ def _resolve_inputs(bound, resolve, label: str):
         inputs.append(
             _make_buffer(
                 f"in{len(inputs)}",
-                _cshape(shape),
-                _cshape(strides),
+                _shape_tuple(shape),
+                _shape_tuple(strides),
                 base.dtype,
-                offset=_cdim(offset),
+                offset=offset,
             )
         )
     return inputs, index_of
@@ -261,13 +245,13 @@ def _reaches_in_group(nodes_set, start, target) -> bool:
 def copy_region(
     out_shape,
     in_strides,
-    in_offset: int,
+    in_offset: Dim,
     in_dtype: Any,
     out_dtype: Any | None = None,
 ) -> Region:
     """Build a degenerate region for a strided-view contiguous copy."""
-    shape = _cshape(out_shape)
-    strides = _cshape(in_strides)
+    shape = _shape_tuple(out_shape)
+    strides = _shape_tuple(in_strides)
     out = _make_buffer("out", shape, _contiguous_strides(shape), out_dtype or in_dtype)
     inp = _make_buffer("in", shape, strides, in_dtype)
     if any(dim == 0 for dim in shape):
@@ -279,7 +263,7 @@ def copy_region(
         Store(
             out,
             _make_index(out_terms),
-            Load(inp, _make_index(in_terms, _cdim(in_offset))),
+            Load(inp, _make_index(in_terms, in_offset)),
         ),
     )
     return Region("copy", buffers=(out, inp), body=tuple(_nested_for(axes, body)))
@@ -306,11 +290,11 @@ def elementwise_multi_region(nodes, terminals, resolve_input) -> Region:
             raise UnsupportedKernel(f"cannot compile {node.op}")
         if node.op is Op.DIV and {i.dtype.kind for i in node.inputs} & {"int", "bool"}:
             raise UnsupportedKernel("integer/bool division has no defined lowering yet")
-    out_shape = _cshape(terminals[0].shape)
+    out_shape = _shape_tuple(terminals[0].shape)
     rank = len(out_shape)
     outputs = []
     for t_idx, terminal in enumerate(terminals):
-        t_shape = _cshape(terminal.shape)
+        t_shape = _shape_tuple(terminal.shape)
         if t_shape != out_shape:
             raise ValueError("multi-output terminals must share the group shape")
         outputs.append(_fast_out_buffer(f"out{t_idx}", t_shape, terminal.dtype))
@@ -370,7 +354,7 @@ def elementwise_multi_region(nodes, terminals, resolve_input) -> Region:
 
 
 def _build_elementwise_region(nodes, terminal, resolve_input) -> Region:
-    out_shape = _cshape(terminal.shape)
+    out_shape = _shape_tuple(terminal.shape)
     out = _fast_out_buffer("out", out_shape, terminal.dtype)
     bound = bound_input_nodes(nodes)
     resolved_cache: dict = {}
@@ -425,7 +409,9 @@ def _build_elementwise_region(nodes, terminal, resolve_input) -> Region:
     )
 
 
-def _build_reduction_region(nodes, terminal, resolve_input) -> Region:
+def _build_reduction_region(
+    nodes, terminal, resolve_input, *, allow_f32_reduction_accum: bool = False
+) -> Region:
     reds = [n for n in nodes if FAMILY.get(n.op) == "reduction"]
     if len(reds) != 1:
         raise UnsupportedKernel("reduction groups hold exactly one reduction")
@@ -453,8 +439,8 @@ def _build_reduction_region(nodes, terminal, resolve_input) -> Region:
         epis = [n for n in epilogue_nodes if _reaches_in_group(in_group, terminal, n)]
         if any(FAMILY.get(n.op) != "elementwise" for n in epis):
             raise UnsupportedKernel("reduction epilogue must be elementwise")
-        red_out = _cshape(red.shape)
-        if _cshape(terminal.shape) != red_out:
+        red_out = _shape_tuple(red.shape)
+        if _shape_tuple(terminal.shape) != red_out:
             raise UnsupportedKernel(
                 f"reduction epilogue must end at a {red_out} elementwise node"
             )
@@ -474,8 +460,8 @@ def _build_reduction_region(nodes, terminal, resolve_input) -> Region:
         if n.op is Op.DIV and {i.dtype.kind for i in n.inputs} & {"int", "bool"}:
             raise UnsupportedKernel("integer/bool division has no defined lowering yet")
     (src,) = red.inputs
-    loop_shape = _cshape(src.shape)
-    out_shape = _cshape(red.shape)
+    loop_shape = _shape_tuple(src.shape)
+    out_shape = _shape_tuple(red.shape)
     axes = tuple(red.arg)
     if len(axes) + len(out_shape) != len(loop_shape):
         raise ValueError(
@@ -595,7 +581,10 @@ def _build_reduction_region(nodes, terminal, resolve_input) -> Region:
         _make_axis(f"i{ax}", loop_shape[ax], kind="reduction") for ax in reduced
     ]
     red_axis = red_axes[0] if len(red_axes) == 1 else tuple(red_axes)
-    acc_dtype = dtypes.float64 if red.dtype.kind == "float" else red.dtype
+    if red.dtype.kind == "float":
+        acc_dtype = red.dtype if allow_f32_reduction_accum else dtypes.float64
+    else:
+        acc_dtype = red.dtype
     reduce_stmt = Reduce("red", red.op, red_axis, of, red.dtype, acc_dtype)
     if terminal is not red:
         epi_expr: Any = epi_value(terminal, "red")
@@ -641,7 +630,7 @@ def _build_matmul_region(nodes, terminal, resolve_input) -> Region:
         idx = index_of.get(node)
         if idx is not None:
             return inputs[idx]
-        shape = _cshape(node.shape)
+        shape = _shape_tuple(node.shape)
         return _make_buffer(
             f"__{side}_operand",
             shape,
@@ -662,7 +651,7 @@ def _build_matmul_region(nodes, terminal, resolve_input) -> Region:
     (m, k1), (k2, cols) = a_shape[-2:], b_shape[-2:]
     if k1 != k2:
         raise ValueError(f"matmul inner dims differ: {k1} vs {k2}")
-    out_shape = _cshape(node.shape)
+    out_shape = _shape_tuple(node.shape)
     if batch + (m, cols) != out_shape:
         raise ValueError(f"matmul out shape {node.shape} != {batch + (m, cols)}")
 
@@ -750,7 +739,7 @@ def _build_matmul_region(nodes, terminal, resolve_input) -> Region:
             raise UnsupportedKernel(
                 "matmul terminal is neither the matmul nor its epilogue"
             )
-        if _cshape(terminal.shape) != out_shape:
+        if _shape_tuple(terminal.shape) != out_shape:
             raise UnsupportedKernel(
                 f"matmul epilogue must end at a {out_shape} elementwise node"
             )
@@ -860,19 +849,21 @@ def _build_matmul_region(nodes, terminal, resolve_input) -> Region:
 
 
 def _build_write_region(nodes, terminal, resolve_input) -> Region:
-    if len(nodes) != 1 or nodes[0].op is not Op.PAD:
-        raise UnsupportedKernel("write groups hold exactly one PAD node")
+    if len(nodes) != 1 or nodes[0].op not in (Op.PAD, Op.SLICE_WRITE):
+        raise UnsupportedKernel("write groups hold exactly one PAD/SLICE_WRITE node")
     node = nodes[0]
+    if node.op is Op.SLICE_WRITE:
+        return _build_slice_write_region(node, terminal, resolve_input)
     if terminal is not node:
         raise UnsupportedKernel("write group terminal must be the PAD node")
     resolved = resolve_input(node.inputs[0])
     if resolved[0] != "buf":
         raise UnsupportedKernel("pad over a scalar is deferred")
     _, _base, shape, strides, offset = resolved
-    shape_c = _cshape(shape)
-    strides_c = _cshape(strides)
-    offset_c = _cdim(offset)
-    out_shape = _cshape(node.shape)
+    shape_c = _shape_tuple(shape)
+    strides_c = _shape_tuple(strides)
+    offset_c = offset
+    out_shape = _shape_tuple(node.shape)
     dim = int(node.arg[0])
     start = int(node.arg[1])
     if len(shape_c) != len(out_shape):
@@ -882,7 +873,9 @@ def _build_write_region(nodes, terminal, resolve_input) -> Region:
     for axis, (src_dim, dst_dim) in enumerate(zip(shape_c, out_shape)):
         if axis != dim and src_dim != dst_dim:
             raise ValueError(f"pad input {shape_c} does not fit output {out_shape}")
-    if start < 0 or start + shape_c[dim] > out_shape[dim]:
+    if min_value(start) < 0 or max_value(start + shape_c[dim]) > max_value(
+        out_shape[dim]
+    ):
         raise ValueError(
             f"pad slice [{start}, {start + shape_c[dim]}) "
             f"does not fit axis {dim} of {out_shape}"
@@ -948,6 +941,54 @@ def _build_write_region(nodes, terminal, resolve_input) -> Region:
     )
 
 
+def _build_slice_write_region(node, terminal, resolve_input) -> Region:
+    if terminal is not node:
+        raise UnsupportedKernel("write group terminal must be the SLICE_WRITE node")
+    dim, start = node.arg
+    dim = int(dim)
+    resolved_dst = resolve_input(node.inputs[0])
+    resolved_src = resolve_input(node.inputs[1])
+    if resolved_dst[0] != "buf" or resolved_src[0] != "buf":
+        raise UnsupportedKernel("slice_write needs buffer inputs")
+    _, dst_base, dst_shape, dst_strides, dst_offset = resolved_dst
+    _, src_base, src_shape, src_strides, src_offset = resolved_src
+    if dst_offset != 0:
+        raise UnsupportedKernel("slice_write destination offset must be zero")
+    dst_shape = _shape_tuple(dst_shape)
+    dst_strides = _shape_tuple(dst_strides)
+    src_shape = _shape_tuple(src_shape)
+    src_strides = _shape_tuple(src_strides)
+    if len(dst_shape) != len(src_shape):
+        raise ValueError(f"slice_write rank mismatch: {src_shape} vs {dst_shape}")
+    if not 0 <= dim < len(dst_shape):
+        raise ValueError(f"slice_write dim {dim} out of range for {dst_shape}")
+    for axis, (a, b) in enumerate(zip(src_shape, dst_shape)):
+        if axis != dim and a != b:
+            raise ValueError(
+                f"slice_write non-slice dim {axis} mismatch: {a!r} vs {b!r}"
+            )
+    out = _make_buffer("out", dst_shape, dst_strides, dst_base.dtype, offset=0)
+    inp = _make_buffer("in0", src_shape, src_strides, src_base.dtype, offset=src_offset)
+    if any(dim_expr == 0 for dim_expr in src_shape):
+        return Region("write", buffers=(out, inp), body=())
+    axes = [_make_axis(f"i{j}", extent) for j, extent in enumerate(src_shape)]
+    src_terms = tuple(
+        (f"i{j}", stride) for j, stride in enumerate(src_strides) if stride != 0
+    )
+    dst_terms = tuple(
+        (f"i{j}", stride) for j, stride in enumerate(dst_strides) if stride != 0
+    )
+    offset_expr: Dim = 0
+    if start != 0:
+        offset_expr = start * dst_strides[dim]
+    store = Store(
+        out,
+        _make_index(dst_terms, offset_expr),
+        Load(inp, _make_index(src_terms, src_offset)),
+    )
+    return Region("write", buffers=(out, inp), body=tuple(_nested_for(axes, (store,))))
+
+
 def split_matmul_group(nodes, node):
     """Split a matmul group's non-MATMUL nodes into prologue/epilogue sides.
 
@@ -1004,7 +1045,13 @@ def split_reduction_group(nodes, red):
     return prologue_nodes, epilogue_nodes
 
 
-def build_region(nodes, terminal, resolve_input) -> Region:
+def build_region(
+    nodes,
+    terminal,
+    resolve_input,
+    *,
+    allow_f32_reduction_accum: bool = False,
+) -> Region:
     """Build a region program for one scheduled composed-group terminal.
 
     Dispatches on the group's core op and emits the `Region` program directly
@@ -1016,7 +1063,12 @@ def build_region(nodes, terminal, resolve_input) -> Region:
     if any(FAMILY.get(node.op) == "heavy" for node in nodes):
         return _build_matmul_region(nodes, terminal, resolve_input)
     if any(FAMILY.get(node.op) == "reduction" for node in nodes):
-        return _build_reduction_region(nodes, terminal, resolve_input)
+        return _build_reduction_region(
+            nodes,
+            terminal,
+            resolve_input,
+            allow_f32_reduction_accum=allow_f32_reduction_accum,
+        )
     if any(FAMILY.get(node.op) == "write" for node in nodes):
         return _build_write_region(nodes, terminal, resolve_input)
     for node in nodes:
