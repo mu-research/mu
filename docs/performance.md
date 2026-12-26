@@ -646,6 +646,14 @@ fixture. Process peak RSS includes interpreter/compiler-cache overhead and is no
 directly comparable to the executor `peak_live_bytes` column for recompute.
 These are measurements on the development host, not assertions checked by CI.
 
+Comparing backends: CPU cached decode is 2.30x faster than Metal cached decode
+(0.205 vs 0.472 ms/token; 4870 vs 2119 tok/s), and CPU full recompute is 2.89x
+faster than Metal full recompute (5.487 vs 15.863 ms/token). This is expected
+for the Stage 4a correctness-first spike: symbolic Metal kernels use the serial
+generic lowering and synchronous per-region dispatch, while CPU uses the
+existing optimized region schedules; Metal performance optimization is deferred
+to Step 2.
+
 ## Reading the numbers
 
 
