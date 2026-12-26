@@ -22,6 +22,9 @@ autograd, and a compiled C backend with zero runtime dependencies.
   composed groups onto the one region IR (3.5a-1 through 3.5c).
 - [Trace & interpretability contract](trace-interpretability.md) — Layer 1
   taps, derived monitors, interventions, `stop_grad`, and deferred work.
+- [Stage 4a symbolic shapes & KV-cache contract](stage4-symbolic-kv-contract.md)
+  — proposed symbolic shapes, persistent state, and KV-cache decode across CPU
+  and Metal.
 - [Duplication audit](duplication-audit.md) — where one decision is implemented
   more than once, which copies are deliberate, and the collapse order.
 - [Performance](performance.md) — workloads, commands, measured numbers, and
