@@ -6,7 +6,6 @@ import pytest
 from mu.backends.c.region import lower_region
 from mu.executor.interpreter import Executor
 from mu.region_groups import build_region
-from mu.region_ir import UnsupportedKernel
 from mu.scheduler import Scheduler
 from mu.stitch import Op, Stitch
 from mu.storage import Handle
@@ -99,8 +98,9 @@ def test_matmul_bool_falls_back_to_interp():
     assert out.data == [1, 1, 0, 0]
 
 
-def test_build_region_matmul_rejects():
+def test_build_region_matmul_terminal_and_symbolic():
     from mu.dim import Var
+    from mu.stitch import Node
 
     a = Tensor([[1.0, 2.0]])
     b = Tensor([[1.0], [2.0]])
@@ -108,13 +108,17 @@ def test_build_region_matmul_rejects():
     (node,) = [n for n in stitch.topo_sort() if n.op is Op.MATMUL]
     with pytest.raises(ValueError, match="terminal"):
         build_region([], node, lambda n: None)
-    bv = Var("B")
-    with pytest.raises(UnsupportedKernel, match="symbolic"):
-        build_region(
-            [node],
-            node,
-            lambda n: ("buf", None, (bv, 1), (1, 1), 0),
-        )
+    x = Tensor([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]])
+    w = Tensor([[1.0], [2.0]])
+    bv = Var("B", lo=1, hi=3)
+    sym_node = Node(op=Op.MATMUL, inputs=[x.node, w.node], shape=(bv, 1), dtype=x.dtype)
+    resolved = {
+        x.node: ("buf", x.buffer, (bv, 2), (2, 1), 0),
+        w.node: ("buf", w.buffer, (2, 1), (1, 1), 0),
+    }
+    region = build_region([sym_node], sym_node, lambda n: resolved[n])
+    assert region.sym_params == (bv,)
+    assert region.buffers[0].shape == (bv, 1)
 
 
 def test_w2_end_to_end_compiled():

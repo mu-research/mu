@@ -7,6 +7,7 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
+from mu.dim import render_dim
 from mu.region_ir import (
     Axis,
     Buffer,
@@ -46,6 +47,12 @@ _FUNCS = {
     Op.TANH: "tanh",
 }
 _IDENT_RE = re.compile(r"[^A-Za-z0-9_]")
+
+
+def _as_int(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise UnsupportedKernel(f"expected concrete int, got {value!r}")
+    return value
 
 
 def _is_f32(dtype: Any) -> bool:
@@ -172,7 +179,7 @@ class _Emitter:
             child_axes = dict(axes)
             child_axes[stmt.axis.name] = av
             lines.append(
-                f"{pad}for (int {av} = 0; {av} < {int(stmt.axis.extent)}; ++{av}) {{"
+                f"{pad}for (int {av} = 0; {av} < {_as_int(stmt.axis.extent)}; ++{av}) {{"
             )
             for child in stmt.body:
                 self.stmt(child, lines, pad + "  ", child_axes, refs)
@@ -196,7 +203,7 @@ class _Emitter:
                 av = self.fresh("i", ax.name)
                 child_axes[ax.name] = av
                 lines.append(
-                    f"{pad}for (int {av} = 0; {av} < {int(ax.extent)}; ++{av}) {{"
+                    f"{pad}for (int {av} = 0; {av} < {_as_int(ax.extent)}; ++{av}) {{"
                 )
             of = self.expr(stmt.of, child_axes, refs)
             tmp = self.fresh("t", "red")
@@ -479,6 +486,7 @@ class MetalKernelSpec:
     label: str
     scratch_bytes: int
     empty: bool = False
+    symbolic: bool = False
 
 
 def _label(region: Region) -> str:
@@ -490,10 +498,244 @@ def _label(region: Region) -> str:
     return f"region.{region.name}[{dims}]"
 
 
+def _lower_symbolic_region(region: Region) -> MetalKernelSpec:
+    """Serial generic Metal lowering for symbolic Regions (static path unchanged)."""
+    emitter = _Emitter(region, None)
+    sym_map = {var.name: f"sym_vals[{i}]" for i, var in enumerate(region.sym_params)}
+    buffer_ids = emitter.buffer_ids
+    scratch_ids = emitter.scratch_ids
+    counter = [0]
+
+    def fresh(prefix: str) -> str:
+        counter[0] += 1
+        return f"mu_{prefix}_{counter[0]}"
+
+    def dim_expr(value) -> str:
+        return render_dim(value, sym_map)
+
+    def index_expr(index, axes: dict[str, str]) -> str:
+        terms: list[str] = []
+        for axis, stride in index.terms:
+            if axis not in axes:
+                raise UnsupportedKernel(f"index axis {axis!r} is not in scope")
+            if stride == 0:
+                continue
+            terms.append(f"(({axes[axis]})*({dim_expr(stride)}))")
+        if index.offset != 0:
+            terms.append(dim_expr(index.offset))
+        return " + ".join(terms) if terms else "0"
+
+    def value_expr(value, axes: dict[str, str], refs: dict[str, str]) -> str:
+        if isinstance(value, Const):
+            return _literal(value.value, value.dtype)
+        if isinstance(value, Load):
+            if (
+                value.buffer.name not in buffer_ids
+                and value.buffer.name not in scratch_ids
+            ):
+                raise UnsupportedKernel(f"undeclared buffer {value.buffer.name!r}")
+            ident = buffer_ids.get(
+                value.buffer.name, scratch_ids.get(value.buffer.name)
+            )
+            return f"{ident}[{index_expr(value.index, axes)}]"
+        if isinstance(value, Ref):
+            if value.name not in refs:
+                raise UnsupportedKernel(f"ref {value.name!r} is not in scope")
+            return refs[value.name]
+        if isinstance(value, Elem):
+            if value.op is Op.EQ:
+                left = value_expr(value.args[0], axes, refs)
+                right = value_expr(value.args[1], axes, refs)
+                return f"(({left}) == ({right}))"
+            if value.op in UNARY_ELEM_OPS:
+                arg = value_expr(value.args[0], axes, refs)
+                return f"((float)({_FUNCS[value.op]}((float)({arg}))))"
+            if value.op not in _INFIX:
+                raise UnsupportedKernel(f"unsupported Metal op {value.op}")
+            left = value_expr(value.args[0], axes, refs)
+            right = value_expr(value.args[1], axes, refs)
+            return f"((float)(((float)({left})) {_INFIX[value.op]} ((float)({right}))))"
+        raise UnsupportedKernel(f"unsupported Metal value {type(value).__name__}")
+
+    def emit(
+        stmts, lines: list[str], pad: str, axes: dict[str, str], refs: dict[str, str]
+    ) -> None:
+        for stmt in stmts:
+            if isinstance(stmt, For):
+                if stmt.axis.kind == "reduction":
+                    raise UnsupportedKernel("reduction axis in For")
+                av = fresh("i")
+                child_axes = dict(axes)
+                child_axes[stmt.axis.name] = av
+                lines.append(
+                    f"{pad}for (int {av} = 0; {av} < ({dim_expr(stmt.axis.extent)}); ++{av}) {{"
+                )
+                emit(stmt.body, lines, pad + "  ", child_axes, refs)
+                lines.append(f"{pad}}}")
+                continue
+            if isinstance(stmt, Let):
+                name = fresh("v")
+                value = value_expr(stmt.value, axes, refs)
+                lines.append(f"{pad}float {name} = {value};")
+                refs[stmt.name] = name
+                continue
+            if isinstance(stmt, Reduce):
+                name = fresh("red")
+                red_axes = stmt.axis if isinstance(stmt.axis, tuple) else (stmt.axis,)
+                init = "0.0f" if stmt.kind is Op.SUM else "-INFINITY"
+                lines.append(f"{pad}float {name} = {init};")
+                child_axes = dict(axes)
+                for ax in red_axes:
+                    av = fresh("i")
+                    child_axes[ax.name] = av
+                    lines.append(
+                        f"{pad}for (int {av} = 0; {av} < ({dim_expr(ax.extent)}); ++{av}) {{"
+                    )
+                    pad += "  "
+                of = value_expr(stmt.of, child_axes, refs)
+                if stmt.kind is Op.SUM:
+                    lines.append(f"{pad}{name} += {of};")
+                else:
+                    tmp = fresh("maxv")
+                    lines.append(f"{pad}float {tmp} = {of};")
+                    lines.append(f"{pad}if ({tmp} > {name}) {name} = {tmp};")
+                for _ in red_axes:
+                    pad = pad[:-2]
+                    lines.append(f"{pad}}}")
+                refs[stmt.name] = name
+                continue
+            if isinstance(stmt, Store):
+                ident = buffer_ids.get(
+                    stmt.buffer.name, scratch_ids.get(stmt.buffer.name)
+                )
+                if ident is None:
+                    raise UnsupportedKernel(f"undeclared buffer {stmt.buffer.name!r}")
+                idx = index_expr(stmt.index, axes)
+                value = value_expr(stmt.value, axes, refs)
+                ctype = _msl_type(stmt.buffer.dtype)
+                lines.append(f"{pad}{ident}[{idx}] = ({ctype})({value});")
+                continue
+            if isinstance(stmt, Matmul):
+                for label, buf, needed in (
+                    ("a", stmt.a, stmt.a_expr is None),
+                    ("b", stmt.b, stmt.b_expr is None),
+                    ("c", stmt.c, True),
+                ):
+                    if (
+                        needed
+                        and buf.name not in buffer_ids
+                        and buf.name not in scratch_ids
+                    ):
+                        raise UnsupportedKernel(
+                            f"matmul {label} buffer {buf.name!r} is undeclared"
+                        )
+                a_ident = buffer_ids.get(stmt.a.name, scratch_ids.get(stmt.a.name))
+                b_ident = buffer_ids.get(stmt.b.name, scratch_ids.get(stmt.b.name))
+                c_ident = buffer_ids.get(stmt.c.name, scratch_ids.get(stmt.c.name))
+                row = fresh("mm_i")
+                col = fresh("mm_j")
+                kdim = fresh("mm_k")
+                acc = fresh("mm_acc")
+                lines.append(f"{pad}{{")
+                lines.append(
+                    f"{pad}  int mu_abase = ({index_expr(stmt.a_index, axes)});"
+                )
+                lines.append(
+                    f"{pad}  int mu_bbase = ({index_expr(stmt.b_index, axes)});"
+                )
+                lines.append(
+                    f"{pad}  int mu_cbase = ({index_expr(stmt.c_index, axes)});"
+                )
+                lines.append(
+                    f"{pad}  for (int {row} = 0; {row} < ({dim_expr(stmt.m)}); ++{row}) {{"
+                )
+                lines.append(
+                    f"{pad}    for (int {col} = 0; {col} < ({dim_expr(stmt.n)}); ++{col}) {{"
+                )
+                lines.append(f"{pad}      float {acc} = 0.0f;")
+                lines.append(
+                    f"{pad}      for (int {kdim} = 0; {kdim} < ({dim_expr(stmt.k)}); ++{kdim}) {{"
+                )
+                mm_axes = dict(axes)
+                mm_axes[MM_ROW_AXIS] = row
+                mm_axes[MM_COL_AXIS] = col
+                mm_axes[MM_K_AXIS] = kdim
+                if stmt.a_expr is not None:
+                    a_val = value_expr(stmt.a_expr, mm_axes, refs)
+                else:
+                    a_val = (
+                        f"{a_ident}[mu_abase + ({row})*({dim_expr(stmt.a_strides[0])})"
+                        f" + ({kdim})*({dim_expr(stmt.a_strides[1])})]"
+                    )
+                if stmt.b_expr is not None:
+                    b_val = value_expr(stmt.b_expr, mm_axes, refs)
+                else:
+                    b_val = (
+                        f"{b_ident}[mu_bbase + ({kdim})*({dim_expr(stmt.b_strides[0])})"
+                        f" + ({col})*({dim_expr(stmt.b_strides[1])})]"
+                    )
+                lines.append(
+                    f"{pad}        {acc} += (float)({a_val}) * (float)({b_val});"
+                )
+                lines.append(f"{pad}      }}")
+                if stmt.epilogue is not None:
+                    epi_axes = dict(axes)
+                    epi_axes[MM_ROW_AXIS] = row
+                    epi_axes[MM_COL_AXIS] = col
+                    epi_refs = dict(refs)
+                    epi_refs[MM_ACCUM] = acc
+                    out_val = value_expr(stmt.epilogue, epi_axes, epi_refs)
+                else:
+                    out_val = acc
+                c_idx = (
+                    f"mu_cbase + ({row})*({dim_expr(stmt.c_strides[0])})"
+                    f" + ({col})*({dim_expr(stmt.c_strides[1])})"
+                )
+                op = "+=" if stmt.accumulate else "="
+                lines.append(f"{pad}      {c_ident}[{c_idx}] {op} (float)({out_val});")
+                lines.append(f"{pad}    }}")
+                lines.append(f"{pad}  }}")
+                lines.append(f"{pad}}}")
+                continue
+            raise UnsupportedKernel(f"unsupported Metal stmt {type(stmt).__name__}")
+
+    params: list[str] = []
+    for index, buf in enumerate(region.buffers):
+        params.append(
+            f"device {_msl_type(buf.dtype)}* {buffer_ids[buf.name]} [[buffer({index})]]"
+        )
+    sym_index = len(region.buffers)
+    params.append(f"constant int* sym_vals [[buffer({sym_index})]]")
+    lines = [
+        "#include <metal_stdlib>",
+        "using namespace metal;",
+        f"kernel void mu_kernel({', '.join(params)}) {{",
+    ]
+    for buf in region.scratch:
+        lines.append(
+            f"  threadgroup float {scratch_ids[buf.name]}[{_as_int(buf.numel)}];"
+        )
+    emit(region.body, lines, "  ", {}, {})
+    lines.append("}")
+    return MetalKernelSpec(
+        source="\n".join(lines) + "\n",
+        function="mu_kernel",
+        work_items=1,
+        groups=1,
+        threads_per_threadgroup=1,
+        label=_label(region),
+        scratch_bytes=emitter.scratch_bytes,
+        empty=not region.body,
+        symbolic=True,
+    )
+
+
 def lower_region(
     region: Region, device_limits: dict[str, Any] | None = None
 ) -> MetalKernelSpec:
     _validate(region, device_limits)
+    if region.sym_params:
+        return _lower_symbolic_region(region)
     emitter = _Emitter(region, device_limits)
     mapped, leaf = _leading_axes(region)
     special_matmul = False
@@ -515,24 +757,31 @@ def lower_region(
     ]
     for buf in region.scratch:
         lines.append(
-            f"  threadgroup float {emitter.scratch_ids[buf.name]}[{int(buf.numel)}];"
+            f"  threadgroup float {emitter.scratch_ids[buf.name]}[{_as_int(buf.numel)}];"
         )
 
     if special_matmul and matmul is not None:
         work_items = 1
         for ax in mapped:
-            work_items *= int(ax.extent)
-        work_items *= matmul.m * matmul.n
+            work_items *= _as_int(ax.extent)
+        work_items *= _as_int(matmul.m) * _as_int(matmul.n)
         lines.append("  uint mu_tid_v = mu_tid;")
         lines.append(f"  if (mu_tid_v >= {work_items}u) return;")
         lines.append("  int mu_rem = (int)mu_tid_v;")
-        lines.append(f"  int mu_mm_col = mu_rem % {matmul.n}; mu_rem /= {matmul.n};")
-        lines.append(f"  int mu_mm_row = mu_rem % {matmul.m}; mu_rem /= {matmul.m};")
+        lines.append(
+            f"  int mu_mm_col = mu_rem % {_as_int(matmul.n)}; "
+            f"mu_rem /= {_as_int(matmul.n)};"
+        )
+        lines.append(
+            f"  int mu_mm_row = mu_rem % {_as_int(matmul.m)}; "
+            f"mu_rem /= {_as_int(matmul.m)};"
+        )
         axes: dict[str, str] = {}
         for ax in mapped:
             av = emitter.fresh("i", ax.name)
             lines.append(
-                f"  int {av} = mu_rem % {int(ax.extent)}; mu_rem /= {int(ax.extent)};"
+                f"  int {av} = mu_rem % {_as_int(ax.extent)}; "
+                f"mu_rem /= {_as_int(ax.extent)};"
             )
             axes[ax.name] = av
         axes[MM_ROW_AXIS] = "mu_mm_row"
@@ -549,7 +798,7 @@ def lower_region(
     else:
         work_items = 1
         for ax in mapped:
-            work_items *= int(ax.extent)
+            work_items *= _as_int(ax.extent)
         lines.append("  uint mu_tid_v = mu_tid;")
         lines.append(f"  if (mu_tid_v >= {work_items}u) return;")
         axes = {}
@@ -558,7 +807,8 @@ def lower_region(
             for ax in reversed(mapped):
                 av = emitter.fresh("i", ax.name)
                 lines.append(
-                    f"  int {av} = mu_rem % {int(ax.extent)}; mu_rem /= {int(ax.extent)};"
+                    f"  int {av} = mu_rem % {_as_int(ax.extent)}; "
+                    f"mu_rem /= {_as_int(ax.extent)};"
                 )
                 axes[ax.name] = av
         refs: dict[str, str] = {}

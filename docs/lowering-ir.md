@@ -513,14 +513,22 @@ backward/benchmarks (1c) follow.
 **Goal:** incremental decode without recompiling per step, designed across CPU
 and Metal (so async buffers/command buffers are not retrofitted).
 
-- Support symbolic dimensions through the iteration IR and kernel cache key.
-- Carry a KV cache with an appending sequence dimension.
+Stage 4 is split into two contracts/gates:
 
-**Acceptance:** cached decode matches recompute within the recorded oracle
-tolerance; the kernel cache does not grow per decode step.
+- **Stage 4a — symbolic shapes, persistent state, and KV-cache decode (CPU and
+  Metal):** [the Stage 4a contract](symbolic-kv-contract.md).
+  Support symbolic outer dimensions through the Region IR and kernel cache key,
+  add in-place persistent state (`Op.SLICE_WRITE`/pinned state slots), and carry
+  a standard KV cache with an appending sequence dimension across CPU and Metal.
 
-**Gate:** decode launches and compile count per generated token on a named
-generation workload.
+  **Acceptance:** cached decode matches recompute within the recorded oracle
+  tolerance; the kernel cache does not grow per decode step.
+
+  **Gate:** decode launches and compile count per generated token on a named
+  generation workload.
+- **Stage 4b — open-weight dense LLM stack (separate contract, after 4a):**
+  `GATHER`/`SCATTER_ADD`, RMSNorm/RoPE/SwiGLU/GQA, `fp16`/`bf16`, quantization,
+  `safetensors` loader, `QuantizedKVCache`, and manual model benchmarks.
 
 ## Triggers
 
@@ -532,7 +540,7 @@ Stage order is fixed, but each stage matters when a workload pulls it:
 | Vocab `N * V` one-hot memory dominates | gather / scatter-add kind |
 | Attention score memory dominates at long sequence | Stage 3 |
 | bf16 or mixed precision is requested | cast kind, explicit dtype promotion |
-| KV-cache decode becomes a named workload | Stage 4 |
+| KV-cache decode becomes a named workload | Stage 4a (symbolic shapes + KV cache) |
 | Second backend (Apple Silicon Metal approved 2026-12-18) | prove the IR lowers twice: thin static-shape Metal spike after 3.5c and trace Layer 1, before Stage 4 |
 | Need to inspect or intervene on intermediate activations | trace & interpretability Layer 1 (`docs/trace-interpretability.md`) |
 | Dozens of distinct structural gaps appear | revisit the granularity of the IR |

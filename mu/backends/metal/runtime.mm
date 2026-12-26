@@ -3,8 +3,10 @@
 // Exposes a CPython extension with:
 //   - MetalBufferOwner: retained shared-memory MTLBuffer implementing PyBufferProcs
 //   - compile_pipeline(source, name): compile MSL and return an opaque capsule
-//   - run_pipeline(capsule, buffers, offsets, groups, threads, label): submit a
-//     serial compute dispatch, wait, and report Metal errors as RuntimeError
+//   - run_pipeline(capsule, buffers, offsets, groups, threads, label, sym):
+//     submit a compute dispatch (optional int32 symbol vector at the next
+//     buffer index), wait, and report Metal errors as RuntimeError
+//   - run_sequence(calls): submit ordered dispatches in one command buffer
 //   - available()/device_info()/limits for device discovery.
 //
 // All command-buffer submissions wait synchronously in Step 1a. Buffers are
@@ -306,6 +308,37 @@ static PyObject *py_compile_pipeline(PyObject *, PyObject *args) {
     }
 }
 
+static bool parse_sym_values(PyObject *sym_obj, Py_ssize_t nbuffers,
+                             std::vector<int32_t> &out) {
+    out.clear();
+    if (sym_obj == nullptr || sym_obj == Py_None) {
+        return true;
+    }
+    PyObject *sym_seq = PySequence_Fast(sym_obj, "sym_vals must be a sequence");
+    if (sym_seq == nullptr) {
+        return false;
+    }
+    Py_ssize_t nsym = PySequence_Fast_GET_SIZE(sym_seq);
+    if (nbuffers + (nsym > 0 ? 1 : 0) > 31) {
+        Py_DECREF(sym_seq);
+        PyErr_SetString(PyExc_ValueError, "too many Metal buffer bindings");
+        return false;
+    }
+    for (Py_ssize_t si = 0; si < nsym; ++si) {
+        long long val = PyLong_AsLongLong(PySequence_Fast_GET_ITEM(sym_seq, si));
+        if ((val == -1 && PyErr_Occurred()) || val < INT32_MIN || val > INT32_MAX) {
+            if (!PyErr_Occurred()) {
+                PyErr_SetString(PyExc_ValueError, "sym_vals out of int32 range");
+            }
+            Py_DECREF(sym_seq);
+            return false;
+        }
+        out.push_back((int32_t)val);
+    }
+    Py_DECREF(sym_seq);
+    return true;
+}
+
 static PyObject *py_run_pipeline(PyObject *, PyObject *args) {
     PyObject *capsule = nullptr;
     PyObject *buffers_obj = nullptr;
@@ -313,8 +346,9 @@ static PyObject *py_run_pipeline(PyObject *, PyObject *args) {
     unsigned long long groups = 0;
     unsigned long long threads = 0;
     const char *label = nullptr;
-    if (!PyArg_ParseTuple(args, "OOOKKs", &capsule, &buffers_obj, &offsets_obj,
-                          &groups, &threads, &label)) {
+    PyObject *sym_obj = nullptr;
+    if (!PyArg_ParseTuple(args, "OOOKKs|O", &capsule, &buffers_obj, &offsets_obj,
+                          &groups, &threads, &label, &sym_obj)) {
         return nullptr;
     }
     void *pipeline_ptr = PyCapsule_GetPointer(capsule, "mu.metal.pipeline");
@@ -347,6 +381,12 @@ static PyObject *py_run_pipeline(PyObject *, PyObject *args) {
         Py_DECREF(buffers);
         Py_DECREF(offsets);
         PyErr_SetString(PyExc_ValueError, "groups and threads must be positive");
+        return nullptr;
+    }
+    std::vector<int32_t> sym_values;
+    if (!parse_sym_values(sym_obj, nbuffers, sym_values)) {
+        Py_DECREF(buffers);
+        Py_DECREF(offsets);
         return nullptr;
     }
     @autoreleasepool {
@@ -403,6 +443,11 @@ static PyObject *py_run_pipeline(PyObject *, PyObject *args) {
             id<MTLBuffer> buf = (__bridge id<MTLBuffer>)owner->buffer;
             [encoder setBuffer:buf offset:(NSUInteger)offset atIndex:(NSUInteger)i];
         }
+        if (!sym_values.empty()) {
+            [encoder setBytes:sym_values.data()
+                       length:sym_values.size() * sizeof(int32_t)
+                      atIndex:(NSUInteger)nbuffers];
+        }
         [encoder dispatchThreadgroups:MTLSizeMake(groups, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
         [encoder endEncoding];
@@ -431,6 +476,7 @@ struct MuSequenceCall {
     unsigned long long threads = 0;
     std::string label;
     bool barrier = false;
+    std::vector<int32_t> sym_values;
 };
 
 static void release_call_refs(std::vector<MuSequenceCall> &calls) {
@@ -461,11 +507,12 @@ static PyObject *py_run_sequence(PyObject *, PyObject *args) {
             Py_DECREF(calls_seq);
             return nullptr;
         }
-        if (PySequence_Fast_GET_SIZE(fields) != 7) {
+        Py_ssize_t nfields = PySequence_Fast_GET_SIZE(fields);
+        if (nfields != 7 && nfields != 8) {
             Py_DECREF(fields);
             release_call_refs(calls);
             Py_DECREF(calls_seq);
-            PyErr_SetString(PyExc_ValueError, "call needs 7 fields");
+            PyErr_SetString(PyExc_ValueError, "call needs 7 or 8 fields");
             return nullptr;
         }
         MuSequenceCall call;
@@ -476,6 +523,7 @@ static PyObject *py_run_sequence(PyObject *, PyObject *args) {
         PyObject *threads_obj = PySequence_Fast_GET_ITEM(fields, 4);
         PyObject *label_obj = PySequence_Fast_GET_ITEM(fields, 5);
         PyObject *barrier_obj = PySequence_Fast_GET_ITEM(fields, 6);
+        PyObject *sym_obj = nfields == 8 ? PySequence_Fast_GET_ITEM(fields, 7) : nullptr;
         call.pipeline = PyCapsule_GetPointer(pipeline_obj, "mu.metal.pipeline");
         if (call.pipeline == nullptr) {
             Py_DECREF(fields);
@@ -559,6 +607,12 @@ static PyObject *py_run_sequence(PyObject *, PyObject *args) {
             Py_DECREF(calls_seq);
             return nullptr;
         }
+        if (!parse_sym_values(sym_obj, nbuffers, call.sym_values)) {
+            Py_DECREF(fields);
+            release_call_refs(calls);
+            Py_DECREF(calls_seq);
+            return nullptr;
+        }
         Py_DECREF(fields);
         calls.push_back(std::move(call));
     }
@@ -595,6 +649,11 @@ static PyObject *py_run_sequence(PyObject *, PyObject *args) {
                 long long offset = PyLong_AsLongLong(off_obj);
                 id<MTLBuffer> buf = (__bridge id<MTLBuffer>)owner->buffer;
                 [encoder setBuffer:buf offset:(NSUInteger)offset atIndex:(NSUInteger)bi];
+            }
+            if (!call.sym_values.empty()) {
+                [encoder setBytes:call.sym_values.data()
+                           length:call.sym_values.size() * sizeof(int32_t)
+                          atIndex:(NSUInteger)nbuffers];
             }
             [encoder dispatchThreadgroups:MTLSizeMake(call.groups, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(call.threads, 1, 1)];

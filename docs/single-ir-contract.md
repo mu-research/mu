@@ -258,8 +258,11 @@ No performance claim without a before/after number on a named workload.
    seam twice and forces `Buffer`/memory-space/program-replay abstractions to
    face async command buffers before Stage 4 symbolic shapes and KV-cache decode
    are designed.
-7. **Stage 4** designs symbolic dimensions and KV-cache decode once across CPU
-   and Metal rather than retrofitting async buffers later.
+7. **Stage 4a** designs symbolic dimensions, persistent state, and KV-cache
+   decode once across CPU and Metal rather than retrofitting async buffers
+   later; see [the Stage 4a contract](symbolic-kv-contract.md). **Stage
+   4b** (open-weight dense LLM ops, quantization, safetensors, and manual model
+   benchmarks) follows as a separate contract after Stage 4a's gates pass.
 
 No stage starts before the previous stage's gate is green. No Metal code is
 written during 3.5a-c or trace Layer 1.
@@ -269,7 +272,7 @@ written during 3.5a-c or trace Layer 1.
 - No new fused patterns, mask kinds, ops, or model features.
 - No GPU/Metal code or second-backend scaffolding in the 3.5 migration itself;
   the thin Metal spike is the separate approved stage after 3.5c.
-- No symbolic/dynamic shapes (Stage 4).
+- No symbolic/dynamic shapes (Stage 4a).
 - No replacement of the interpreter oracle, the composed semantic path, or
   `Tensor.softmax`.
 - No new dependencies and no unrelated refactors.

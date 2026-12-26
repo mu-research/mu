@@ -16,6 +16,7 @@ import os
 import sys
 from typing import Any
 
+from mu.dim import render_dim
 from mu.region_ir import (
     Axis,
     For,
@@ -54,6 +55,12 @@ _FUNCS = {
 }
 
 Value = Const | Load | Ref | Elem
+
+
+def _as_int(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise UnsupportedKernel(f"expected concrete int, got {value!r}")
+    return value
 
 
 def _c_cast(dtype: Any) -> str:
@@ -140,9 +147,10 @@ def _matmul_region_threads(st: Matmul, want: int | None = None) -> int:
     if want <= 1:
         return 1
     min_work = _matmul_min_work()
-    if st.m * st.n * st.k < min_work or st.m <= 1:
+    m, n, k = _as_int(st.m), _as_int(st.n), _as_int(st.k)
+    if m * n * k < min_work or m <= 1:
         return 1
-    return min(want, st.m)
+    return min(want, m)
 
 
 def _flat_region_threads(work: int, rows: int, want: int | None = None) -> int:
@@ -222,7 +230,254 @@ def lower_region(region: Region, *, matmul_schedule: str = "tuned") -> str:
     return source
 
 
+def _lower_symbolic_region(region: Region) -> str:
+    """Serial generic C lowering for symbolic Regions (static paths unchanged)."""
+    buffer_names = {b.name for b in region.buffers} | {b.name for b in region.scratch}
+    buffer_by_name = {b.name: b for b in (*region.buffers, *region.scratch)}
+    if any(name.startswith("mu_") for name in buffer_names):
+        raise ValueError(
+            "names starting with 'mu_' are reserved for lowering temporaries"
+        )
+    if "sym_vals" in buffer_names:
+        raise ValueError("buffer name 'sym_vals' is reserved")
+    sym_map = {var.name: f"sym_vals[{i}]" for i, var in enumerate(region.sym_params)}
+    buffer_c = {
+        b.name: _c_type(b.dtype.kind, b.dtype.bits)
+        for b in (*region.buffers, *region.scratch)
+    }
+    taken: set[str] = set(buffer_names) | {"sym_vals"}
+    counter = [0]
+
+    def fresh(prefix: str) -> str:
+        counter[0] += 1
+        return f"mu_{prefix}_{counter[0]}"
+
+    def take_local(name: str) -> str:
+        if name in taken:
+            raise ValueError(f"name {name!r} collides with another name")
+        taken.add(name)
+        return name
+
+    def dim_expr(value) -> str:
+        return render_dim(value, sym_map)
+
+    def index_expr(index, axes: dict[str, str]) -> str:
+        terms: list[str] = []
+        for axis, stride in index.terms:
+            if axis not in axes:
+                raise ValueError(f"index axis {axis!r} is not in scope")
+            if stride == 0:
+                continue
+            terms.append(f"(({axes[axis]})*({dim_expr(stride)}))")
+        if index.offset != 0:
+            terms.append(dim_expr(index.offset))
+        return " + ".join(terms) if terms else "0"
+
+    def value_dtype(value):
+        if isinstance(value, (Const, Elem)):
+            return value.dtype
+        if isinstance(value, Load):
+            return value.buffer.dtype
+        raise TypeError(f"value {type(value).__name__} has no dtype here")
+
+    def value_expr(value, axes: dict[str, str], refs: dict[str, str]) -> str:
+        if isinstance(value, Const):
+            return _literal(value.value, value.dtype)
+        if isinstance(value, Load):
+            if value.buffer.name not in buffer_names:
+                raise ValueError(f"load from undeclared buffer {value.buffer.name!r}")
+            return f"{value.buffer.name}[{index_expr(value.index, axes)}]"
+        if isinstance(value, Ref):
+            if value.name not in refs:
+                raise ValueError(f"ref {value.name!r} is not in scope")
+            return refs[value.name]
+        if isinstance(value, Elem):
+            if value.op in UNARY_ELEM_OPS:
+                arg = value_expr(value.args[0], axes, refs)
+                text = f"{_FUNCS[value.op]}({arg})"
+            elif value.op is Op.EQ:
+                left = value_expr(value.args[0], axes, refs)
+                right = value_expr(value.args[1], axes, refs)
+                text = f"(({left}) == ({right}))"
+            else:
+                if value.op not in _INFIX:
+                    raise UnsupportedKernel(f"unsupported C op {value.op}")
+                left = value_expr(value.args[0], axes, refs)
+                right = value_expr(value.args[1], axes, refs)
+                text = f"({left} {_INFIX[value.op]} {right})"
+            ctype = _c_type(value.dtype.kind, value.dtype.bits)
+            return f"({ctype})({text})"
+        raise TypeError(f"unsupported region value {type(value).__name__}")
+
+    def emit(
+        stmts, lines: list[str], depth: int, axes: dict[str, str], refs: dict[str, str]
+    ) -> None:
+        pad = "  " * depth
+        for st in stmts:
+            if isinstance(st, Let):
+                name = take_local(st.name)
+                dtype = value_dtype(st.value)
+                ctype = _c_type(dtype.kind, dtype.bits)
+                lines.append(
+                    f"{pad}{ctype} {name} = {value_expr(st.value, axes, refs)};"
+                )
+                refs[st.name] = name
+                continue
+            if isinstance(st, For):
+                if st.axis.kind == "reduction":
+                    raise ValueError("reduction axis in For")
+                name = take_local(st.axis.name)
+                lines.append(
+                    f"{pad}for (int64_t {name} = 0; "
+                    f"{name} < ({dim_expr(st.axis.extent)}); ++{name}) {{"
+                )
+                child_axes = dict(axes)
+                child_axes[st.axis.name] = name
+                emit(st.body, lines, depth + 1, child_axes, refs)
+                lines.append(f"{pad}}}")
+                continue
+            if isinstance(st, Reduce):
+                red_axes = st.axis if isinstance(st.axis, tuple) else (st.axis,)
+                for ax in red_axes:
+                    take_local(ax.name)
+                acc_c = _c_type(st.acc_dtype.kind, st.acc_dtype.bits)
+                out_c = _c_type(st.dtype.kind, st.dtype.bits)
+                red_var = fresh("red")
+                lines.append(f"{pad}{acc_c} {red_var}_acc = 0;")
+                child_axes = dict(axes)
+                for p, ax in enumerate(red_axes):
+                    lp = "  " * (depth + p)
+                    lines.append(
+                        f"{lp}for (int64_t {ax.name} = 0; "
+                        f"{ax.name} < ({dim_expr(ax.extent)}); ++{ax.name}) {{"
+                    )
+                    child_axes[ax.name] = ax.name
+                inner = "  " * (depth + len(red_axes))
+                of = value_expr(st.of, child_axes, refs)
+                if st.kind is Op.SUM:
+                    lines.append(f"{inner}{red_var}_acc += ({acc_c})({of});")
+                else:
+                    tmp = fresh("maxv")
+                    lines.append(f"{inner}{acc_c} {tmp} = ({acc_c})({of});")
+                    lines.append(
+                        f"{inner}if ({tmp} > {red_var}_acc) {red_var}_acc = {tmp};"
+                    )
+                for p in reversed(range(len(red_axes))):
+                    lp = "  " * (depth + p)
+                    lines.append(f"{lp}}}")
+                out_name = take_local(st.name)
+                lines.append(f"{pad}{out_c} {out_name} = ({out_c}){red_var}_acc;")
+                refs[st.name] = out_name
+                continue
+            if isinstance(st, Store):
+                if st.buffer.name not in buffer_by_name:
+                    raise ValueError(f"store to undeclared buffer {st.buffer.name!r}")
+                ctype = buffer_c[st.buffer.name]
+                val = value_expr(st.value, axes, refs)
+                lines.append(
+                    f"{pad}{st.buffer.name}[{index_expr(st.index, axes)}] = "
+                    f"({ctype})({val});"
+                )
+                continue
+            if isinstance(st, Matmul):
+                for label, buf, needed in (
+                    ("a", st.a, st.a_expr is None),
+                    ("b", st.b, st.b_expr is None),
+                    ("c", st.c, True),
+                ):
+                    if needed and buf.name not in buffer_names:
+                        raise ValueError(
+                            f"matmul {label} buffer {buf.name!r} is undeclared"
+                        )
+                acc_c = _c_type(st.acc_dtype.kind, st.acc_dtype.bits)
+                c_c = buffer_c[st.c.name]
+                row = fresh("mm_i")
+                col = fresh("mm_j")
+                kdim = fresh("mm_k")
+                lines.append(f"{pad}{{")
+                lines.append(
+                    f"{pad}  const int64_t mu_mm_abase = ({index_expr(st.a_index, axes)});"
+                )
+                lines.append(
+                    f"{pad}  const int64_t mu_mm_bbase = ({index_expr(st.b_index, axes)});"
+                )
+                lines.append(
+                    f"{pad}  const int64_t mu_mm_cbase = ({index_expr(st.c_index, axes)});"
+                )
+                lines.append(
+                    f"{pad}  for (int64_t {row} = 0; {row} < ({dim_expr(st.m)}); ++{row}) {{"
+                )
+                lines.append(
+                    f"{pad}    for (int64_t {col} = 0; {col} < ({dim_expr(st.n)}); ++{col}) {{"
+                )
+                acc = fresh("mm_acc")
+                lines.append(f"{pad}      {acc_c} {acc} = 0;")
+                lines.append(
+                    f"{pad}      for (int64_t {kdim} = 0; {kdim} < ({dim_expr(st.k)}); ++{kdim}) {{"
+                )
+                mm_axes = dict(axes)
+                mm_axes[MM_ROW_AXIS] = row
+                mm_axes[MM_COL_AXIS] = col
+                mm_axes[MM_K_AXIS] = kdim
+                if st.a_expr is not None:
+                    a_val = value_expr(st.a_expr, mm_axes, refs)
+                else:
+                    a_val = (
+                        f"{st.a.name}[mu_mm_abase + ({row})*({dim_expr(st.a_strides[0])})"
+                        f" + ({kdim})*({dim_expr(st.a_strides[1])})]"
+                    )
+                if st.b_expr is not None:
+                    b_val = value_expr(st.b_expr, mm_axes, refs)
+                else:
+                    b_val = (
+                        f"{st.b.name}[mu_mm_bbase + ({kdim})*({dim_expr(st.b_strides[0])})"
+                        f" + ({col})*({dim_expr(st.b_strides[1])})]"
+                    )
+                lines.append(
+                    f"{pad}        {acc} += ({acc_c})({a_val}) * ({acc_c})({b_val});"
+                )
+                lines.append(f"{pad}      }}")
+                if st.epilogue is not None:
+                    epi_axes = dict(axes)
+                    epi_axes[MM_ROW_AXIS] = row
+                    epi_axes[MM_COL_AXIS] = col
+                    epi_refs = dict(refs)
+                    epi_refs[MM_ACCUM] = acc
+                    out_val = value_expr(st.epilogue, epi_axes, epi_refs)
+                else:
+                    out_val = acc
+                c_idx = (
+                    f"mu_mm_cbase + ({row})*({dim_expr(st.c_strides[0])})"
+                    f" + ({col})*({dim_expr(st.c_strides[1])})"
+                )
+                op = "+=" if st.accumulate else "="
+                lines.append(
+                    f"{pad}      {st.c.name}[{c_idx}] {op} ({c_c})({out_val});"
+                )
+                lines.append(f"{pad}    }}")
+                lines.append(f"{pad}  }}")
+                lines.append(f"{pad}}}")
+                continue
+            raise TypeError(f"unsupported region stmt {type(st).__name__}")
+
+    lines = [
+        "#include <stdint.h>",
+        "#include <math.h>",
+        "",
+    ]
+    params = [f"{buffer_c[b.name]} *restrict {b.name}" for b in region.buffers]
+    params.append("const int64_t *sym_vals")
+    lines.append(f"void kernel({', '.join(params)}) {{")
+    for buf in region.scratch:
+        lines.append(f"  {buffer_c[buf.name]} {buf.name}[{_as_int(buf.numel)}];")
+    emit(region.body, lines, 1, {}, {})
+    lines.append("}")
+    return "\n".join(lines) + "\n"
+
+
 def _lower_region(region: Region, matmul_schedule: str) -> str:
+    if region.sym_params:
+        return _lower_symbolic_region(region)
     buffer_names = {b.name for b in region.buffers} | {b.name for b in region.scratch}
     buffer_by_name = {b.name: b for b in (*region.buffers, *region.scratch)}
     if any(name.startswith("mu_") for name in buffer_names):
@@ -230,7 +485,7 @@ def _lower_region(region: Region, matmul_schedule: str) -> str:
             "names starting with 'mu_' are reserved for lowering temporaries"
         )
     for b in region.scratch:
-        if b.numel <= 0:
+        if _as_int(b.numel) <= 0:
             raise UnsupportedKernel(f"scratchpad {b.name!r} needs a positive size")
     taken: set[str] = set(buffer_names)
     cast_cache: dict[tuple[str, int], str] = {}
@@ -999,7 +1254,7 @@ def _lower_region(region: Region, matmul_schedule: str) -> str:
     def _prod(values) -> int:
         out_v = 1
         for v in values:
-            out_v *= int(v)
+            out_v *= _as_int(v)
         return out_v
 
     def _decode_lines(axis_list: list[Axis], rvar: str, indent: str) -> list[str]:
@@ -1072,10 +1327,10 @@ def _lower_region(region: Region, matmul_schedule: str) -> str:
             if len(prefix_axes) == 0:
                 return None
             all_axes = prefix_axes
-            extents = [int(a.extent) for a in all_axes]
+            extents = [_as_int(a.extent) for a in all_axes]
             total = _prod(extents)
             if len(all_axes) == 1:
-                rows = int(all_axes[0].extent)
+                rows = _as_int(all_axes[0].extent)
                 work = total * max(1, lets)
                 nthreads = _flat_region_threads(work, rows, want)
                 if nthreads <= 1:
@@ -1091,7 +1346,7 @@ def _lower_region(region: Region, matmul_schedule: str) -> str:
                 return _emit_flat_threaded(region, nthreads, rows, body)
             outer = all_axes[:-1]
             inner = all_axes[-1]
-            rows = _prod([int(a.extent) for a in outer])
+            rows = _prod([_as_int(a.extent) for a in outer])
             work = total * max(1, lets)
             nthreads = _flat_region_threads(work, rows, want)
             if nthreads <= 1:
@@ -1112,7 +1367,7 @@ def _lower_region(region: Region, matmul_schedule: str) -> str:
         # reduction: prefix axes are kept output cells; flatten all into rows.
         if not prefix_axes:
             return None
-        rows = _prod([int(a.extent) for a in prefix_axes])
+        rows = _prod([_as_int(a.extent) for a in prefix_axes])
         red_extent = 1
 
         def scan_reduce(stmts):
@@ -1121,7 +1376,7 @@ def _lower_region(region: Region, matmul_schedule: str) -> str:
                 if isinstance(st, Reduce):
                     axes_r = st.axis if isinstance(st.axis, tuple) else (st.axis,)
                     for ax in axes_r:
-                        red_extent *= int(ax.extent)
+                        red_extent *= _as_int(ax.extent)
                 elif isinstance(st, For):
                     scan_reduce(st.body)
 
@@ -1233,7 +1488,7 @@ def _lower_region(region: Region, matmul_schedule: str) -> str:
             parallel_axes.append(current.axis)
             thread_body = current.body
         for axis in parallel_axes:
-            total_tasks *= axis.extent
+            total_tasks *= _as_int(axis.extent)
         if _thread_count(total_tasks, want) <= 1:
             parallel_axes = []
             thread_body = None
@@ -1243,7 +1498,10 @@ def _lower_region(region: Region, matmul_schedule: str) -> str:
                 stmts = stmts[0].body
             if stmts and isinstance(stmts[0], Matmul):
                 st = stmts[0]
-                if total_tasks * st.m * st.n * st.k < _matmul_min_work():
+                if (
+                    total_tasks * _as_int(st.m) * _as_int(st.n) * _as_int(st.k)
+                    < _matmul_min_work()
+                ):
                     parallel_axes = []
                     thread_body = None
     if not parallel_axes:

@@ -619,6 +619,41 @@ capture or monitors require.
 Full suite after trace Layer 1: see `docs/trace-interpretability.md` gates and
 `./scripts/check.sh`.
 
+### Stage 4a decode benchmark: `tiny-lm-decode` (2026-12-26)
+
+Manual benchmark (`uv run python bench/decode.py --all --repeats 5`). Named
+workload `tiny-lm-decode`: `B=1`, prompt 8 tokens, 8 decode tokens, `d_model=32`,
+4 heads, `d_ff=64`, 2 blocks, vocab 64, `max_seq_len=32`, seed 3, fixed prompt
+and decode tokens. Warm times are medians of 5 repeats; each repeat resets and
+prefills the KV cache (not timed) and then times 8 decode steps. Full recompute
+times the full-prefix forward graph on each decode step. Both paths run
+composed/un-fused compiled groups with the Metal float32 reduction opt-in and
+reported zero interpreter nodes and zero Metal fallbacks. Host: Apple M4 arm64,
+macOS 27.3, Python 3.12.11.
+
+| backend | mode | warm ms/token | tok/s | capture compile | decode compile | steady compile | commits/token | replay_allocs (total / steady delta) | staging copies | peak live bytes | cache state bytes | process peak RSS |
+|---|---|---:|---:|---:|---:|---:|---:|---|---:|---:|---:|---:|
+| `c` | recompute | 5.487 | 182.2 | - | 16 | 0 | 0 | - | - | 14336 | - | 28393472 |
+| `c` | cached | 0.205 | 4870.1 | 2 | 0 | 0 | 0 | 47 / 0 | 0 | - | 16384 | 27344896 |
+| `metal` | recompute | 15.863 | 63.0 | - | 144 | 0 | 55 | - | - | 14336 | - | 37486592 |
+| `metal` | cached | 0.472 | 2119.1 | 19 | 0 | 0 | 1 | 86 / 0 | 0 | - | 16384 | 35127296 |
+
+Cached decode is about 26.7x faster than full recompute on CPU and 33.6x faster
+on Metal on this workload. The compiled decode performs zero compilations during
+decode steps, zero steady-state runner allocations, and one Metal command-buffer
+commit per decode token; `StandardKVCache` holds 16 KiB of state for this
+fixture. Process peak RSS includes interpreter/compiler-cache overhead and is not
+directly comparable to the executor `peak_live_bytes` column for recompute.
+These are measurements on the development host, not assertions checked by CI.
+
+Comparing backends: CPU cached decode is 2.30x faster than Metal cached decode
+(0.205 vs 0.472 ms/token; 4870 vs 2119 tok/s), and CPU full recompute is 2.89x
+faster than Metal full recompute (5.487 vs 15.863 ms/token). This is expected
+for the Stage 4a correctness-first spike: symbolic Metal kernels use the serial
+generic lowering and synchronous per-region dispatch, while CPU uses the
+existing optimized region schedules; Metal performance optimization is deferred
+to Step 2.
+
 ## Reading the numbers
 
 

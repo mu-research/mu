@@ -381,6 +381,8 @@ def _vjp(tensor, node, grad):
     elif node.op is Op.NARROW:
         (x,) = node.inputs
         dim, start, _length = node.arg
+        if not isinstance(start, int) or not isinstance(x.shape[dim], int):
+            raise NotImplementedError("symbolic narrow backward is not supported")
         pairs = [(x, _pad_grad(grad, dim, start, x.shape))]
     elif node.op is Op.PAD:
         (x,) = node.inputs

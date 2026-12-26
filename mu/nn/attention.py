@@ -38,12 +38,15 @@ class MultiHeadAttention(Module):
         mask: Tensor | None = None,
         *,
         prefix: str = "attn",
+        cache=None,
+        layer_idx=None,
+        pos=None,
     ) -> Tensor:
         """Self-attention over (batch, seq, d_model), plus an optional mask.
 
         `mask`, when given, is added to the scores before softmax; it must
-        broadcast to (batch, heads, seq, seq). An upper-triangular `-inf`
-        mask makes this causal. `prefix` names trace taps.
+        broadcast to the score shape. An upper-triangular `-inf` mask makes
+        this causal. `prefix` names trace taps.
         """
         if len(x.shape) != 3:
             raise ValueError(
@@ -58,6 +61,15 @@ class MultiHeadAttention(Module):
         q = _heads(self.q_proj(x), b, s, h, dh)
         k = _heads(self.k_proj(x), b, s, h, dh)
         v = _heads(self.v_proj(x), b, s, h, dh)
+        if cache is not None:
+            if (
+                layer_idx is None
+                or isinstance(layer_idx, bool)
+                or not isinstance(layer_idx, int)
+            ):
+                raise ValueError("cached attention needs an int layer_idx")
+            start = cache.seq_len if pos is None else pos
+            k, v = cache.update(layer_idx, k, v, pos=start)
 
         scale = 1.0 / math.sqrt(dh)
         # Pre-scale q, not the scores: a single-MUL epilogue on the matmul

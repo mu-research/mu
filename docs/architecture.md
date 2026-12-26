@@ -37,14 +37,14 @@ regions          -> backends
 trace            leaf
 storage          -> dim, dtype
 stitch           -> dim, dtype
-region_ir        -> stitch
+region_ir        -> dim, stitch
 region_builders  -> dim, dtype, region_ir, regions, stitch
 region_groups    -> dim, dtype, region_ir, stitch
 region_match     -> regions, stitch
 scheduler        -> stitch, dim, region_match, regions
-backends         -> region_ir, storage, stitch, device, dtype
-executor         -> stitch, storage, region_ir, backends, scheduler, dim,
-                    region_builders, region_groups, region_match, regions
+backends         -> region_ir, storage, stitch, device, dtype, dim
+executor         -> stitch, storage, region_ir, backends, scheduler, dim, dtype,
+                    region_builders, region_groups, region_match, regions, trace
 device           -> storage
 tensor           -> dim, dtype, storage, stitch, scheduler, executor, backends,
                     region_match, regions, trace
@@ -59,7 +59,8 @@ Single-file layers stay flat (`dim.py`, `dtype.py`, `storage.py`, `stitch.py`,
 ## The pieces
 
 - **`mu/tensor/`** — the public `Tensor` API (`core.py`), autograd
-  (`autograd.py`), and whole-step capture (`compiled_step.py`).
+  (`autograd.py`), whole-step capture (`compiled_step.py`), and symbolic
+  single-token decode capture (`compiled_decode.py`).
 - **`mu/stitch.py`** — the semantic graph: `Node`, `Op`, `ShapeInference`,
   `Stitch`, and the `FAMILY` map (view / elementwise / reduction / heavy).
 - **`mu/trace.py`** — optional trace context: `trace()`, `Tensor.tap()`,
@@ -103,9 +104,11 @@ Single-file layers stay flat (`dim.py`, `dtype.py`, `storage.py`, `stitch.py`,
   owner protocol that lets Metal-backed shared buffers expose writable
   `memoryview`s without importing Metal into storage.
 - **`mu/executor/`** — the reference interpreter (`interpreter.py`), planning
-  and slot assignment (`plan.py`, `slots.py`), replay cache (`replay.py`), and
-  compile sessions (`session.py`). This is the correctness oracle.
-- **`mu/nn/`** — layers, losses, and the optimizer on top of `Tensor`.
+  and slot assignment (`slots.py`, `plan.py`), replay cache (`replay.py`),
+  compile sessions (`session.py`), and backend-neutral persistent allocation
+  (`alloc.py`). This is the correctness oracle.
+- **`mu/nn/`** — layers, losses, the optimizer, and the pluggable KV cache
+  (`kv_cache.py`) on top of `Tensor`.
 
 ## Lazy values and views
 

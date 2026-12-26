@@ -1,6 +1,7 @@
 """mu: an early-stage ML framework — lazy tensors, compiled kernels, training-first."""
 
 from mu.tensor import (
+    CompiledDecode,
     CompiledStep,
     Tensor,
     enable_grad,
@@ -10,6 +11,7 @@ from mu.tensor import (
 from mu.trace import TraceContext, trace
 
 __all__ = [
+    "CompiledDecode",
     "CompiledStep",
     "Tensor",
     "TraceContext",

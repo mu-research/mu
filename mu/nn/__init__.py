@@ -5,6 +5,7 @@ from mu.nn.attention import MultiHeadAttention
 from mu.nn.embedding import Embedding
 from mu.nn.block import TransformerBlock
 from mu.nn.linear import Linear
+from mu.nn.kv_cache import KVCache, StandardKVCache, make_kv_cache
 from mu.nn.lm import TransformerLM
 from mu.nn.loss import CrossEntropyLoss, MSELoss
 from mu.nn.module import Module
@@ -27,4 +28,7 @@ __all__ = [
     "SGD",
     "Parameter",
     "PositionalEncoding",
+    "KVCache",
+    "StandardKVCache",
+    "make_kv_cache",
 ]

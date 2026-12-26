@@ -11,6 +11,7 @@ need no slot.
 
 from dataclasses import dataclass
 
+from mu.dim import max_value, prod
 from mu.stitch import FAMILY, Op
 
 
@@ -36,13 +37,21 @@ class SlotSpec:
 class SlotPlan:
     """Stable node -> slot assignment plus the slot table."""
 
-    __slots__ = ("slots", "assignment", "retained", "materialized", "_terminals")
+    __slots__ = (
+        "slots",
+        "assignment",
+        "retained",
+        "materialized",
+        "state_slots",
+        "_terminals",
+    )
 
-    def __init__(self, slots, assignment, retained, terminals):
+    def __init__(self, slots, assignment, retained, terminals, state_slots=frozenset()):
         self.slots = tuple(slots)
         self.assignment = dict(assignment)
         self.retained = frozenset(retained)
         self.materialized = set()
+        self.state_slots = frozenset(state_slots)
         self._terminals = tuple(terminals)
 
     @property
@@ -56,7 +65,11 @@ class SlotPlan:
             )
             for n in self._terminals
         )
-        return (signature, tuple(slot.nbytes for slot in self.slots))
+        return (
+            signature,
+            tuple(slot.nbytes for slot in self.slots),
+            tuple(sorted(self.state_slots)),
+        )
 
     @property
     def nbytes(self) -> int:
@@ -127,10 +140,21 @@ def _execution_order(candidates):
 
 
 def _nbytes(node):
-    numel = 1
-    for d in node.shape:
-        numel *= d
-    return numel * node.dtype.itemsize
+    return max_value(prod(tuple(node.shape))) * node.dtype.itemsize
+
+
+def _slice_write_state_map(stitch):
+    """Map state dst INPUT nodes to their single SLICE_WRITE output node."""
+    state_map = {}
+    for node in stitch.topo_sort():
+        if node.op is Op.SLICE_WRITE:
+            dst = node.inputs[0]
+            if dst.op is not Op.INPUT:
+                raise ValueError("SLICE_WRITE destination must be an Op.INPUT leaf")
+            if dst in state_map:
+                raise ValueError("SLICE_WRITE destination has more than one writer")
+            state_map[dst] = node
+    return state_map
 
 
 def assign_slots(stitch, candidates, keep=frozenset()):
@@ -142,6 +166,8 @@ def assign_slots(stitch, candidates, keep=frozenset()):
     topo = stitch.topo_sort()
     roots = set(stitch.roots)
     keep = frozenset(keep)
+    state_map = _slice_write_state_map(stitch)
+    state_nodes = set(state_map)
     consumers: dict = {}
     for node in topo:
         for inp in node.inputs:
@@ -186,6 +212,8 @@ def assign_slots(stitch, candidates, keep=frozenset()):
     for candidate in candidates:
         compute = [n for n in candidate.nodes if n.op not in (Op.INPUT, Op.CONST)]
         for terminal in group_terminals(compute, consumers, roots, keep):
+            if terminal.op is Op.SLICE_WRITE:
+                continue
             base = _base_of(terminal)
             if base in seen:
                 continue
@@ -203,10 +231,13 @@ def assign_slots(stitch, candidates, keep=frozenset()):
     slot_nbytes: list[int] = []
     slot_end: list[int] = []
     assignment: dict = {}
+    state_slots: set[int] = set()
 
     def allocate(nbytes, end, start):
         best = None
         for index in range(len(slot_nbytes)):
+            if index in state_slots:
+                continue
             if slot_end[index] < start and slot_nbytes[index] >= nbytes:
                 best = index
                 break
@@ -225,11 +256,18 @@ def assign_slots(stitch, candidates, keep=frozenset()):
         slot_nbytes.append(_nbytes(node))
         slot_end.append(last_group)
         assignment[node] = index
+        if node in state_nodes:
+            state_slots.add(index)
 
     for node in terminals:
         start = group_of.get(node, last_group)
         end = last_group if (node in roots or node in keep) else end_of(node)
         assignment[node] = allocate(_nbytes(node), end, start)
+
+    # SLICE_WRITE outputs alias their pinned state destination slot.
+    for dst, writer in state_map.items():
+        if dst in assignment:
+            assignment[writer] = assignment[dst]
 
     # Views are address math over a base slot.
     for node in topo:
@@ -240,7 +278,13 @@ def assign_slots(stitch, candidates, keep=frozenset()):
 
     slots = [SlotSpec(nbytes) for nbytes in slot_nbytes]
     retained = frozenset(n for n in values if n in roots or n in keep)
-    return SlotPlan(slots, assignment, retained, terminals)
+    return SlotPlan(
+        slots,
+        assignment,
+        retained,
+        terminals,
+        state_slots=frozenset(state_slots),
+    )
 
 
 def assign_from_calls(records, stitch, keep=frozenset()):
@@ -254,12 +298,16 @@ def assign_from_calls(records, stitch, keep=frozenset()):
     roots = set(stitch.roots)
     keep = frozenset(keep)
     last_index = len(records) - 1
+    state_map = _slice_write_state_map(stitch)
+    state_nodes = set(state_map)
     materialized = {out for _, out, _, _, _ in records if _is_view(out)}
 
     producer: dict = {}
     for index, (_, out, _, _, _) in enumerate(records):
         if out in producer:
             raise ValueError(f"value produced twice: {out!r}")
+        if out.op is Op.SLICE_WRITE:
+            continue
         producer[out] = index
 
     def resolve(node):
@@ -271,6 +319,10 @@ def assign_from_calls(records, stitch, keep=frozenset()):
     last_use: dict = {}
     input_order: list = []
     seen_inputs: set = set()
+    for node in stitch.topo_sort():
+        if node.op is Op.INPUT and node in state_nodes:
+            seen_inputs.add(node)
+            input_order.append(node)
     for index, (_, _, ins, _, _) in enumerate(records):
         for node in ins:
             key = resolve(node)
@@ -282,9 +334,12 @@ def assign_from_calls(records, stitch, keep=frozenset()):
     slot_nbytes: list[int] = []
     slot_end: list[int] = []
     assignment: dict = {}
+    state_slots: set[int] = set()
 
     def allocate(nbytes, end, start):
         for index in range(len(slot_nbytes)):
+            if index in state_slots:
+                continue
             if slot_end[index] < start and slot_nbytes[index] >= nbytes:
                 slot_nbytes[index] = max(slot_nbytes[index], nbytes)
                 slot_end[index] = end
@@ -294,9 +349,16 @@ def assign_from_calls(records, stitch, keep=frozenset()):
         return len(slot_nbytes) - 1
 
     for node in input_order:
-        assignment[node] = len(slot_nbytes)
+        slot = len(slot_nbytes)
+        assignment[node] = slot
         slot_nbytes.append(_nbytes(node))
         slot_end.append(last_index)
+        if node in state_nodes:
+            state_slots.add(slot)
+
+    for dst, writer in state_map.items():
+        if dst in assignment:
+            assignment[writer] = assignment[dst]
 
     for node, start in sorted(producer.items(), key=lambda item: item[1]):
         end = (
@@ -306,9 +368,21 @@ def assign_from_calls(records, stitch, keep=frozenset()):
         )
         assignment[node] = allocate(_nbytes(node), end, start)
 
+    for node in stitch.topo_sort():
+        if _is_view(node) and node not in materialized:
+            base = _base_of(node)
+            if base in assignment:
+                assignment[node] = assignment[base]
+
     terminals = [node for node, _ in sorted(producer.items(), key=lambda item: item[1])]
     slots = [SlotSpec(nbytes) for nbytes in slot_nbytes]
     retained = frozenset(node for node in terminals if node in roots or node in keep)
-    plan = SlotPlan(slots, assignment, retained, terminals)
+    plan = SlotPlan(
+        slots,
+        assignment,
+        retained,
+        terminals,
+        state_slots=frozenset(state_slots),
+    )
     plan.materialized.update(materialized)
     return plan
