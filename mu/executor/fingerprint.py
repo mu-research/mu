@@ -50,6 +50,8 @@ def _fingerprint_group(compute, values, ex):
         FAMILY.get(n.op) == "elementwise" or n is sums[0] for n in compute
     ):
         kind = "sum"
+    elif len(compute) == 1 and compute[0].op is Op.GATHER:
+        kind = "gather"
     elif len(compute) == 1 and compute[0].op in (Op.PAD, Op.SLICE_WRITE):
         kind = "write"
     elif all(FAMILY.get(n.op) == "elementwise" for n in compute):

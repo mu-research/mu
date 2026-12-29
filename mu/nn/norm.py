@@ -1,4 +1,6 @@
-"""LayerNorm: normalize over trailing dims, then scale and shift."""
+"""LayerNorm and RMSNorm over trailing dims."""
+
+import math
 
 from mu.nn.module import Module
 from mu.nn.parameter import Parameter
@@ -50,3 +52,36 @@ class LayerNorm(Module):
         if self.weight is None or self.bias is None:
             return out
         return out * self.weight + self.bias
+
+
+class RMSNorm(Module):
+    """Root-mean-square layer norm over the last dim: `x / rms(x) * weight`."""
+
+    def __init__(self, dim: int, eps: float = 1e-6, *, backend: str = "c") -> None:
+        super().__init__()
+        if isinstance(dim, bool) or not isinstance(dim, int) or dim <= 0:
+            raise ValueError(f"RMSNorm needs a positive int dim, got {dim!r}")
+        if (
+            isinstance(eps, bool)
+            or not isinstance(eps, (int, float))
+            or not math.isfinite(eps)
+            or eps <= 0
+        ):
+            raise ValueError(f"RMSNorm needs positive finite eps, got {eps!r}")
+        self.dim = dim
+        self.eps = float(eps)
+        weight = Tensor.zeros(dim, backend=backend)
+        weight.copy_(Tensor.ones(dim))
+        self.weight = Parameter(weight)
+
+    def forward(self, x: Tensor) -> Tensor:
+        """Normalize the last dim with `mean(x^2) + eps` and scale by weight."""
+        if not isinstance(x, Tensor):
+            raise TypeError(f"RMSNorm needs a Tensor, got {type(x).__name__}")
+        if len(x.shape) < 1 or x.shape[-1] != self.dim:
+            raise ValueError(f"RMSNorm({self.dim}) got shape {x.shape}")
+        rank = len(x.shape)
+        dims = (rank - 1,)
+        mean_sq = (x * x).mean(dim=rank - 1)
+        denom = Tensor._expand_reduced((mean_sq + self.eps).sqrt(), x.shape, dims)
+        return x / denom * self.weight

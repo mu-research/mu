@@ -380,13 +380,34 @@ def _parts(source, shape, strides, offset):
     return source, tuple(shape), tuple(strides), offset
 
 
-def reshape_view(source, shape, strides, offset, new_shape):
+def reshape_view_strides(shape, strides, new_shape):
+    """View strides for a reshape, or None when a copy is required.
+
+    Contiguous reshapes use row-major strides. A non-contiguous reshape is a
+    zero-copy view when deleting size-1 axes from both shapes gives the same
+    ordered dimensions; inserted size-1 axes get stride 0.
+    """
+    shp = tuple(shape)
+    strd = tuple(strides)
     new_shape = tuple(new_shape)
-    base, shp, strd, off = _parts(source, shape, strides, offset)
     if prod(shp) != prod(new_shape):
         raise ValueError(f"reshape {shp} -> {new_shape}: element count differs")
     if is_contiguous(shp, strd):
-        return View(base, new_shape, strides_for_shape(new_shape), off)
+        return strides_for_shape(new_shape)
+    old_non1 = [(d, s) for d, s in zip(shp, strd) if not is_one(d)]
+    new_non1 = [d for d in new_shape if not is_one(d)]
+    if [d for d, _ in old_non1] != new_non1:
+        return None
+    old_strides = iter(s for _, s in old_non1)
+    return tuple(0 if is_one(d) else next(old_strides) for d in new_shape)
+
+
+def reshape_view(source, shape, strides, offset, new_shape):
+    new_shape = tuple(new_shape)
+    base, shp, strd, off = _parts(source, shape, strides, offset)
+    view_strides = reshape_view_strides(shp, strd, new_shape)
+    if view_strides is not None:
+        return View(base, new_shape, view_strides, off)
     materialized = Buffer(materialize(View(base, shp, strd, off)), base.dtype)
     return View(materialized, new_shape, strides_for_shape(new_shape), 0)
 

@@ -46,6 +46,7 @@ __all__ = [
     "Reduce",
     "Store",
     "Matmul",
+    "Gather",
     "Region",
 ]
 
@@ -256,6 +257,14 @@ def _collect_dims(value: Any, out: list[Any]) -> None:
             if expr is not None:
                 _collect_dims(expr, out)
         return
+    if isinstance(value, Gather):
+        _collect_dims(value.out, out)
+        _collect_dims(value.table, out)
+        _collect_dims(value.indices, out)
+        _collect_dims(value.out_index, out)
+        _collect_dims(value.table_index, out)
+        _collect_dims(value.indices_index, out)
+        return
     if isinstance(value, (tuple, list)):
         for item in value:
             _collect_dims(item, out)
@@ -457,7 +466,65 @@ class Matmul:
             raise TypeError("accumulate must be a bool")
 
 
-Stmt = Let | For | Reduce | Store | Matmul
+@dataclass(frozen=True)
+class Gather:
+    """Indirect axis-0 table lookup: `out[...] = table[idx, tail...]`."""
+
+    out: Buffer
+    table: Buffer
+    indices: Buffer
+    out_index: Index
+    table_index: Index
+    indices_index: Index
+    axis: int = 0
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.axis, bool)
+            or not isinstance(self.axis, int)
+            or self.axis != 0
+        ):
+            raise ValueError(f"gather axis must be 0 in 4b-1, got {self.axis!r}")
+        for name, buf in (
+            ("out", self.out),
+            ("table", self.table),
+            ("indices", self.indices),
+        ):
+            if not isinstance(buf, Buffer):
+                raise TypeError(
+                    f"gather {name} must be a Buffer, got {type(buf).__name__}"
+                )
+        for name, value in (
+            ("out_index", self.out_index),
+            ("table_index", self.table_index),
+            ("indices_index", self.indices_index),
+        ):
+            if not isinstance(value, Index):
+                raise TypeError(
+                    f"gather {name} must be an Index, got {type(value).__name__}"
+                )
+        if len({self.out.name, self.table.name, self.indices.name}) != 3:
+            raise ValueError("gather out/table/indices buffers need distinct names")
+        _dtype(self.out.dtype, "gather out dtype")
+        _dtype(self.table.dtype, "gather table dtype")
+        _dtype(self.indices.dtype, "gather indices dtype")
+        if (self.out.dtype.kind, self.out.dtype.bits) != (
+            "float",
+            32,
+        ) or (self.table.dtype.kind, self.table.dtype.bits) != ("float", 32):
+            raise ValueError("4b-1 gather supports float32 out/table only")
+        if (self.indices.dtype.kind, self.indices.dtype.bits) != ("int", 32):
+            raise ValueError("4b-1 gather supports int32 indices only")
+        if len(self.table.shape) < 1:
+            raise ValueError("gather table must have rank >= 1")
+        expected = tuple(self.indices.shape) + tuple(self.table.shape[1:])
+        if tuple(self.out.shape) != expected:
+            raise ValueError(
+                f"gather out shape {self.out.shape} != indices+tail {expected}"
+            )
+
+
+Stmt = Let | For | Reduce | Store | Matmul | Gather
 
 
 @dataclass(frozen=True)

@@ -48,6 +48,11 @@ class enable_grad:
 inference_mode = no_grad
 
 
+def is_grad_enabled() -> bool:
+    """Whether new tensor operations track gradients in this context."""
+    return bool(_GRAD_ENABLED.get())
+
+
 def _make_node(op, inputs, shape, dtype, arg=None):
     """Create a computed node, honouring `no_grad` as well as propagation."""
     node = Node(op=op, inputs=inputs, shape=shape, dtype=dtype, arg=arg)
@@ -473,6 +478,42 @@ class Tensor(Handle):
         )
         return Tensor(shape=out_shape, dtype=dtypes.bool, node=node)
 
+    def gather(self, indices: "Tensor", dim: int = 0) -> "Tensor":
+        """Axis-0 table lookup `out[idx...] = table[idx...]` (inference-only)."""
+        if not isinstance(indices, Tensor):
+            raise TypeError(
+                f"gather indices must be a Tensor, got {type(indices).__name__}"
+            )
+        if isinstance(dim, bool) or not isinstance(dim, int):
+            raise TypeError(f"gather dim must be an int, got {dim!r}")
+        if dim != 0:
+            raise ValueError(f"gather supports dim=0 only in 4b-1, got {dim!r}")
+        if self.dtype is not dtypes.float32:
+            raise TypeError(f"gather table must be float32, got {self.dtype}")
+        if indices.dtype is not dtypes.int32:
+            raise TypeError(f"gather indices must be int32, got {indices.dtype}")
+        if len(self.shape) < 1:
+            raise ValueError("gather table must have rank >= 1")
+        if indices.node.op is not Op.INPUT or not isinstance(indices.buffer, Buffer):
+            raise ValueError("gather indices must be a realized Op.INPUT leaf Tensor")
+        if self.requires_grad:
+            if is_grad_enabled():
+                raise RuntimeError(
+                    "GATHER backward is deferred (SCATTER_ADD not implemented yet)"
+                )
+        out_shape = ShapeInference(
+            [self.shape, indices.shape], Op.GATHER
+        ).infer_out_shape()
+        node = _make_node(
+            op=Op.GATHER,
+            inputs=[self.node, indices.node],
+            shape=out_shape,
+            dtype=self.dtype,
+            arg=(0,),
+        )
+        node.requires_grad = False
+        return Tensor(shape=out_shape, dtype=self.dtype, node=node)
+
     def reshape(self, *dims):
         """Reshaped view (copies only if non-contiguous); one -1 infers the dim."""
         new_shape = self._shape_arg(dims, "reshape")
@@ -502,6 +543,50 @@ class Tensor(Handle):
             )
         node = _make_node(
             op=Op.RESHAPE, inputs=[self.node], shape=new_shape, dtype=self.dtype
+        )
+        return Tensor(shape=new_shape, dtype=self.dtype, node=node)
+
+    def unsqueeze(self, dim: int) -> "Tensor":
+        """Insert a size-1 axis at `dim` as a zero-copy reshape view."""
+        if isinstance(dim, bool) or not isinstance(dim, int):
+            raise TypeError(f"unsqueeze dim must be an int, got {dim!r}")
+        rank = len(self.shape)
+        if not -rank - 1 <= dim <= rank:
+            raise ValueError(f"unsqueeze dim {dim} out of range for rank {rank}")
+        if dim < 0:
+            dim += rank + 1
+        new_shape = tuple(self.shape[:dim]) + (1,) + tuple(self.shape[dim:])
+        node = _make_node(
+            op=Op.RESHAPE, inputs=[self.node], shape=new_shape, dtype=self.dtype
+        )
+        return Tensor(shape=new_shape, dtype=self.dtype, node=node)
+
+    def pad(self, dim: int, start: int, size: int) -> "Tensor":
+        """Pad `dim` to `size`, placing this tensor at `start` with zeros elsewhere."""
+        for name, value in (("dim", dim), ("start", start), ("size", size)):
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise TypeError(f"pad {name} must be an int, got {value!r}")
+        if not 0 <= dim < len(self.shape):
+            raise ValueError(f"pad dim {dim} out of range for shape {self.shape}")
+        if start < 0:
+            raise ValueError(f"pad start {start} must be non-negative")
+        if size < 0:
+            raise ValueError(f"pad size {size} must be non-negative")
+        try:
+            end = max_value(start + self.shape[dim])
+        except ValueError as exc:
+            raise ValueError(f"pad bounds cannot be verified: {exc}") from exc
+        if end > size:
+            raise ValueError(
+                f"pad [{start}:{start + self.shape[dim]!r}) exceeds size {size}"
+            )
+        new_shape = tuple(size if i == dim else d for i, d in enumerate(self.shape))
+        node = _make_node(
+            op=Op.PAD,
+            inputs=[self.node],
+            shape=new_shape,
+            dtype=self.dtype,
+            arg=(dim, start),
         )
         return Tensor(shape=new_shape, dtype=self.dtype, node=node)
 

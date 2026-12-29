@@ -20,6 +20,7 @@ from mu.region_ir import (
     Const,
     Elem,
     For,
+    Gather,
     Index,
     Let,
     Load,
@@ -283,7 +284,9 @@ def elementwise_multi_region(nodes, terminals, resolve_input) -> Region:
     for terminal in terminals:
         if terminal not in nodes:
             raise ValueError("multi-output terminal is not in the group")
-    if any(FAMILY.get(n.op) in ("heavy", "reduction", "write") for n in nodes):
+    if any(
+        FAMILY.get(n.op) in ("heavy", "reduction", "write", "gather") for n in nodes
+    ):
         raise ValueError("elementwise_multi_region needs an elementwise group")
     for node in nodes:
         if FAMILY.get(node.op) != "elementwise":
@@ -848,6 +851,87 @@ def _build_matmul_region(nodes, terminal, resolve_input) -> Region:
     )
 
 
+def _build_gather_region(node, terminal, resolve_input, nodes=None) -> Region:
+    if node.op is not Op.GATHER:
+        raise UnsupportedKernel("gather group needs a GATHER node")
+    if terminal is not node:
+        raise UnsupportedKernel("gather group terminal must be the GATHER node")
+    if nodes is not None and (len(nodes) != 1 or nodes[0] is not node):
+        raise UnsupportedKernel("gather groups hold exactly one GATHER node")
+    if tuple(node.arg) != (0,):
+        raise UnsupportedKernel(f"4b-1 gather needs axis 0, got {node.arg!r}")
+    if len(node.inputs) != 2:
+        raise UnsupportedKernel("GATHER needs table and indices inputs")
+    table_node, indices_node = node.inputs
+    if node.dtype.kind != "float" or node.dtype.bits != 32:
+        raise UnsupportedKernel("4b-1 gather output must be float32")
+    if table_node.dtype.kind != "float" or table_node.dtype.bits != 32:
+        raise UnsupportedKernel("4b-1 gather table must be float32")
+    if indices_node.dtype.kind != "int" or indices_node.dtype.bits != 32:
+        raise UnsupportedKernel("4b-1 gather indices must be int32")
+    table_shape = _shape_tuple(table_node.shape)
+    index_shape = _shape_tuple(indices_node.shape)
+    if len(table_shape) < 1:
+        raise ValueError("gather table needs rank >= 1")
+    expected = index_shape + table_shape[1:]
+    out_shape = _shape_tuple(node.shape)
+    if out_shape != expected:
+        raise ValueError(f"gather output shape {out_shape} != {expected}")
+
+    bound = bound_input_nodes([node])
+    inputs, index_of = _resolve_inputs(bound, resolve_input, "gather")
+    if table_node not in index_of or indices_node not in index_of:
+        raise UnsupportedKernel("gather table and indices must be buffers")
+    table_buf = inputs[index_of[table_node]]
+    indices_buf = inputs[index_of[indices_node]]
+    if tuple(table_buf.shape) != table_shape:
+        raise ValueError(
+            f"gather table shape {table_buf.shape} != graph shape {table_shape}"
+        )
+    if tuple(indices_buf.shape) != index_shape:
+        raise ValueError(
+            f"gather indices shape {indices_buf.shape} != graph shape {index_shape}"
+        )
+    out_buf = _fast_out_buffer("out", out_shape, node.dtype)
+    buffers = (out_buf, table_buf, indices_buf)
+    if any(dim == 0 for dim in out_shape):
+        return Region("gather", buffers=buffers, body=())
+
+    out_rank = len(out_shape)
+    index_rank = len(index_shape)
+    out_axes = [_make_axis(f"i{j}", out_shape[j]) for j in range(out_rank)]
+    out_terms = tuple(
+        (f"i{j}", out_buf.strides[j]) for j in range(out_rank) if out_buf.strides[j]
+    )
+    out_index = _make_index(out_terms)
+    indices_terms = tuple(
+        (f"i{j}", indices_buf.strides[j])
+        for j in range(index_rank)
+        if indices_buf.strides[j]
+    )
+    indices_index = _make_index(indices_terms, indices_buf.offset)
+    table_terms = tuple(
+        (f"i{index_rank + j - 1}", table_buf.strides[j])
+        for j in range(1, len(table_buf.shape))
+        if table_buf.strides[j]
+    )
+    table_index = _make_index(table_terms, table_buf.offset)
+    stmt = Gather(
+        out_buf,
+        table_buf,
+        indices_buf,
+        out_index,
+        table_index,
+        indices_index,
+        axis=0,
+    )
+    return Region(
+        "gather",
+        buffers=buffers,
+        body=tuple(_nested_for(out_axes, (stmt,))),
+    )
+
+
 def _build_write_region(nodes, terminal, resolve_input) -> Region:
     if len(nodes) != 1 or nodes[0].op not in (Op.PAD, Op.SLICE_WRITE):
         raise UnsupportedKernel("write groups hold exactly one PAD/SLICE_WRITE node")
@@ -1060,6 +1144,10 @@ def build_region(
     nodes = list(nodes)
     if terminal not in nodes:
         raise ValueError("terminal is not in the group")
+    if any(FAMILY.get(node.op) == "gather" for node in nodes):
+        if len(nodes) != 1 or nodes[0].op is not Op.GATHER:
+            raise UnsupportedKernel("gather groups hold exactly one GATHER node")
+        return _build_gather_region(nodes[0], terminal, resolve_input, nodes=nodes)
     if any(FAMILY.get(node.op) == "heavy" for node in nodes):
         return _build_matmul_region(nodes, terminal, resolve_input)
     if any(FAMILY.get(node.op) == "reduction" for node in nodes):

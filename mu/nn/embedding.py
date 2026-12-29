@@ -1,19 +1,18 @@
-"""Token embedding: integer ids to dense vectors via one-hot matmul."""
+"""Token embedding: integer ids to dense vectors via gather or one-hot matmul."""
 
 import random
 
 from mu.nn.module import Module
 from mu.nn.parameter import Parameter
-from mu.tensor import Tensor
+from mu.tensor import Tensor, is_grad_enabled
 
 
 class Embedding(Module):
     """Lookup table mapping integer token ids to dense vectors.
 
-    Forward is a one-hot matmul (ids one-hot encoded, then `@ weight`), so
-    it composes only existing ops and lowers through the existing
-    scheduler. One-hot materializes `N * num_embeddings` bools; the gather
-    primitive arrives only if that dominates (same gate as cross-entropy).
+    Inference (or a frozen weight) uses `Op.GATHER`/`Tensor.gather`, reading
+    only `N * D` values. Training with `requires_grad` weights keeps the
+    differentiable one-hot `EQ + MATMUL` composition until `SCATTER_ADD` lands.
     """
 
     def __init__(self, num_embeddings: int, embedding_dim: int) -> None:
@@ -38,6 +37,8 @@ class Embedding(Module):
             )
         if ids.dtype.kind != "int":
             raise TypeError(f"Embedding needs integer ids, got {ids.dtype}")
+        if not is_grad_enabled() or not self.weight.requires_grad:
+            return self.weight.gather(ids, dim=0)
         flat = ids.data
         if flat and (min(flat) < 0 or max(flat) >= self.num_embeddings):
             raise ValueError(
