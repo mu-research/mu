@@ -14,12 +14,17 @@ from mu.device.metal import has_metal
 from mu.dim import Var
 from mu.dtype import dtypes
 from mu.executor import Executor
+from mu.llm import (
+    decoder_config_from_hf,
+    llama_3_2_1b_config,
+    load_hf_decoder,
+    qwen3_1_7b_config,
+)
 from mu.nn import (
     DecoderConfig,
     DecoderLM,
     GroupedQueryAttention,
     StandardKVCache,
-    load_hf_decoder,
 )
 from mu.scheduler import Scheduler
 from mu.stitch import Op, Stitch
@@ -61,7 +66,7 @@ def _logits_array(tensor: Tensor) -> np.ndarray:
 
 
 def test_decoder_config_factories_validation_and_from_hf():
-    qwen = DecoderConfig.qwen3_1_7b()
+    qwen = qwen3_1_7b_config()
     assert qwen.vocab_size == 151936
     assert qwen.d_model == 2048
     assert qwen.num_layers == 28
@@ -77,8 +82,8 @@ def test_decoder_config_factories_validation_and_from_hf():
     assert qwen.rope_scaling is None
 
     with pytest.raises(NotImplementedError, match="rope_scaling"):
-        DecoderConfig.llama_3_2_1b()
-    llama = DecoderConfig.llama_3_2_1b(allow_rope_scaling=True)
+        llama_3_2_1b_config()
+    llama = llama_3_2_1b_config(allow_rope_scaling=True)
     assert llama.vocab_size == 128256
     assert llama.d_model == 2048
     assert llama.num_layers == 16
@@ -150,21 +155,21 @@ def test_decoder_config_factories_validation_and_from_hf():
         "tie_word_embeddings": False,
         "hidden_act": "silu",
     }
-    cfg = DecoderConfig.from_hf(base, qk_norm=True)
+    cfg = decoder_config_from_hf(base, qk_norm=True)
     assert cfg.head_dim == 4
     assert cfg.qk_norm is True
     assert cfg.tie_word_embeddings is False
     bad_act = dict(base, hidden_act="gelu")
     with pytest.raises(ValueError, match="hidden_act"):
-        DecoderConfig.from_hf(bad_act)
+        decoder_config_from_hf(bad_act)
     scaled = dict(base, rope_scaling={"rope_type": "llama3"})
     with pytest.raises(NotImplementedError, match="rope_scaling"):
-        DecoderConfig.from_hf(scaled)
-    assert DecoderConfig.from_hf(scaled, allow_rope_scaling=True).rope_scaling == {
+        decoder_config_from_hf(scaled)
+    assert decoder_config_from_hf(scaled, allow_rope_scaling=True).rope_scaling == {
         "rope_type": "llama3"
     }
     with pytest.raises(ValueError, match="missing"):
-        DecoderConfig.from_hf({"vocab_size": 8})
+        decoder_config_from_hf({"vocab_size": 8})
 
 
 def test_decoder_lm_shared_rope_state_dict_and_tied_head():

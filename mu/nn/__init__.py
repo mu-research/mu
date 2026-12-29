@@ -5,7 +5,6 @@ from mu.nn.attention import GroupedQueryAttention, MultiHeadAttention
 from mu.nn.decoder import DecoderConfig, DecoderLM
 from mu.nn.embedding import Embedding
 from mu.nn.block import TransformerBlock
-from mu.nn.hf_map import load_hf_decoder
 from mu.nn.linear import Linear
 from mu.nn.kv_cache import KVCache, StandardKVCache, make_kv_cache
 from mu.nn.lm import TransformerLM
@@ -34,7 +33,6 @@ __all__ = [
     "GroupedQueryAttention",
     "DecoderConfig",
     "DecoderLM",
-    "load_hf_decoder",
     "TransformerBlock",
     "MSELoss",
     "CrossEntropyLoss",

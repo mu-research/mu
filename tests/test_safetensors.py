@@ -21,8 +21,8 @@ from mu.io import (
     read_safetensors_header,
     read_safetensors_index,
 )
-from mu.nn import DecoderConfig, DecoderLM, load_hf_decoder
-from mu.nn import hf_map
+from mu.llm import hf_map, load_hf_decoder
+from mu.nn import DecoderConfig, DecoderLM
 from mu.device.metal import has_metal
 
 METAL = has_metal()
