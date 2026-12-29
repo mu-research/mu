@@ -19,6 +19,7 @@ from mu.nn import (
     DecoderLM,
     GroupedQueryAttention,
     StandardKVCache,
+    load_hf_decoder,
 )
 from mu.scheduler import Scheduler
 from mu.stitch import Op, Stitch
@@ -395,6 +396,41 @@ def test_gqa_rmsnorm_metal_eager_no_interpreter_fallback():
     assert ex.interp_nodes == 0
     assert ex.metal_fallbacks == 0
     assert got.buffer.numel == 4 * 32
+
+
+def test_load_hf_decoder_to_decoder_lm_logits_parity(tmp_path):
+    from tests.test_safetensors import _checkpoint_entries, _make_file
+
+    cfg = _tiny_config(qk_norm=True, tie=True)
+    source = _make_model(cfg, "c", seed=41)
+    path = tmp_path / "model.safetensors"
+    _make_file(path, _checkpoint_entries(source, "F32"))
+    target = _make_model(cfg, "c", seed=42)
+    load_hf_decoder(target, path)
+    metal_model = _make_model(cfg, "metal", seed=43) if METAL else None
+    if metal_model is not None:
+        load_hf_decoder(metal_model, path)
+    ids = Tensor([[3, 7, 11]], dtype=dtypes.int32)
+    with inference_mode():
+        out_source = source(ids)
+        out_source.realize(backend="c")
+        out_target = target(ids)
+        out_target.realize(backend="c")
+        out_metal = None
+        if metal_model is not None:
+            out_metal = metal_model(ids)
+            out_metal.realize(backend="metal")
+    ref = np.asarray(out_source.buffer.to_list(), dtype=np.float64)
+    got = np.asarray(out_target.buffer.to_list(), dtype=np.float64)
+    assert np.allclose(got, ref, rtol=1e-5, atol=1e-5)
+    if metal_model is not None:
+        assert all(
+            param.buffer.backend == "metal"
+            for param in metal_model.state_dict().values()
+        )
+        assert out_metal is not None
+        got_metal = np.asarray(out_metal.buffer.to_list(), dtype=np.float64)
+        assert np.allclose(got_metal, ref, rtol=1e-3, atol=1e-3)
 
 
 def test_decoder_lm_ids_validation():
