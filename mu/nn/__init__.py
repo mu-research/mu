@@ -1,7 +1,8 @@
 """Minimal neural-network surface: modules, layers, losses, optimizers."""
 
 from mu.nn.activation import GELU, SiLU, silu
-from mu.nn.attention import MultiHeadAttention
+from mu.nn.attention import GroupedQueryAttention, MultiHeadAttention
+from mu.nn.decoder import DecoderConfig, DecoderLM
 from mu.nn.embedding import Embedding
 from mu.nn.block import TransformerBlock
 from mu.nn.linear import Linear
@@ -29,6 +30,9 @@ __all__ = [
     "Embedding",
     "TransformerLM",
     "MultiHeadAttention",
+    "GroupedQueryAttention",
+    "DecoderConfig",
+    "DecoderLM",
     "TransformerBlock",
     "MSELoss",
     "CrossEntropyLoss",

@@ -15,7 +15,9 @@ class Embedding(Module):
     differentiable one-hot `EQ + MATMUL` composition until `SCATTER_ADD` lands.
     """
 
-    def __init__(self, num_embeddings: int, embedding_dim: int) -> None:
+    def __init__(
+        self, num_embeddings: int, embedding_dim: int, *, backend: str = "c"
+    ) -> None:
         super().__init__()
         if num_embeddings <= 0 or embedding_dim <= 0:
             raise ValueError(
@@ -27,7 +29,19 @@ class Embedding(Module):
             [random.gauss(0.0, 1.0) * 0.02 for _ in range(embedding_dim)]
             for _ in range(num_embeddings)
         ]
-        self.weight = Parameter(weight)
+        if backend != "c":
+            cpu_weight = Tensor(weight)
+            owned = Tensor.zeros(
+                num_embeddings,
+                embedding_dim,
+                dtype=cpu_weight.dtype,
+                requires_grad=True,
+                backend=backend,
+            )
+            owned.copy_(cpu_weight)
+            self.weight = Parameter(owned)
+        else:
+            self.weight = Parameter(weight)
 
     def forward(self, ids: Tensor) -> Tensor:
         """Embed integer ids `(...)` into `(..., embedding_dim)`."""
