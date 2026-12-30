@@ -15,6 +15,11 @@ from mu.nn.norm import LayerNorm, RMSNorm
 from mu.nn.optim import SGD
 from mu.nn.parameter import Parameter
 from mu.nn.positional import PositionalEncoding
+from mu.nn.quant import (
+    QuantizedLinear,
+    dequantize_affine_4bit,
+    quantize_affine_4bit,
+)
 from mu.nn.rope import RoPE
 
 __all__ = [
@@ -42,4 +47,7 @@ __all__ = [
     "KVCache",
     "StandardKVCache",
     "make_kv_cache",
+    "QuantizedLinear",
+    "quantize_affine_4bit",
+    "dequantize_affine_4bit",
 ]

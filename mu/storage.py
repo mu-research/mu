@@ -406,10 +406,21 @@ def _parts(source, shape, strides, offset):
     return source, tuple(shape), tuple(strides), offset
 
 
+def _concrete_product(dims) -> int | None:
+    total = 1
+    for dim in dims:
+        if isinstance(dim, bool) or not isinstance(dim, int):
+            return None
+        total *= dim
+    return total
+
+
 def reshape_view_strides(shape, strides, new_shape):
     """View strides for a reshape, or None when a copy is required.
 
-    Contiguous reshapes use row-major strides. A non-contiguous reshape is a
+    Contiguous reshapes use row-major strides. Concrete trailing dimensions may
+    be merged or split under equal symbolic outer dims when both the old and new
+    trailing segments are contiguous. Other non-contiguous reshapes are a
     zero-copy view when deleting size-1 axes from both shapes gives the same
     ordered dimensions; inserted size-1 axes get stride 0.
     """
@@ -420,6 +431,22 @@ def reshape_view_strides(shape, strides, new_shape):
         raise ValueError(f"reshape {shp} -> {new_shape}: element count differs")
     if is_contiguous(shp, strd):
         return strides_for_shape(new_shape)
+    prefix = 0
+    for old_dim, new_dim in zip(shp, new_shape):
+        if old_dim != new_dim:
+            break
+        prefix += 1
+    old_tail = shp[prefix:]
+    new_tail = new_shape[prefix:]
+    old_tail_prod = _concrete_product(old_tail)
+    new_tail_prod = _concrete_product(new_tail)
+    if (
+        old_tail_prod is not None
+        and old_tail_prod == new_tail_prod
+        and all(not is_one(d) for d in (*old_tail, *new_tail))
+        and strd[prefix:] == strides_for_shape(old_tail)
+    ):
+        return strd[:prefix] + strides_for_shape(new_tail)
     old_non1 = [(d, s) for d, s in zip(shp, strd) if not is_one(d)]
     new_non1 = [d for d in new_shape if not is_one(d)]
     if [d for d, _ in old_non1] != new_non1:

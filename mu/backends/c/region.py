@@ -40,7 +40,14 @@ from mu.region_ir import (
 )
 from mu.stitch import Op
 
-from .render import _MINIMUM, _arith_type, _c_type, _half_suffix, _is_half
+from .render import (
+    _MINIMUM,
+    _arith_type,
+    _c_type,
+    _half_suffix,
+    _is_half,
+    _is_uint8,
+)
 
 _INFIX = {
     Op.ADD: "+",
@@ -102,9 +109,62 @@ def _uses_half(region: Region) -> bool:
     return _scan_half(region)
 
 
+def _scan_uint8(value: Any, seen: set[int] | None = None) -> bool:
+    if _is_uint8(value):
+        return True
+    if value is None or isinstance(value, (str, bytes, int, float, bool)):
+        return False
+    if seen is None:
+        seen = set()
+    ident = id(value)
+    if ident in seen:
+        return False
+    seen.add(ident)
+    dtype = getattr(value, "dtype", None)
+    if dtype is not None and _is_uint8(dtype):
+        return True
+    if is_dataclass(value):
+        for field in fields(value):
+            if field.name == "sym_params":
+                continue
+            if _scan_uint8(getattr(value, field.name), seen):
+                return True
+        return False
+    if isinstance(value, (tuple, list)):
+        return any(_scan_uint8(item, seen) for item in value)
+    return False
+
+
+def _uses_uint8(region: Region) -> bool:
+    return _scan_uint8(region)
+
+
 def _helper_lines(region: Region) -> list[str]:
-    if not _uses_half(region):
+    has_half = _uses_half(region)
+    has_uint8 = _uses_uint8(region)
+    if not has_half and not has_uint8:
         return []
+    lines: list[str] = []
+    if has_half:
+        lines.extend(_half_helper_lines())
+    if has_uint8:
+        lines.extend(
+            [
+                "#ifndef MU_UINT8_CONVERSION_HELPERS",
+                "#define MU_UINT8_CONVERSION_HELPERS",
+                "static inline uint8_t mu_f32_to_u8(float v) {",
+                "  if (isnan(v) || v <= 0.0f) return (uint8_t)0;",
+                "  if (v >= 255.0f) return (uint8_t)255;",
+                "  return (uint8_t)rintf(v);",
+                "}",
+                "#endif",
+                "",
+            ]
+        )
+    return lines
+
+
+def _half_helper_lines() -> list[str]:
     return [
         "#ifndef MU_HALF_CONVERSION_HELPERS",
         "#define MU_HALF_CONVERSION_HELPERS",
@@ -203,6 +263,8 @@ def _store_half_expr(dtype: Any, value: str) -> str:
 
 
 def _cast_expr(dtype: Any, arg: str) -> str:
+    if _is_uint8(dtype):
+        return f"mu_f32_to_u8((float)({arg}))"
     if _is_half(dtype):
         suffix = _half_suffix(dtype)
         return f"mu_{suffix}_to_f32(mu_f32_to_{suffix}((float)({arg})))"

@@ -78,10 +78,28 @@ def _is_float_compute_dtype(dtype: Any) -> bool:
     return _is_f32(dtype) or _is_half(dtype)
 
 
+def _is_uint8(dtype: Any) -> bool:
+    return (
+        getattr(dtype, "kind", None) == "uint"
+        and getattr(dtype, "bits", None) == 8
+        and getattr(dtype, "name", None) == "uint8"
+    )
+
+
+def _is_uint32(dtype: Any) -> bool:
+    return (
+        getattr(dtype, "kind", None) == "uint"
+        and getattr(dtype, "bits", None) == 32
+        and getattr(dtype, "name", None) == "uint32"
+    )
+
+
 def _is_supported_buffer_dtype(dtype: Any) -> bool:
     return (
         _is_f32(dtype)
         or _is_half(dtype)
+        or _is_uint8(dtype)
+        or _is_uint32(dtype)
         or (
             getattr(dtype, "kind", None) == "int" and getattr(dtype, "bits", None) == 32
         )
@@ -94,6 +112,10 @@ def _msl_type(dtype: Any) -> str:
         return "float"
     if _is_half(dtype):
         return "half" if getattr(dtype, "name", None) == "float16" else "bfloat"
+    if _is_uint8(dtype):
+        return "uchar"
+    if _is_uint32(dtype):
+        return "uint"
     if getattr(dtype, "kind", None) == "int" and getattr(dtype, "bits", None) == 32:
         return "int"
     if getattr(dtype, "kind", None) == "bool":
@@ -146,6 +168,48 @@ def uses_bfloat16(region: Region) -> bool:
     return _scan_bfloat16(region)
 
 
+def _scan_uint8(value: Any, seen: set[int] | None = None) -> bool:
+    if _is_uint8(value):
+        return True
+    if value is None or isinstance(value, (str, bytes, int, float, bool)):
+        return False
+    if seen is None:
+        seen = set()
+    ident = id(value)
+    if ident in seen:
+        return False
+    seen.add(ident)
+    dtype = getattr(value, "dtype", None)
+    if dtype is not None and _is_uint8(dtype):
+        return True
+    if is_dataclass(value):
+        for field in fields(value):
+            if field.name == "sym_params":
+                continue
+            if _scan_uint8(getattr(value, field.name), seen):
+                return True
+        return False
+    if isinstance(value, (tuple, list)):
+        return any(_scan_uint8(item, seen) for item in value)
+    return False
+
+
+def _uses_uint8(region: Region) -> bool:
+    return _scan_uint8(region)
+
+
+def _helper_lines(region: Region) -> list[str]:
+    if not _uses_uint8(region):
+        return []
+    return [
+        "static inline uchar mu_f32_to_u8(float v) {",
+        "  if (isnan(v) || v <= 0.0f) return uchar(0);",
+        "  if (v >= 255.0f) return uchar(255);",
+        "  return uchar(rint(v));",
+        "}",
+    ]
+
+
 def _load_expr(buffer_expr: str, dtype: Any) -> str:
     if _is_half(dtype):
         return f"((float)({buffer_expr}))"
@@ -159,6 +223,8 @@ def _store_expr(dtype: Any, value: str) -> str:
 
 
 def _cast_expr(dtype: Any, arg: str) -> str:
+    if _is_uint8(dtype):
+        return f"mu_f32_to_u8((float)({arg}))"
     if _is_half(dtype):
         return f"((float)(({_msl_type(dtype)})((float)({arg}))))"
     if _is_f32(dtype):
@@ -176,7 +242,7 @@ def _ident(name: str) -> str:
 def _literal(value: float | int, dtype: Any) -> str:
     if getattr(dtype, "kind", None) == "bool":
         return "1" if bool(value) else "0"
-    if getattr(dtype, "kind", None) == "int":
+    if getattr(dtype, "kind", None) in ("int", "uint"):
         return str(int(value))
     numeric = float(value)
     if not math.isfinite(numeric):
@@ -472,9 +538,10 @@ def _check_value(
         return
     if isinstance(value, Elem):
         if value.op is Op.CAST:
-            if not _is_float_compute_dtype(value.dtype):
+            if not (_is_float_compute_dtype(value.dtype) or _is_uint8(value.dtype)):
                 raise UnsupportedKernel(
-                    f"Metal cast target must be float16/bfloat16/float32, got {value.dtype}"
+                    "Metal cast target must be float16/bfloat16/float32/uint8, "
+                    f"got {value.dtype}"
                 )
             for arg in value.args:
                 _check_value(arg, buffers, axes, refs)
@@ -532,9 +599,13 @@ def _check_stmts(
         elif isinstance(stmt, Store):
             if stmt.buffer.name not in buffers:
                 raise UnsupportedKernel(f"undeclared store buffer {stmt.buffer.name!r}")
-            if not _is_float_compute_dtype(stmt.buffer.dtype):
+            if not (
+                _is_float_compute_dtype(stmt.buffer.dtype)
+                or _is_uint8(stmt.buffer.dtype)
+            ):
                 raise UnsupportedKernel(
-                    f"Metal supports float16/bfloat16/float32 only, got {stmt.buffer.dtype}"
+                    "Metal supports float16/bfloat16/float32/uint8 only, "
+                    f"got {stmt.buffer.dtype}"
                 )
             for axis, _stride in stmt.index.terms:
                 if axis not in axes:
@@ -642,9 +713,9 @@ def _check_stmts(
 
 def _validate(region: Region, limits: dict[str, Any] | None) -> None:
     for buf in region.buffers[: region.n_outputs]:
-        if not _is_float_compute_dtype(buf.dtype):
+        if not (_is_float_compute_dtype(buf.dtype) or _is_uint8(buf.dtype)):
             raise UnsupportedKernel(
-                f"Metal outputs must be float16/bfloat16/float32, got {buf.dtype}"
+                f"Metal outputs must be float16/bfloat16/float32/uint8, got {buf.dtype}"
             )
     for buf in region.buffers[region.n_outputs :]:
         if not _is_supported_buffer_dtype(buf.dtype):
@@ -986,6 +1057,7 @@ def _lower_symbolic_region(region: Region) -> MetalKernelSpec:
     lines = [
         "#include <metal_stdlib>",
         "using namespace metal;",
+        *_helper_lines(region),
         f"kernel void mu_kernel({', '.join(params)}) {{",
     ]
     for buf in region.scratch:
@@ -1031,6 +1103,7 @@ def lower_region(
     lines = [
         "#include <metal_stdlib>",
         "using namespace metal;",
+        *_helper_lines(region),
         f"kernel void mu_kernel({', '.join(params)}) {{",
     ]
     for buf in region.scratch:

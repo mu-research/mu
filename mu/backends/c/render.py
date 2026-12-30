@@ -14,6 +14,8 @@ _C_TYPES = {
     ("int", 16): "int16_t",
     ("int", 32): "int32_t",
     ("int", 64): "int64_t",
+    ("uint", 8): "uint8_t",
+    ("uint", 32): "uint32_t",
     ("float", 16): "uint16_t",
     ("float", 32): "float",
     ("float", 64): "double",
@@ -25,6 +27,8 @@ _CTYPES = {
     ("int", 16): ctypes.c_int16,
     ("int", 32): ctypes.c_int32,
     ("int", 64): ctypes.c_int64,
+    ("uint", 8): ctypes.c_uint8,
+    ("uint", 32): ctypes.c_uint32,
     ("float", 16): ctypes.c_uint16,
     ("float", 32): ctypes.c_float,
     ("float", 64): ctypes.c_double,
@@ -66,6 +70,14 @@ def _ctypes_type(dtype):
     """ctypes scalar type for a dtype-like object."""
     _validate_dtype(dtype)
     return _CTYPES[(dtype.kind, dtype.bits)]
+
+
+def _is_uint8(dtype) -> bool:
+    return (
+        getattr(dtype, "kind", None) == "uint"
+        and getattr(dtype, "bits", None) == 8
+        and getattr(dtype, "name", None) == "uint8"
+    )
 
 
 def _is_half(dtype) -> bool:

@@ -1,0 +1,494 @@
+"""Stage 4b-3 Slice 1: unsigned dtypes, CAST f32<->u8, symbolic reshape, quant helpers."""
+
+from __future__ import annotations
+
+import random
+
+import numpy as np
+import pytest
+
+from mu import Tensor, inference_mode, no_grad
+from mu.backends import get_backend
+from mu.backends.c.region import lower_region as lower_c
+from mu.backends.metal.lower import lower_region as lower_metal
+from mu.dim import (
+    Var,
+    is_contiguous,
+    make_expr,
+    prod,
+    resolve_shape,
+    strides_for_shape,
+)
+from mu.dtype import (
+    bfloat16,
+    bool_dtype,
+    dtypes,
+    float16,
+    float32,
+    float64,
+    int8,
+    int16,
+    int32,
+    int64,
+    least_upper_dtype,
+    uint8,
+    uint32,
+    upper_dtypes,
+)
+from mu.executor import Executor
+from mu.executor.interpreter import materialize_view
+from mu.nn import (
+    Linear,
+    Parameter,
+    QuantizedLinear,
+    dequantize_affine_4bit,
+    quantize_affine_4bit,
+)
+from mu.region_groups import build_region
+from mu.scheduler import Scheduler
+from mu.storage import Buffer, View, reshape_view, reshape_view_strides
+from mu.stitch import Node, Op, Stitch
+
+from mu.device.metal import has_metal
+
+METAL = has_metal()
+
+
+def _run_backend(root, backend):
+    stitch = Stitch(root.node)
+    if backend == "interp":
+        return Executor(stitch).run(), None
+    groups = Scheduler(stitch, backend=backend).schedule()
+    ex = Executor(stitch, backend=get_backend(backend))
+    return ex.run_candidates(groups, backend=backend), ex
+
+
+def _flat_values(handle):
+    buf = handle.buffer if hasattr(handle, "buffer") else handle
+    if isinstance(buf, View):
+        buf = materialize_view(buf)
+    if isinstance(buf, Buffer):
+        return buf.to_list()
+    return list(buf)
+
+
+def test_uint8_uint32_buffer_and_from_bytes_preserve_exact_bytes():
+    for dtype, values, raw in (
+        (uint8, [0, 1, 127, 255], bytes([0, 1, 127, 255])),
+        (
+            uint32,
+            [0, 1, 70000, 0xFFFFFFFF],
+            bytes.fromhex("000000000100000070110100ffffffff"),
+        ),
+    ):
+        buf = Buffer(values, dtype)
+        assert buf.dtype is dtype
+        assert buf.nbytes == len(values) * dtype.itemsize
+        assert bytes(buf.data) == raw
+        assert buf.to_list() == values
+        tensor = Tensor.from_bytes(raw, (2, 2), dtype)
+        assert tensor.dtype is dtype
+        assert tensor.buffer.nbytes == len(raw)
+        assert tensor.data == values
+        nested = Tensor([[values[0], values[1]], [values[2], values[3]]], dtype=dtype)
+        assert nested.data == values
+        with pytest.raises(ValueError, match="do not fill"):
+            Tensor.from_bytes(raw[:-1], (2, 2), dtype)
+
+
+def test_unsigned_promotion_is_total_lossless_and_associative():
+    assert upper_dtypes(uint8) == {
+        uint8,
+        uint32,
+        int32,
+        int64,
+        float16,
+        bfloat16,
+        float32,
+        float64,
+    }
+    assert upper_dtypes(uint32) == {uint32, int64, float64}
+    expected = {
+        (uint8, int8): int32,
+        (uint8, uint32): uint32,
+        (uint32, int32): int64,
+        (uint32, float16): float64,
+        (uint32, bfloat16): float64,
+        (uint32, float32): float64,
+        (uint8, float16): float16,
+        (uint8, bfloat16): bfloat16,
+        (uint8, float32): float32,
+    }
+    for (a, b), want in expected.items():
+        assert least_upper_dtype(a, b) is want, (a, b)
+        assert least_upper_dtype(b, a) is want, (b, a)
+    all_dtypes = [
+        bool_dtype,
+        int8,
+        uint8,
+        int16,
+        int32,
+        uint32,
+        int64,
+        float16,
+        bfloat16,
+        float32,
+        float64,
+    ]
+    for a in all_dtypes:
+        assert least_upper_dtype(a, a) is a
+        for b in all_dtypes:
+            assert least_upper_dtype(a, b) is least_upper_dtype(b, a)
+            for c in all_dtypes:
+                assert least_upper_dtype(least_upper_dtype(a, b), c) is (
+                    least_upper_dtype(a, least_upper_dtype(b, c))
+                )
+
+
+def test_unsigned_tensors_reject_arithmetic_comparison_reduction_and_matmul():
+    x = Tensor([1, 2, 3], dtype=dtypes.uint8)
+    y = Tensor([1, 2, 3], dtype=dtypes.uint8)
+    z = Tensor([1, 2, 3], dtype=dtypes.uint32)
+    f = Tensor([1.0, 2.0, 3.0])
+    for op in (
+        lambda: x + 1,
+        lambda: 1 + x,
+        lambda: x - 1,
+        lambda: 1 - x,
+        lambda: x * 2,
+        lambda: 2 * x,
+        lambda: x / 2,
+        lambda: 2 / x,
+        lambda: x + y,
+        lambda: f + x,
+        lambda: x.eq(1),
+        lambda: x.eq(y),
+        lambda: x.sum(),
+        lambda: x.max(),
+        lambda: x.mean(),
+        lambda: x.matmul(x),
+        lambda: z + 1,
+        lambda: z * f,
+        lambda: z.sum(),
+        lambda: z.matmul(z),
+    ):
+        with pytest.raises(TypeError, match="unsigned"):
+            op()
+    # Views are allowed for unsigned storage.
+    assert x.reshape(3, 1).shape == (3, 1)
+    assert x.unsqueeze(0).shape == (1, 3)
+    assert x.narrow(0, 1, 2).shape == (2,)
+
+
+def test_symbolic_make_expr_and_trailing_reshape():
+    B = Var("B", lo=1, hi=4)
+    H = Var("H", lo=1, hi=4)
+    L = Var("L", lo=1, hi=8)
+    assert make_expr("mul", (B, make_expr("mul", (H, L)))) == make_expr(
+        "mul", (B, H, L)
+    )
+    assert (B * 2) * 3 == B * 6
+    n_groups, group = 2, 4
+    D = n_groups * group
+    old_shape = (2, 3, L, n_groups, group)
+    new_shape = (2, 3, L, D)
+    assert prod(old_shape) == prod(new_shape)
+    old_strides = strides_for_shape(old_shape)
+    new_strides = strides_for_shape(new_shape)
+    assert is_contiguous(old_shape, old_strides)
+    assert is_contiguous(new_shape, new_strides)
+    assert reshape_view_strides(old_shape, old_strides, new_shape) == new_strides
+    assert reshape_view_strides(new_shape, new_strides, old_shape) == old_strides
+
+    buf = Buffer([0.0] * (2 * 3 * 9 * n_groups * group), dtypes.float32)
+    view = reshape_view(buf, old_shape, old_strides, 0, new_shape)
+    assert view.shape == new_shape
+    assert view.strides == new_strides
+    assert resolve_shape(view.shape, {"L": 5}) == (2, 3, 5, D)
+
+    node = Node(
+        op=Op.INPUT,
+        inputs=[],
+        shape=old_shape,
+        dtype=dtypes.float32,
+        value=buf,
+    )
+    tensor = Tensor(
+        node=node,
+        shape=old_shape,
+        dtype=dtypes.float32,
+        buffer=buf,
+        strides=old_strides,
+    )
+    reshaped = tensor.reshape(2, 3, L, D)
+    assert reshaped.node.op is Op.RESHAPE
+    assert reshaped.shape == new_shape
+
+
+def test_cast_float32_uint8_semantics_and_matrix():
+    values = [
+        float("nan"),
+        -1.0,
+        -0.0,
+        0.0,
+        0.5,
+        1.5,
+        2.5,
+        3.5,
+        127.5,
+        254.5,
+        255.0,
+        300.0,
+        float("inf"),
+        float("-inf"),
+    ]
+    expected = [0, 0, 0, 0, 0, 2, 2, 4, 128, 254, 255, 255, 255, 0]
+    for backend in ("interp", "c", "metal"):
+        if backend == "metal" and not METAL:
+            continue
+        x = Tensor(values)
+        casted = x.cast(dtypes.uint8)
+        out, ex = _run_backend(casted, backend)
+        assert out.dtype is dtypes.uint8
+        assert out.buffer.nbytes == len(values)
+        assert _flat_values(out) == expected
+        if ex is not None:
+            assert ex.interp_nodes == 0 and ex.metal_fallbacks == 0
+        roundtrip = x.cast(dtypes.uint8).cast(dtypes.float32)
+        back, ex = _run_backend(roundtrip, backend)
+        assert back.dtype is dtypes.float32
+        assert _flat_values(back) == [float(v) for v in expected]
+        if ex is not None:
+            assert ex.interp_nodes == 0 and ex.metal_fallbacks == 0
+
+    # uint8 -> float32 exact widen.
+    raw = Tensor.from_bytes(bytes([0, 1, 127, 255]), (4,), dtypes.uint8)
+    for backend in ("interp", "c"):
+        out, _ = _run_backend(raw.cast(dtypes.float32), backend)
+        assert _flat_values(out) == [0.0, 1.0, 127.0, 255.0]
+
+    x = Tensor([1.0, 2.0])
+    with pytest.raises(NotImplementedError, match="uint32"):
+        x.cast(dtypes.uint32)
+    with pytest.raises(NotImplementedError, match="uint32"):
+        Tensor([1], dtype=dtypes.uint32).cast(dtypes.float32)
+    with pytest.raises(NotImplementedError, match="uint8"):
+        Tensor([1.0], dtype=dtypes.float16).cast(dtypes.uint8)
+    with pytest.raises(NotImplementedError, match="uint8"):
+        Tensor([1.0], dtype=dtypes.bfloat16).cast(dtypes.uint8)
+    with pytest.raises(NotImplementedError, match="uint8"):
+        Tensor([1], dtype=dtypes.uint8).cast(dtypes.float16)
+    with pytest.raises(NotImplementedError, match="uint8"):
+        Tensor([1], dtype=dtypes.uint8).cast(dtypes.bfloat16)
+    with pytest.raises(NotImplementedError, match="uint8"):
+        Tensor([1], dtype=dtypes.uint8).cast(dtypes.int32)
+    with pytest.raises(RuntimeError, match="grad"):
+        Tensor([1.0], requires_grad=True).cast(dtypes.uint8)
+    with no_grad():
+        gradless = Tensor([1.0], requires_grad=True).cast(dtypes.uint8)
+        assert gradless.requires_grad is False
+
+
+def test_uint8_compiled_views_pad_and_slice_write_preserve_bytes():
+    for backend in ("c", "metal"):
+        if backend == "metal" and not METAL:
+            continue
+        src = Tensor.from_bytes(bytes([0, 1, 127, 128, 255, 42]), (2, 3), dtypes.uint8)
+        padded, ex = _run_backend(src.pad(0, 1, 4), backend)
+        assert _flat_values(padded) == [0, 0, 0, 0, 1, 127, 128, 255, 42, 0, 0, 0]
+        assert ex is not None and ex.interp_nodes == 0 and ex.metal_fallbacks == 0
+
+        state = Tensor.zeros((2, 4), dtype=dtypes.uint8, backend=backend)
+        patch = Tensor.from_bytes(
+            bytes([200, 1, 2, 250, 251, 252]), (2, 3), dtypes.uint8
+        )
+        with inference_mode():
+            written = state.slice_write(patch, 1, 1)
+        out, ex = _run_backend(written, backend)
+        assert bytes(state.buffer.data) == bytes([0, 200, 1, 2, 0, 250, 251, 252])
+        assert ex is not None and ex.interp_nodes == 0 and ex.metal_fallbacks == 0
+
+        # A strided uint8 view materializes through the compiled copy path.
+        view = src.permute(1, 0)
+        copied, ex = _run_backend(view, backend)
+        vals = _flat_values(copied)
+        assert vals == [0, 128, 1, 255, 127, 42]
+        if ex is not None:
+            assert ex.interp_nodes == 0 and ex.metal_fallbacks == 0
+
+
+def _region_for(root):
+    stitch = Stitch(root.node)
+    groups = Scheduler(stitch).schedule()
+    ex = Executor(stitch)
+    values = {}
+    for node in stitch.topo_sort():
+        if node.op in (Op.INPUT, Op.CONST):
+            values[node] = ex._execute_node(node, values)
+    compute = [n for n in groups[0].nodes if n.op not in (Op.INPUT, Op.CONST)]
+    return build_region(compute, root.node, lambda n: ex._resolve_for_kernel(n, values))
+
+
+def test_cast_helper_does_not_change_fp32_sources():
+    a = Tensor([1.0, 2.0])
+    b = Tensor([3.0, 4.0])
+    fp32_region = _region_for(a * b + a)
+    assert "mu_f32_to_u8" not in lower_c(fp32_region)
+    assert "mu_f32_to_u8" not in lower_metal(fp32_region).source
+
+    u8_region = _region_for(Tensor([1.0, 2.0]).cast(dtypes.uint8))
+    assert "mu_f32_to_u8" in lower_c(u8_region)
+    assert "mu_f32_to_u8" in lower_metal(u8_region).source
+
+
+def test_quantize_dequantize_affine_4bit_nibble_packing_and_roundtrip():
+    group_size = 32
+    row1 = [float(i % 16) for i in range(group_size)]
+    row2 = [float(15 - (i % 16)) for i in range(group_size)]
+    weight = Tensor([row1, row2], dtype=dtypes.float32)
+    weight_q, scales, biases = quantize_affine_4bit(
+        weight, group_size=group_size, scale_dtype=dtypes.float32
+    )
+    assert weight_q.dtype is dtypes.uint32
+    assert weight_q.shape == (2, 4)
+    assert weight_q.buffer.backend == "c"
+    assert scales.dtype is dtypes.float32 and biases.dtype is dtypes.float32
+    assert scales.shape == (2, 1) and biases.shape == (2, 1)
+    assert scales.tolist() == [[1.0], [1.0]]
+    assert biases.tolist() == [[0.0], [0.0]]
+    expected_words_row1 = [
+        sum(((i + 8 * w) % 16) << (4 * i) for i in range(8)) for w in range(4)
+    ]
+    expected_words_row2 = [
+        sum((15 - ((i + 8 * w) % 16)) << (4 * i) for i in range(8)) for w in range(4)
+    ]
+    assert weight_q.tolist() == [expected_words_row1, expected_words_row2]
+
+    deq = dequantize_affine_4bit(weight_q, scales, biases, group_size=group_size)
+    assert deq.dtype is dtypes.float32
+    assert deq.shape == (2, group_size)
+    assert deq.buffer.backend == "c"
+    assert deq.requires_grad is False
+    assert deq.tolist() == [row1, row2]
+
+    # Rounding ties-to-even: 2.5 -> 2, 3.5 -> 4, and clamp edges.
+    tie_row = [0.0, 2.5, 3.5, 15.0] + [0.0] * (group_size - 4)
+    tie_w = Tensor([tie_row], dtype=dtypes.float32)
+    tie_wq, tie_s, tie_b = quantize_affine_4bit(
+        tie_w, group_size=group_size, scale_dtype=dtypes.float32
+    )
+    assert tie_s.tolist() == [[1.0]] and tie_b.tolist() == [[0.0]]
+    nibbles = [(tie_wq.tolist()[0][k // 8] >> (4 * (k % 8))) & 0xF for k in range(8)]
+    assert nibbles[:4] == [0, 2, 4, 15]
+
+    # Non-default scale dtypes and bf16/fp16 round-trip shape.
+    for scale_dtype in (dtypes.float16, dtypes.bfloat16):
+        w = Tensor(
+            np.linspace(-1.0, 1.0, 2 * 64, dtype=np.float32).reshape(2, 64).tolist()
+        )
+        wq, s, b = quantize_affine_4bit(w, group_size=64, scale_dtype=scale_dtype)
+        assert s.dtype is scale_dtype and b.dtype is scale_dtype
+        dq = dequantize_affine_4bit(wq, s, b, group_size=64)
+        assert dq.shape == (2, 64) and dq.dtype is dtypes.float32
+        assert np.allclose(
+            np.asarray(dq.tolist(), dtype=np.float32),
+            np.asarray(w.tolist(), dtype=np.float32),
+            atol=0.3,
+        )
+
+
+def test_quantized_linear_validation_bytes_and_from_linear():
+    with pytest.raises(ValueError):
+        QuantizedLinear(32, 4, bits=3)
+    with pytest.raises(ValueError):
+        QuantizedLinear(32, 4, group_size=16)
+    with pytest.raises(ValueError):
+        QuantizedLinear(30, 4, group_size=32)
+    with pytest.raises(ValueError):
+        QuantizedLinear(0, 4)
+    with pytest.raises(ValueError):
+        QuantizedLinear(32, 0)
+    with pytest.raises(TypeError):
+        QuantizedLinear(32, 4, dtype="float16")
+    with pytest.raises(ValueError):
+        QuantizedLinear(32, 4, dtype=dtypes.float64)
+
+    for backend in ("c", "metal"):
+        if backend == "metal" and not METAL:
+            continue
+        layer = QuantizedLinear(
+            64, 8, group_size=32, dtype=dtypes.float16, backend=backend
+        )
+        assert layer.in_features == 64 and layer.out_features == 8
+        assert layer.group_size == 32 and layer.bits == 4
+        assert layer.dtype is dtypes.float16 and layer.backend == backend
+        assert layer.weight.dtype is dtypes.uint32
+        assert layer.weight.shape == (8, 8)
+        assert layer.scales.dtype is dtypes.float16
+        assert layer.scales.shape == (8, 2)
+        assert layer.biases.shape == (8, 2)
+        assert layer.bias is None
+        assert layer.weight.requires_grad is False
+        assert not isinstance(layer.weight, Parameter)
+        for t in (layer.weight, layer.scales, layer.biases):
+            assert t.buffer.backend == backend
+        assert layer.weight.tolist() == [[0] * 8 for _ in range(8)]
+        assert layer.scales.tolist() == [[0.0, 0.0] for _ in range(8)]
+        assert {name for name, _ in layer.named_parameters()} >= {
+            "weight",
+            "scales",
+            "biases",
+        }
+
+    # Exact 4.5-bit memory ratio for fp16/bf16 scales & biases.
+    for dtype in (dtypes.float16, dtypes.bfloat16):
+        q = QuantizedLinear(128, 128, group_size=64, dtype=dtype)
+        lin = Linear(128, 128, bias=False, dtype=dtype)
+        q_bytes = (
+            q.weight.buffer.nbytes + q.scales.buffer.nbytes + q.biases.buffer.nbytes
+        )
+        expected = (128 * (128 // 8) * 4) + 2 * (128 * (128 // 64) * 2)
+        assert q_bytes == expected
+        assert q_bytes <= 0.282 * lin.weight.buffer.nbytes
+
+    # from_linear does not mutate and preserves transpose/bias/backend.
+    for backend in ("c", "metal"):
+        if backend == "metal" and not METAL:
+            continue
+        random.seed(17)
+        linear = Linear(32, 4, bias=True, backend=backend, dtype=dtypes.float32)
+        before_weight = np.asarray(linear.weight.tolist(), dtype=np.float32).copy()
+        before_bias = np.asarray(linear.bias.tolist(), dtype=np.float32).copy()
+        quantized = QuantizedLinear.from_linear(linear, group_size=32)
+        assert quantized is not linear
+        assert isinstance(quantized, QuantizedLinear)
+        assert quantized.in_features == 32 and quantized.out_features == 4
+        assert quantized.weight.dtype is dtypes.uint32
+        assert quantized.weight.shape == (4, 4)
+        assert quantized.scales.shape == (4, 1)
+        assert quantized.bias is not None
+        assert quantized.bias.requires_grad is False
+        assert quantized.weight.buffer.backend == backend
+        assert quantized.scales.buffer.backend == backend
+        assert quantized.biases.buffer.backend == backend
+        assert quantized.bias.buffer.backend == backend
+        assert np.array_equal(
+            np.asarray(linear.weight.tolist(), dtype=np.float32), before_weight
+        )
+        assert np.array_equal(
+            np.asarray(linear.bias.tolist(), dtype=np.float32), before_bias
+        )
+        assert quantized.bias.tolist() == linear.bias.tolist()
+
+        transposed = Tensor(
+            [list(col) for col in zip(*linear.weight.tolist())],
+            dtype=linear.weight.dtype,
+        )
+        wq, s, b = quantize_affine_4bit(
+            transposed,
+            group_size=32,
+            scale_dtype=linear.weight.dtype,
+        )
+        assert quantized.weight.tolist() == wq.tolist()
+        assert quantized.scales.tolist() == s.tolist()
+        assert quantized.biases.tolist() == b.tolist()

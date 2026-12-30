@@ -214,6 +214,22 @@ class Executor:
             return Buffer(out, node.dtype)
         return Buffer.from_values(out)
 
+    @staticmethod
+    def _cast_scalar(value, dtype):
+        if dtype.name == "uint8":
+            if isinstance(value, bool):
+                value = int(value)
+            if isinstance(value, int):
+                return max(0, min(255, value))
+            if math.isnan(value) or value <= 0.0:
+                return 0
+            if value >= 255.0:
+                return 255
+            return int(round(value))
+        if dtype.name == "float32":
+            return float(value)
+        return value
+
     def _reset_stats(self):
         self.stats = {
             "launches": 0,
@@ -1107,6 +1123,12 @@ class Executor:
         )
 
     def _execute_unary(self, input1, node, operation):
+        if node.op is Op.CAST:
+            cast_dtype = node.dtype
+
+            def operation(value):
+                return self._cast_scalar(value, cast_dtype)
+
         out = []
         out_shape = self._concrete(node.shape)
         b1, s1, st1, off1 = self._array_parts(input1)
@@ -1184,8 +1206,12 @@ class Executor:
             i1_index = self._get_input_index_from_output(
                 i1_mrule, index, bcd_i1_shape, s1
             )
-            operation = self._operations[node.op]
-            result = operation(self._eval_node_at(n1, i1_index, in_group, mats))
+            arg = self._eval_node_at(n1, i1_index, in_group, mats)
+            if node.op is Op.CAST:
+                result = self._cast_scalar(arg, node.dtype)
+            else:
+                operation = self._operations[node.op]
+                result = operation(arg)
         else:
             n1, n2 = node.inputs
             s1 = () if n1.op == Op.CONST else self._concrete(n1.shape)

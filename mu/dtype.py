@@ -11,6 +11,8 @@ __all__ = [
     "int16",
     "int32",
     "int64",
+    "uint8",
+    "uint32",
     "float16",
     "bfloat16",
     "float32",
@@ -51,6 +53,8 @@ _STRUCT_FORMATS = {
     "int16": "h",
     "int32": "i",
     "int64": "q",
+    "uint8": "B",
+    "uint32": "I",
     "float16": "e",
     "bfloat16": None,
     "float32": "f",
@@ -60,13 +64,15 @@ _STRUCT_FORMATS = {
 
 bool_dtype = DType("bool", "bool", 1, 0)
 int8 = DType("int8", "int", 8, 1)
-int16 = DType("int16", "int", 16, 2)
-int32 = DType("int32", "int", 32, 3)
-int64 = DType("int64", "int", 64, 4)
-float16 = DType("float16", "float", 16, 5)
-bfloat16 = DType("bfloat16", "float", 16, 6)
-float32 = DType("float32", "float", 32, 7)
-float64 = DType("float64", "float", 64, 8)
+uint8 = DType("uint8", "uint", 8, 2)
+int16 = DType("int16", "int", 16, 3)
+int32 = DType("int32", "int", 32, 4)
+uint32 = DType("uint32", "uint", 32, 5)
+int64 = DType("int64", "int", 64, 6)
+float16 = DType("float16", "float", 16, 7)
+bfloat16 = DType("bfloat16", "float", 16, 8)
+float32 = DType("float32", "float", 32, 9)
+float64 = DType("float64", "float", 64, 10)
 
 
 class DTypes:
@@ -75,6 +81,8 @@ class DTypes:
     int16 = int16
     int32 = int32
     int64 = int64
+    uint8 = uint8
+    uint32 = uint32
     float16 = float16
     bfloat16 = bfloat16
     float32 = float32
@@ -124,7 +132,18 @@ def upper_dtypes(dtype):
         int8: {int8, int16, int32, int64, float16, bfloat16, float32, float64},
         int16: {int16, int32, int64, float16, bfloat16, float32, float64},
         int32: {int32, int64, float16, bfloat16, float32, float64},
-        int64: {int64, float16, bfloat16, float32, float64},
+        int64: {int64, float64},
+        uint8: {
+            uint8,
+            uint32,
+            int32,
+            int64,
+            float16,
+            bfloat16,
+            float32,
+            float64,
+        },
+        uint32: {uint32, int64, float64},
         float16: {float16, float32, float64},
         bfloat16: {bfloat16, float32, float64},
         float32: {float32, float64},
