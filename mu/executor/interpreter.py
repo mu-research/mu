@@ -308,11 +308,6 @@ class Executor:
                 0, getattr(compiled, "host_to_metal_copies", 0) - host_before
             )
 
-    def _run_compiled(self, compiled, buffers):
-        before = getattr(compiled, "host_to_metal_copies", None)
-        out = compiled.run(buffers, sym_env=self._sym_env)
-        return out, before
-
     def _note_side_effects(self, compiled, host_before: int | None) -> None:
         if host_before is not None:
             self.host_to_metal_copies += max(
@@ -1063,7 +1058,7 @@ class Executor:
 
     def _execute_gather(self, node, values):
         table, indices = (values[i] for i in node.inputs)
-        tbase, tshape, tstrides, toff = self._array_parts(table)
+        tbase, _, tstrides, toff = self._array_parts(table)
         ibase, ishape, istrides, ioff = self._array_parts(indices)
         if tbase is None or ibase is None:
             raise RuntimeError("gather needs tensor inputs")
@@ -1278,7 +1273,7 @@ class Executor:
                 if inp in in_group:
                     stack.append(inp)
                 elif inp.op is not Op.CONST and inp not in mats:
-                    base, shape, strides, offset = self._unwrap_tensor(values[inp])
+                    base, _, strides, offset = self._unwrap_tensor(values[inp])
                     mats[inp] = (
                         base.to_list(),
                         self._concrete(strides),

@@ -1,61 +1,53 @@
 # mu
 
-`mu` is an early-stage ML framework for training neural networks. It gives
-you a PyTorch-like API (`Tensor`, `Module`, `backward`, `SGD`) backed by a lazy
-graph and a compiled C backend, with zero runtime dependencies.
+[![CI](https://github.com/mu-research/mu/actions/workflows/ci.yml/badge.svg)](https://github.com/mu-research/mu/actions/workflows/ci.yml)
+[![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-blue.svg)](pyproject.toml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-It is research code: a good fit for learning how a framework works, hacking on
-the full stack, and small-batch training experiments. It is not yet a drop-in
-replacement for a full framework.
+`mu` is a lightweight machine learning framework for Python with a familiar
+PyTorch-style API for building, training, and running models.
 
-## Why mu
+## Design philosophy
 
-- **Familiar API, lazy execution.** Define a `Module`, call `loss.backward()`,
-  and step an optimizer using PyTorch-style names; operations build a graph and
-  compile/run only when a value is realized.
-- **Fused and compiled.** The scheduler fuses the graph and lowers it to C
-  kernels. You get compiled execution without writing kernels.
-- **Zero runtime dependencies.** Pure Python plus generated C and a system C
-  compiler. Nothing extra to install at import time.
-- **Compact and hackable.** The tensor frontend, graph, scheduler, executor, C
-  backend, and device layer are in one readable package, with the dependency
-  direction enforced by tests.
-- **Whole-step capture.** `CompiledStep` captures forward, backward, and the
-  optimizer update into one replayable program.
-- **Traceable by design.** `Tensor.tap` names intermediate activations for
-  capture, derived monitoring, and causal interventions, with `stop_grad` as a
-  gradient barrier. Inactive taps are no-ops.
-- **Practical speed.** The reference MLP at batch 32 runs 5 steps in about
-  0.05 s warm and 0.7 s cold on the development host.
-- **Built to grow.** A device seam already separates compilation, allocation,
-  and execution, so GPU backends can be added without rewriting the stack.
+Optimize at each stage with the information available at that stage — not too
+early and not too late.
 
-> **Backend status:** CPU (`backend="c"`) is the default on macOS and Linux.
-> An experimental Apple Silicon Metal spike (Steps 1a–1c) supports opt-in
-> static `float32` forward lowering (elementwise/reduction/matmul/PAD/copy,
-> fused LayerNorm and Attention), multi-output Attention backward, tracing,
-> and captured `Program` replay; the full GPU backend remains planned.
+## Installation
 
-## Documentation
+**Requirements:** Python 3.12+, macOS or Linux, and a C compiler (`cc`, `gcc`,
+or `clang`). Windows is not supported yet.
 
-- [Getting started](docs/getting-started.md)
-- [Build and train an MLP](docs/tutorial-mlp.md)
-- [Architecture](docs/architecture.md)
-- [API reference](docs/api/)
-- [Performance](docs/performance.md)
-- [Trace & interpretability](docs/trace-interpretability.md)
-- [Limitations](docs/limitations.md)
-- [Contributing](CONTRIBUTING.md)
-- [Workflow](docs/workflow.md)
-- [Changelog](CHANGELOG.md)
+`mu` is not yet published on PyPI, so install from source:
 
-## How to build a neural net with mu
+```sh
+git clone https://github.com/mu-research/mu.git
+cd mu
+python3 -m pip install -e .
+```
+
+Or install directly from the default branch:
+
+```sh
+python3 -m pip install git+https://github.com/mu-research/mu.git
+```
+
+## Quick start
+
+```python
+from mu import Tensor
+
+x = Tensor([[1.0, 2.0], [3.0, 4.0]])
+print((x + 1.0).tolist())
+print((x @ x).tolist())
+```
+
+Train a small model with [`examples/train_mlp.py`](examples/train_mlp.py):
 
 ```python
 import random
 
+from mu import Tensor
 from mu.nn import Linear, MSELoss, Module, SGD
-from mu.tensor import Tensor
 
 
 class MLP(Module):
@@ -69,103 +61,76 @@ class MLP(Module):
         return self.l2(h * h)
 
 
-data = [[random.uniform(-2, 2), random.uniform(-2, 2)] for _ in range(32)]
-target = [[x * x - y] for x, y in data]
+def main():
+    random.seed(1)
+    data = [[random.uniform(-2, 2), random.uniform(-2, 2)] for _ in range(32)]
+    target = [[x * x - y] for x, y in data]
 
-net, loss_fn = MLP(), MSELoss()
-opt = SGD(net.parameters(), lr=0.02)
+    net = MLP()
+    loss_fn = MSELoss()
+    opt = SGD(net.parameters(), lr=0.02)
 
-for step in range(20):
-    opt.zero_grad()
-    loss = loss_fn(net(Tensor(data)), Tensor(target))
-    loss.backward()
-    opt.step()
+    for step in range(20):
+        opt.zero_grad()
+        loss = loss_fn(net(Tensor(data)), Tensor(target))
+        loss.backward()
+        val = loss.item()
+        opt.step()
+        if step % 5 == 0:
+            print(f"step {step}: loss {val:.4f}")
 
-print(f"final loss: {loss.item():.4f}")
+    print(f"done: loss {val:.4f}")
+
+
+if __name__ == "__main__":
+    main()
 ```
 
-The standalone version lives in `examples/train_mlp.py`:
+Run the examples:
 
 ```sh
 python examples/train_mlp.py
+python examples/train_tiny_lm.py
 ```
 
-## Installation
+## Documentation
 
-Until there is a PyPI release, install from source.
+- [Getting started](docs/getting-started.md)
+- [Build and train an MLP](docs/tutorial-mlp.md)
+- API reference:
+  - [Tensor](docs/api/tensor.md)
+  - [nn](docs/api/nn.md)
+  - [LLM inference & checkpoints](docs/api/llm.md)
+  - [CompiledStep](docs/api/compiled-step.md)
+  - [CompiledDecode](docs/api/compiled-decode.md)
+- [Architecture](docs/architecture.md)
+- [Performance](docs/performance.md)
+- [Limitations](docs/limitations.md)
+- [Contributing](CONTRIBUTING.md) · [Workflow](docs/workflow.md) ·
+  [Changelog](CHANGELOG.md)
 
-### From source
+## Project status
 
-```sh
-git clone https://github.com/mu-research/mu.git
-cd mu
-python3 -m pip install -e .
-```
-
-### Direct (main)
-
-```sh
-python3 -m pip install git+https://github.com/mu-research/mu.git
-```
-
-Requires Python 3.12+ and a system C compiler (`cc`, `gcc`, or `clang`) on
-macOS or Linux. Windows is not supported. The runtime has no Python
-dependencies; NumPy is used only by tests and benchmarks.
-
-## Project layout
-
-Everything importable lives under `mu/`, split into layers that only depend
-downward:
-
-- `mu/tensor/` — public `Tensor` API and autograd
-- `mu/stitch.py` — the semantic graph (`Node`, `Op`, `Stitch`)
-- `mu/scheduler.py` — fusion into `KernelCandidate` groups and region selection
-- `mu/region_ir.py` — the single `Region` execution IR
-- `mu/region_groups.py` / `mu/region_builders.py` — composed-group and fused-region builders
-- `mu/region_match.py` / `mu/regions.py` — structural matching and fusion policy
-- `mu/backends/` — C lowering and compiled-region runtime
-- `mu/executor/` — reference interpreter, planning, capture, and replay
-- `mu/trace.py` — tracing taps, derived monitors, interventions, `stop_grad`
-- `mu/device/` — compile, load, and allocate
-- `mu/nn/` — layers, losses, and optimizers
-- `docs/` — public documentation and API reference
+- **Version:** pre-1.0. The public API may change between releases.
+- **Platforms:** macOS and Linux.
+- **Backends:** CPU (`backend="c"`) is the default and complete training path;
+  an optional Apple Silicon Metal backend (`backend="metal"`) accelerates
+  supported forward/inference regions; `backend="interp"` runs the reference
+  interpreter.
+- **Scope:** `mu` is not a drop-in replacement for PyTorch. See
+  [Limitations](docs/limitations.md) for the supported surface and known gaps.
 
 ## Development
 
 ```sh
-uv sync                  # create/update the local environment
-./scripts/check.sh       # all gates: ruff, format, mypy, pytest
+uv sync                  # create/update the development environment
+./scripts/check.sh       # lint, format, type-check, and test
 ```
 
-Or run the gates individually:
-
-```sh
-uv run pytest -q             # full suite (must stay green)
-uv run ruff check .          # lint
-uv run ruff format --check . # formatting
-uv run mypy                  # type checking
-```
-
-New contributors should start with [CONTRIBUTING.md](CONTRIBUTING.md),
-[the workflow](docs/workflow.md), and [the architecture](docs/architecture.md).
-
-## Roadmap
-
-CPU-only today. Next areas, in no fixed order: release automation and PyPI
-publishing; more examples and docs; wider op and model coverage (convolution,
-attention masking, more optimizers); data loading and persistence; and the
-first GPU backend behind the existing device seam. Performance work stays
-measure-first: one lever at a time on a named workload. Distributed execution
-and a full PyTorch-compatible API are not goals for now.
-
-## Contributing
-
-Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for setup,
-gates, and PR expectations, and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) for
-community guidelines. Keep the suite green, add a test for every behavior
-change, and measure before optimizing. Report security issues privately per
-[SECURITY.md](SECURITY.md).
+See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines,
+[CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) for community expectations, and
+[SECURITY.md](SECURITY.md) for reporting security issues.
 
 ## License
 
-MIT — see `LICENSE`.
+MIT — see [LICENSE](LICENSE).

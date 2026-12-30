@@ -1,4 +1,4 @@
-"""Stage 4b-3 Slice 1: unsigned dtypes, CAST f32<->u8, symbolic reshape, quant helpers."""
+"""Stage 4b-3 quantization tests: unsigned dtypes, casts, QMATMUL, and KV cache."""
 
 from __future__ import annotations
 

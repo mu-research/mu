@@ -126,11 +126,6 @@ def _dtype(obj: object, name: str = "dtype") -> None:
         raise TypeError(f"{name} must be a DType-like object, got {obj!r}")
 
 
-def _name(obj: object, what: str) -> None:
-    if not isinstance(obj, str) or not obj:
-        raise ValueError(f"{what} needs a non-empty string name, got {obj!r}")
-
-
 @dataclass(frozen=True)
 class Axis:
     """A loop axis: extent, execution kind, optional tile factor."""

@@ -199,8 +199,6 @@ def _parse_header(
                 f"tensor {name!r} offset {start} is not aligned to {itemsize} bytes"
             )
         meta = TensorMeta(name, dtype, shape, (start, end))
-        if end > data_len:
-            raise ValueError(f"tensor {name!r} exceeds data section")
         headers[name] = meta
         if end > start:
             spans.append((start, end, name))

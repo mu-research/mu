@@ -1260,7 +1260,7 @@ def split_reduction_group(nodes, red):
     epilogue node.
     """
     in_group = set(nodes)
-    (src,) = red.inputs
+    (_,) = red.inputs
     prologue_nodes = []
     epilogue_nodes = []
     for n in nodes:

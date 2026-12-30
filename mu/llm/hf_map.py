@@ -45,36 +45,8 @@ _PLAIN_SUFFIXES = frozenset(
 )
 
 
-def _hf_specs(model: DecoderLM) -> list[tuple[str, str, bool, Tensor]]:
-    specs: list[tuple[str, str, bool, Tensor]] = []
-    for canonical, param in model.state_dict().items():
-        if canonical == "embed_tokens.weight":
-            hf_name, transpose = "model.embed_tokens.weight", False
-        elif canonical == "norm.weight":
-            hf_name, transpose = "model.norm.weight", False
-        elif canonical == "lm_head.weight":
-            hf_name, transpose = "lm_head.weight", True
-        elif canonical.startswith("layers."):
-            rest = canonical[len("layers.") :]
-            parts = rest.split(".", 1)
-            if len(parts) != 2 or not parts[0].isdigit():
-                raise ValueError(f"unsupported model tensor {canonical!r}")
-            suffix = parts[1]
-            if suffix in _TRANSPOSED_SUFFIXES:
-                transpose = True
-            elif suffix in _PLAIN_SUFFIXES:
-                transpose = False
-            else:
-                raise ValueError(f"unsupported model tensor {canonical!r}")
-            hf_name = f"model.layers.{parts[0]}.{suffix}"
-        else:
-            raise ValueError(f"unsupported model tensor {canonical!r}")
-        specs.append((hf_name, canonical, transpose, param))
-    return specs
-
-
-def _quantized_specs(
-    model: DecoderLM,
+def _model_specs(
+    model: DecoderLM, *, allow_quantized: bool
 ) -> list[tuple[str, str, bool, Tensor, str]]:
     specs: list[tuple[str, str, bool, Tensor, str]] = []
     for canonical, param in model.state_dict().items():
@@ -93,18 +65,18 @@ def _quantized_specs(
             suffix = parts[1]
             hf_name = f"model.layers.{parts[0]}.{suffix}"
             if suffix in _TRANSPOSED_SUFFIXES:
-                if param.dtype is dtypes.uint32:
+                if allow_quantized and param.dtype is dtypes.uint32:
                     kind = "proj_weight_q"
                     transpose = False
                 else:
                     transpose = True
-            elif suffix in _PROJECTION_SCALES_SUFFIXES:
+            elif allow_quantized and suffix in _PROJECTION_SCALES_SUFFIXES:
                 kind = "proj_scales"
                 transpose = False
-            elif suffix in _PROJECTION_BIASES_SUFFIXES:
+            elif allow_quantized and suffix in _PROJECTION_BIASES_SUFFIXES:
                 kind = "proj_biases"
                 transpose = False
-            elif suffix in _PROJECTION_LINEAR_BIAS_SUFFIXES:
+            elif allow_quantized and suffix in _PROJECTION_LINEAR_BIAS_SUFFIXES:
                 transpose = False
             elif suffix in _PLAIN_SUFFIXES:
                 transpose = False
@@ -114,6 +86,21 @@ def _quantized_specs(
             raise ValueError(f"unsupported model tensor {canonical!r}")
         specs.append((hf_name, canonical, transpose, param, kind))
     return specs
+
+
+def _hf_specs(model: DecoderLM) -> list[tuple[str, str, bool, Tensor]]:
+    return [
+        (hf_name, canonical, transpose, param)
+        for hf_name, canonical, transpose, param, _kind in _model_specs(
+            model, allow_quantized=False
+        )
+    ]
+
+
+def _quantized_specs(
+    model: DecoderLM,
+) -> list[tuple[str, str, bool, Tensor, str]]:
+    return _model_specs(model, allow_quantized=True)
 
 
 def _expected_hf_shape(param: Tensor, transpose: bool) -> tuple[int, ...]:

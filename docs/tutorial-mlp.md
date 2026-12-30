@@ -114,5 +114,7 @@ loop. See [CompiledStep](api/compiled-step.md) for the full contract.
 
 - [Tensor API](api/tensor.md)
 - [nn API](api/nn.md)
+- [LLM inference & checkpoints](api/llm.md)
 - [CompiledStep](api/compiled-step.md)
+- [CompiledDecode](api/compiled-decode.md)
 - [Architecture](architecture.md)
