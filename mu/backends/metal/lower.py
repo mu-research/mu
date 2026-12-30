@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, is_dataclass
 from typing import Any
 
 from mu.dim import render_dim
@@ -56,15 +56,32 @@ def _as_int(value: Any) -> int:
     return value
 
 
+_RAW_COPY_REGIONS = ("copy", "gather", "write")
+_HALF_TYPES = ("float16", "bfloat16")
+
+
 def _is_f32(dtype: Any) -> bool:
     return (
         getattr(dtype, "kind", None) == "float" and getattr(dtype, "bits", None) == 32
     )
 
 
+def _is_half(dtype: Any) -> bool:
+    return (
+        getattr(dtype, "kind", None) == "float"
+        and getattr(dtype, "bits", None) == 16
+        and getattr(dtype, "name", None) in _HALF_TYPES
+    )
+
+
+def _is_float_compute_dtype(dtype: Any) -> bool:
+    return _is_f32(dtype) or _is_half(dtype)
+
+
 def _is_supported_buffer_dtype(dtype: Any) -> bool:
     return (
         _is_f32(dtype)
+        or _is_half(dtype)
         or (
             getattr(dtype, "kind", None) == "int" and getattr(dtype, "bits", None) == 32
         )
@@ -75,11 +92,78 @@ def _is_supported_buffer_dtype(dtype: Any) -> bool:
 def _msl_type(dtype: Any) -> str:
     if _is_f32(dtype):
         return "float"
+    if _is_half(dtype):
+        return "half" if getattr(dtype, "name", None) == "float16" else "bfloat"
     if getattr(dtype, "kind", None) == "int" and getattr(dtype, "bits", None) == 32:
         return "int"
     if getattr(dtype, "kind", None) == "bool":
         return "uchar"
     raise UnsupportedKernel(f"unsupported Metal dtype {dtype}")
+
+
+def _param_msl_type(dtype: Any, raw_half: bool) -> str:
+    if raw_half and _is_half(dtype):
+        return "ushort"
+    return _msl_type(dtype)
+
+
+def _scan_bfloat16(value: Any, seen: set[int] | None = None) -> bool:
+    if (
+        getattr(value, "kind", None) == "float"
+        and getattr(value, "bits", None) == 16
+        and getattr(value, "name", None) == "bfloat16"
+    ):
+        return True
+    if value is None or isinstance(value, (str, bytes, int, float, bool)):
+        return False
+    if seen is None:
+        seen = set()
+    ident = id(value)
+    if ident in seen:
+        return False
+    seen.add(ident)
+    dtype = getattr(value, "dtype", None)
+    if (
+        dtype is not None
+        and getattr(dtype, "kind", None) == "float"
+        and getattr(dtype, "bits", None) == 16
+        and getattr(dtype, "name", None) == "bfloat16"
+    ):
+        return True
+    if is_dataclass(value):
+        for field in fields(value):
+            if field.name == "sym_params":
+                continue
+            if _scan_bfloat16(getattr(value, field.name), seen):
+                return True
+        return False
+    if isinstance(value, (tuple, list)):
+        return any(_scan_bfloat16(item, seen) for item in value)
+    return False
+
+
+def uses_bfloat16(region: Region) -> bool:
+    return _scan_bfloat16(region)
+
+
+def _load_expr(buffer_expr: str, dtype: Any) -> str:
+    if _is_half(dtype):
+        return f"((float)({buffer_expr}))"
+    return buffer_expr
+
+
+def _store_expr(dtype: Any, value: str) -> str:
+    if _is_half(dtype):
+        return f"({_msl_type(dtype)})({value})"
+    return f"({_msl_type(dtype)})({value})"
+
+
+def _cast_expr(dtype: Any, arg: str) -> str:
+    if _is_half(dtype):
+        return f"((float)(({_msl_type(dtype)})((float)({arg}))))"
+    if _is_f32(dtype):
+        return f"((float)({arg}))"
+    return f"({_msl_type(dtype)})({arg})"
 
 
 def _ident(name: str) -> str:
@@ -130,6 +214,7 @@ class _Emitter:
         self.scratch_ids = {b.name: f"s_{_ident(b.name)}" for b in region.scratch}
         self.buffer_map = {**self.buffer_ids, **self.scratch_ids}
         self.counter = 0
+        self.raw_half = region.name in _RAW_COPY_REGIONS
         self.scratch_bytes = sum(b.numel * b.dtype.itemsize for b in region.scratch)
 
     def fresh(self, prefix: str, name: str) -> str:
@@ -146,12 +231,18 @@ class _Emitter:
             return _literal(value.value, value.dtype)
         if isinstance(value, Load):
             name = _buffer_ident(self.buffer_map, value.buffer.name)
-            return f"{name}[{_index_expr(value.index, axes, self.buffer_map)}]"
+            access = f"{name}[{_index_expr(value.index, axes, self.buffer_map)}]"
+            if self.raw_half and _is_half(value.buffer.dtype):
+                return access
+            return _load_expr(access, value.buffer.dtype)
         if isinstance(value, Ref):
             if value.name not in refs:
                 raise UnsupportedKernel(f"ref {value.name!r} is not in scope")
             return refs[value.name]
         if isinstance(value, Elem):
+            if value.op is Op.CAST:
+                arg = self.expr(value.args[0], axes, refs)
+                return _cast_expr(value.dtype, arg)
             if value.op is Op.EQ:
                 left = self.expr(value.args[0], axes, refs)
                 right = self.expr(value.args[1], axes, refs)
@@ -220,10 +311,20 @@ class _Emitter:
         if isinstance(stmt, Store):
             bname = _buffer_ident(self.buffer_map, stmt.buffer.name)
             idx = _index_expr(stmt.index, axes, self.buffer_map)
+            dtype = stmt.buffer.dtype
+            if _is_half(dtype) and self.raw_half:
+                if isinstance(stmt.value, Const) and stmt.value.value == 0:
+                    lines.append(f"{pad}{bname}[{idx}] = ushort(0);")
+                    return
+                if isinstance(stmt.value, Load) and _is_half(stmt.value.buffer.dtype):
+                    value = self.expr(stmt.value, axes, refs)
+                    lines.append(f"{pad}{bname}[{idx}] = {value};")
+                    return
+                value = self.expr(stmt.value, axes, refs)
+                lines.append(f"{pad}{bname}[{idx}] = (ushort)({value});")
+                return
             value = self.expr(stmt.value, axes, refs)
-            lines.append(
-                f"{pad}{bname}[{idx}] = ({_msl_type(stmt.buffer.dtype)})({value});"
-            )
+            lines.append(f"{pad}{bname}[{idx}] = {_store_expr(dtype, value)};")
             return
         if isinstance(stmt, Gather):
             out_name = _buffer_ident(self.buffer_map, stmt.out.name)
@@ -241,10 +342,13 @@ class _Emitter:
                 f"{pad}  long {off_var} = (long)({tab_idx}) + "
                 f"{idx_var} * (long)({stride0});"
             )
-            lines.append(
-                f"{pad}  {out_name}[{out_idx}] = "
-                f"({_msl_type(stmt.out.dtype)})({table_name}[{off_var}]);"
-            )
+            if _is_half(stmt.out.dtype):
+                lines.append(f"{pad}  {out_name}[{out_idx}] = {table_name}[{off_var}];")
+            else:
+                lines.append(
+                    f"{pad}  {out_name}[{out_idx}] = "
+                    f"({_msl_type(stmt.out.dtype)})({table_name}[{off_var}]);"
+                )
             lines.append(f"{pad}}}")
             return
         if isinstance(stmt, Matmul):
@@ -293,12 +397,14 @@ class _Emitter:
             a_val = self.expr(st.a_expr, mm_axes, refs)
         else:
             a_buf = _buffer_ident(self.buffer_map, st.a.name)
-            a_val = f"{a_buf}[mu_a_base + ({row})*{a0} + ({kdim})*{a1}]"
+            a_access = f"{a_buf}[mu_a_base + ({row})*{a0} + ({kdim})*{a1}]"
+            a_val = _load_expr(a_access, st.a.dtype)
         if st.b_expr is not None:
             b_val = self.expr(st.b_expr, mm_axes, refs)
         else:
             b_buf = _buffer_ident(self.buffer_map, st.b.name)
-            b_val = f"{b_buf}[mu_b_base + ({kdim})*{b0} + ({col})*{b1}]"
+            b_access = f"{b_buf}[mu_b_base + ({kdim})*{b0} + ({col})*{b1}]"
+            b_val = _load_expr(b_access, st.b.dtype)
         lines.append(f"{body_pad}for (int {kdim} = 0; {kdim} < {st.k}; ++{kdim}) {{")
         lines.append(f"{body_pad}  {acc} += (float)({a_val}) * (float)({b_val});")
         lines.append(f"{body_pad}}}")
@@ -312,8 +418,19 @@ class _Emitter:
         else:
             value = acc
         c_idx = f"mu_c_base + ({row})*{c0} + ({col})*{c1}"
-        op = "+=" if st.accumulate else "="
-        lines.append(f"{body_pad}{c_name}[{c_idx}] {op} (float)({value});")
+        if _is_half(st.c.dtype):
+            if st.accumulate:
+                lines.append(
+                    f"{body_pad}{c_name}[{c_idx}] = "
+                    f"{_store_expr(st.c.dtype, f'(float)({c_name}[{c_idx}]) + (float)({value})')};"
+                )
+            else:
+                lines.append(
+                    f"{body_pad}{c_name}[{c_idx}] = {_store_expr(st.c.dtype, value)};"
+                )
+        else:
+            op = "+=" if st.accumulate else "="
+            lines.append(f"{body_pad}{c_name}[{c_idx}] {op} (float)({value});")
         if col_expr is None:
             lines.append(f"{inner_pad}}}")
         if row_expr is None:
@@ -354,13 +471,21 @@ def _check_value(
             raise UnsupportedKernel(f"ref {value.name!r} is not in scope")
         return
     if isinstance(value, Elem):
+        if value.op is Op.CAST:
+            if not _is_float_compute_dtype(value.dtype):
+                raise UnsupportedKernel(
+                    f"Metal cast target must be float16/bfloat16/float32, got {value.dtype}"
+                )
+            for arg in value.args:
+                _check_value(arg, buffers, axes, refs)
+            return
         if value.op is Op.EQ:
             if getattr(value.dtype, "kind", None) != "bool":
                 raise UnsupportedKernel("Metal EQ must have bool dtype")
             for arg in value.args:
                 _check_value(arg, buffers, axes, refs)
             return
-        if not _is_f32(value.dtype):
+        if not _is_float_compute_dtype(value.dtype):
             raise UnsupportedKernel(
                 f"Metal supports float32 arithmetic only, got {value.dtype}"
             )
@@ -390,7 +515,7 @@ def _check_stmts(
             _check_value(stmt.value, buffers, axes, local_refs)
             local_refs.add(stmt.name)
         elif isinstance(stmt, Reduce):
-            if not _is_f32(stmt.dtype) or not _is_f32(stmt.acc_dtype):
+            if not _is_float_compute_dtype(stmt.dtype) or not _is_f32(stmt.acc_dtype):
                 raise UnsupportedKernel(
                     f"Metal supports float32 accumulation only, got {stmt.acc_dtype}"
                 )
@@ -407,9 +532,9 @@ def _check_stmts(
         elif isinstance(stmt, Store):
             if stmt.buffer.name not in buffers:
                 raise UnsupportedKernel(f"undeclared store buffer {stmt.buffer.name!r}")
-            if not _is_f32(stmt.buffer.dtype):
+            if not _is_float_compute_dtype(stmt.buffer.dtype):
                 raise UnsupportedKernel(
-                    f"Metal supports float32 only, got {stmt.buffer.dtype}"
+                    f"Metal supports float16/bfloat16/float32 only, got {stmt.buffer.dtype}"
                 )
             for axis, _stride in stmt.index.terms:
                 if axis not in axes:
@@ -429,8 +554,23 @@ def _check_stmts(
                     raise UnsupportedKernel("Metal gather buffers must be global")
             if stmt.axis != 0:
                 raise UnsupportedKernel("Metal gather supports axis 0 only")
-            if not _is_f32(stmt.out.dtype) or not _is_f32(stmt.table.dtype):
-                raise UnsupportedKernel("Metal gather requires float32 out/table")
+            if (
+                not _is_float_compute_dtype(stmt.out.dtype)
+                or not _is_float_compute_dtype(stmt.table.dtype)
+                or (
+                    stmt.out.dtype.kind,
+                    stmt.out.dtype.bits,
+                    getattr(stmt.out.dtype, "name", None),
+                )
+                != (
+                    stmt.table.dtype.kind,
+                    stmt.table.dtype.bits,
+                    getattr(stmt.table.dtype, "name", None),
+                )
+            ):
+                raise UnsupportedKernel(
+                    "Metal gather requires matching float16/bfloat16/float32 out/table"
+                )
             if (
                 getattr(stmt.indices.dtype, "kind", None) != "int"
                 or getattr(stmt.indices.dtype, "bits", None) != 32
@@ -447,8 +587,8 @@ def _check_stmts(
                 )
             if stmt.c.name not in buffers:
                 raise UnsupportedKernel(f"undeclared matmul output {stmt.c.name!r}")
-            if not _is_f32(stmt.c.dtype):
-                raise UnsupportedKernel("Metal matmul must be float32")
+            if not _is_float_compute_dtype(stmt.c.dtype):
+                raise UnsupportedKernel("Metal matmul must be float16/bfloat16/float32")
             if stmt.a_expr is not None:
                 if not _is_supported_buffer_dtype(stmt.a.dtype):
                     raise UnsupportedKernel("unsupported Metal matmul operand")
@@ -458,8 +598,10 @@ def _check_stmts(
                     raise UnsupportedKernel(
                         f"undeclared matmul operand {stmt.b.name!r}"
                     )
-                if not _is_f32(stmt.b.dtype):
-                    raise UnsupportedKernel("Metal matmul must be float32")
+                if not _is_float_compute_dtype(stmt.b.dtype):
+                    raise UnsupportedKernel(
+                        "Metal matmul must be float16/bfloat16/float32"
+                    )
                 expr_axes = set(axes) | {MM_ROW_AXIS, MM_K_AXIS, MM_COL_AXIS}
                 _check_value(stmt.a_expr, buffers, expr_axes, local_refs)
             elif stmt.b_expr is not None:
@@ -467,16 +609,20 @@ def _check_stmts(
                     raise UnsupportedKernel(
                         f"undeclared matmul operand {stmt.a.name!r}"
                     )
-                if not _is_f32(stmt.a.dtype):
-                    raise UnsupportedKernel("Metal matmul operand must be float32")
+                if not _is_float_compute_dtype(stmt.a.dtype):
+                    raise UnsupportedKernel(
+                        "Metal matmul operand must be float16/bfloat16/float32"
+                    )
                 expr_axes = set(axes) | {MM_ROW_AXIS, MM_K_AXIS, MM_COL_AXIS}
                 _check_value(stmt.b_expr, buffers, expr_axes, local_refs)
             else:
                 for b in (stmt.a, stmt.b):
                     if b.name not in buffers:
                         raise UnsupportedKernel(f"undeclared matmul operand {b.name!r}")
-                    if not _is_f32(b.dtype):
-                        raise UnsupportedKernel("Metal matmul must be float32")
+                    if not _is_float_compute_dtype(b.dtype):
+                        raise UnsupportedKernel(
+                            "Metal matmul must be float16/bfloat16/float32"
+                        )
             for axis, _stride in stmt.a_index.terms:
                 if axis not in axes:
                     raise UnsupportedKernel(f"matmul axis {axis!r} is not in scope")
@@ -496,8 +642,10 @@ def _check_stmts(
 
 def _validate(region: Region, limits: dict[str, Any] | None) -> None:
     for buf in region.buffers[: region.n_outputs]:
-        if not _is_f32(buf.dtype):
-            raise UnsupportedKernel(f"Metal outputs must be float32, got {buf.dtype}")
+        if not _is_float_compute_dtype(buf.dtype):
+            raise UnsupportedKernel(
+                f"Metal outputs must be float16/bfloat16/float32, got {buf.dtype}"
+            )
     for buf in region.buffers[region.n_outputs :]:
         if not _is_supported_buffer_dtype(buf.dtype):
             raise UnsupportedKernel(f"unsupported Metal dtype {buf.dtype}")
@@ -549,6 +697,7 @@ def _label(region: Region) -> str:
 def _lower_symbolic_region(region: Region) -> MetalKernelSpec:
     """Serial generic Metal lowering for symbolic Regions (static path unchanged)."""
     emitter = _Emitter(region, None)
+    raw_half = region.name in _RAW_COPY_REGIONS
     sym_map = {var.name: f"sym_vals[{i}]" for i, var in enumerate(region.sym_params)}
     buffer_ids = emitter.buffer_ids
     scratch_ids = emitter.scratch_ids
@@ -585,12 +734,18 @@ def _lower_symbolic_region(region: Region) -> MetalKernelSpec:
             ident = buffer_ids.get(
                 value.buffer.name, scratch_ids.get(value.buffer.name)
             )
-            return f"{ident}[{index_expr(value.index, axes)}]"
+            access = f"{ident}[{index_expr(value.index, axes)}]"
+            if raw_half and _is_half(value.buffer.dtype):
+                return access
+            return _load_expr(access, value.buffer.dtype)
         if isinstance(value, Ref):
             if value.name not in refs:
                 raise UnsupportedKernel(f"ref {value.name!r} is not in scope")
             return refs[value.name]
         if isinstance(value, Elem):
+            if value.op is Op.CAST:
+                arg = value_expr(value.args[0], axes, refs)
+                return _cast_expr(value.dtype, arg)
             if value.op is Op.EQ:
                 left = value_expr(value.args[0], axes, refs)
                 right = value_expr(value.args[1], axes, refs)
@@ -659,9 +814,22 @@ def _lower_symbolic_region(region: Region) -> MetalKernelSpec:
                 if ident is None:
                     raise UnsupportedKernel(f"undeclared buffer {stmt.buffer.name!r}")
                 idx = index_expr(stmt.index, axes)
+                dtype = stmt.buffer.dtype
+                if _is_half(dtype) and raw_half:
+                    if isinstance(stmt.value, Const) and stmt.value.value == 0:
+                        lines.append(f"{pad}{ident}[{idx}] = ushort(0);")
+                        continue
+                    if isinstance(stmt.value, Load) and _is_half(
+                        stmt.value.buffer.dtype
+                    ):
+                        value = value_expr(stmt.value, axes, refs)
+                        lines.append(f"{pad}{ident}[{idx}] = {value};")
+                        continue
+                    value = value_expr(stmt.value, axes, refs)
+                    lines.append(f"{pad}{ident}[{idx}] = (ushort)({value});")
+                    continue
                 value = value_expr(stmt.value, axes, refs)
-                ctype = _msl_type(stmt.buffer.dtype)
-                lines.append(f"{pad}{ident}[{idx}] = ({ctype})({value});")
+                lines.append(f"{pad}{ident}[{idx}] = {_store_expr(dtype, value)};")
                 continue
             if isinstance(stmt, Gather):
                 for label, buf in (
@@ -696,10 +864,15 @@ def _lower_symbolic_region(region: Region) -> MetalKernelSpec:
                     f"{pad}  long {off_var} = (long)({tab_i}) + "
                     f"{idx_var} * (long)({stride0});"
                 )
-                lines.append(
-                    f"{pad}  {out_ident}[{out_i}] = "
-                    f"({_msl_type(stmt.out.dtype)})({table_ident}[{off_var}]);"
-                )
+                if _is_half(stmt.out.dtype):
+                    lines.append(
+                        f"{pad}  {out_ident}[{out_i}] = {table_ident}[{off_var}];"
+                    )
+                else:
+                    lines.append(
+                        f"{pad}  {out_ident}[{out_i}] = "
+                        f"({_msl_type(stmt.out.dtype)})({table_ident}[{off_var}]);"
+                    )
                 lines.append(f"{pad}}}")
                 continue
             if isinstance(stmt, Matmul):
@@ -750,17 +923,19 @@ def _lower_symbolic_region(region: Region) -> MetalKernelSpec:
                 if stmt.a_expr is not None:
                     a_val = value_expr(stmt.a_expr, mm_axes, refs)
                 else:
-                    a_val = (
+                    a_access = (
                         f"{a_ident}[mu_abase + ({row})*({dim_expr(stmt.a_strides[0])})"
                         f" + ({kdim})*({dim_expr(stmt.a_strides[1])})]"
                     )
+                    a_val = _load_expr(a_access, stmt.a.dtype)
                 if stmt.b_expr is not None:
                     b_val = value_expr(stmt.b_expr, mm_axes, refs)
                 else:
-                    b_val = (
+                    b_access = (
                         f"{b_ident}[mu_bbase + ({kdim})*({dim_expr(stmt.b_strides[0])})"
                         f" + ({col})*({dim_expr(stmt.b_strides[1])})]"
                     )
+                    b_val = _load_expr(b_access, stmt.b.dtype)
                 lines.append(
                     f"{pad}        {acc} += (float)({a_val}) * (float)({b_val});"
                 )
@@ -778,8 +953,22 @@ def _lower_symbolic_region(region: Region) -> MetalKernelSpec:
                     f"mu_cbase + ({row})*({dim_expr(stmt.c_strides[0])})"
                     f" + ({col})*({dim_expr(stmt.c_strides[1])})"
                 )
-                op = "+=" if stmt.accumulate else "="
-                lines.append(f"{pad}      {c_ident}[{c_idx}] {op} (float)({out_val});")
+                if _is_half(stmt.c.dtype):
+                    if stmt.accumulate:
+                        lines.append(
+                            f"{pad}      {c_ident}[{c_idx}] = "
+                            f"{_store_expr(stmt.c.dtype, f'(float)({c_ident}[{c_idx}]) + (float)({out_val})')};"
+                        )
+                    else:
+                        lines.append(
+                            f"{pad}      {c_ident}[{c_idx}] = "
+                            f"{_store_expr(stmt.c.dtype, out_val)};"
+                        )
+                else:
+                    op = "+=" if stmt.accumulate else "="
+                    lines.append(
+                        f"{pad}      {c_ident}[{c_idx}] {op} (float)({out_val});"
+                    )
                 lines.append(f"{pad}    }}")
                 lines.append(f"{pad}  }}")
                 lines.append(f"{pad}}}")
@@ -789,7 +978,8 @@ def _lower_symbolic_region(region: Region) -> MetalKernelSpec:
     params: list[str] = []
     for index, buf in enumerate(region.buffers):
         params.append(
-            f"device {_msl_type(buf.dtype)}* {buffer_ids[buf.name]} [[buffer({index})]]"
+            f"device {_param_msl_type(buf.dtype, raw_half)}* "
+            f"{buffer_ids[buf.name]} [[buffer({index})]]"
         )
     sym_index = len(region.buffers)
     params.append(f"constant int* sym_vals [[buffer({sym_index})]]")
@@ -834,7 +1024,8 @@ def lower_region(
     params: list[str] = []
     for index, buf in enumerate(region.buffers):
         params.append(
-            f"device {_msl_type(buf.dtype)}* {emitter.buffer_ids[buf.name]} [[buffer({index})]]"
+            f"device {_param_msl_type(buf.dtype, emitter.raw_half)}* "
+            f"{emitter.buffer_ids[buf.name]} [[buffer({index})]]"
         )
     params.append("uint mu_tid [[thread_position_in_grid]]")
     lines = [

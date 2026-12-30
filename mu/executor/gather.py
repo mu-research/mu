@@ -29,11 +29,12 @@ def _check_gather_node(node):
         raise ValueError(f"GATHER supports axis 0 only, got {node.arg!r}")
     if indices.op is not Op.INPUT:
         raise ValueError("GATHER indices must be an Op.INPUT leaf Tensor")
-    if (
-        getattr(table.dtype, "kind", None) != "float"
-        or getattr(table.dtype, "bits", None) != 32
-    ):
-        raise TypeError(f"GATHER table must be float32, got {table.dtype}")
+    if getattr(table.dtype, "kind", None) != "float" or getattr(
+        table.dtype, "bits", None
+    ) not in (16, 32):
+        raise TypeError(
+            f"GATHER table must be float16, bfloat16, or float32, got {table.dtype}"
+        )
     if (
         getattr(indices.dtype, "kind", None) != "int"
         or getattr(indices.dtype, "bits", None) != 32
@@ -88,8 +89,15 @@ def _validate_values(
     if table_buf is not None:
         if not isinstance(table_buf, Buffer):
             raise ValueError("gather table must be bound to a Buffer")
-        if table_buf.dtype is not dtypes.float32:
-            raise TypeError(f"gather table must be float32, got {table_buf.dtype}")
+        if table_buf.dtype not in (
+            dtypes.float16,
+            dtypes.bfloat16,
+            dtypes.float32,
+        ):
+            raise TypeError(
+                "gather table must be float16, bfloat16, or float32, "
+                f"got {table_buf.dtype}"
+            )
         table_numel = 1
         for dim in table_dims:
             if isinstance(dim, bool) or not isinstance(dim, int) or dim < 0:

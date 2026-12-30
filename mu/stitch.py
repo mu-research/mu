@@ -18,6 +18,7 @@ class Op(Enum):
     TANH = "tanh"
     EQ = "eq"
     GATHER = "gather"
+    CAST = "cast"
     STOP_GRAD = "stop_grad"
     MATMUL = "matmul"
     SUM = "sum"
@@ -46,6 +47,7 @@ FAMILY = {
     Op.TANH: "elementwise",
     Op.EQ: "elementwise",
     Op.GATHER: "gather",
+    Op.CAST: "elementwise",
     Op.RESHAPE: "view",
     Op.PERMUTE: "view",
     Op.EXPAND: "view",
@@ -147,4 +149,6 @@ class ShapeInference:
         if self.op is Op.GATHER:
             table_shape, index_shape = self.inputs_shape
             return tuple(index_shape) + tuple(table_shape[1:])
+        if self.op is Op.CAST:
+            return self.inputs_shape[0]
         raise NotImplementedError(f"no shape rule for {self.op}")

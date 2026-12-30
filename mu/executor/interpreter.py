@@ -205,7 +205,14 @@ class Executor:
         Op.SQRT: lambda a: math.sqrt(a),
         Op.TANH: lambda a: math.tanh(a),
         Op.EQ: lambda a, b: a == b,
+        Op.CAST: lambda a: a,
     }
+
+    @staticmethod
+    def _realize_out(out, node):
+        if node.op is Op.CAST or (node.dtype.kind == "float" and node.dtype.bits == 16):
+            return Buffer(out, node.dtype)
+        return Buffer.from_values(out)
 
     def _reset_stats(self):
         self.stats = {
@@ -896,7 +903,7 @@ class Executor:
                     acc, data[offset + sum(i * s for i, s in zip(full, strides))]
                 )
             out.append(acc)
-        realized = Buffer.from_values(out)
+        realized = self._realize_out(out, node)
         self.stats["launches"] += 1
         self.stats["allocs"] += 1
         self.stats["bytes_written"] += len(out) * realized.dtype.itemsize
@@ -1055,7 +1062,7 @@ class Executor:
                             d2, off2, st2, (*bpos, k, j)
                         )
                     out.append(total)
-        realized = Buffer.from_values(out)
+        realized = self._realize_out(out, node)
         self.stats["launches"] += 1
         self.stats["allocs"] += 1
         self.stats["bytes_written"] += len(out) * realized.dtype.itemsize
@@ -1088,7 +1095,7 @@ class Executor:
             v2 = input2 if d2 is None else self._get_value(d2, st2, off2, i2_index)
             out.append(operation(v1, v2))
 
-        realized = Buffer.from_values(out)
+        realized = self._realize_out(out, node)
         self.stats["launches"] += 1
         self.stats["allocs"] += 1
         self.stats["bytes_written"] += len(out) * realized.dtype.itemsize
@@ -1115,7 +1122,7 @@ class Executor:
             v1 = input1 if d1 is None else self._get_value(d1, st1, off1, i1_index)
             out.append(operation(v1))
 
-        realized = Buffer.from_values(out)
+        realized = self._realize_out(out, node)
         self.stats["launches"] += 1
         self.stats["allocs"] += 1
         self.stats["bytes_written"] += len(out) * realized.dtype.itemsize
@@ -1133,7 +1140,7 @@ class Executor:
             self._eval_node_at(terminal, index, in_group, mats)
             for index in itertools.product(*[range(d) for d in out_shape])
         ]
-        realized = Buffer.from_values(out)
+        realized = self._realize_out(out, terminal)
         self.stats["launches"] += 1
         self.stats["allocs"] += 1
         self.stats["bytes_written"] += len(out) * realized.dtype.itemsize
@@ -1178,20 +1185,28 @@ class Executor:
                 i1_mrule, index, bcd_i1_shape, s1
             )
             operation = self._operations[node.op]
-            return operation(self._eval_node_at(n1, i1_index, in_group, mats))
-        n1, n2 = node.inputs
-        s1 = () if n1.op == Op.CONST else self._concrete(n1.shape)
-        s2 = () if n2.op == Op.CONST else self._concrete(n2.shape)
-        out_shape = self._concrete(node.shape)
-        bcd_i1_shape, bcd_i2_shape = self._broadcast(s1, s2, out_shape)
-        i1_mrule, i2_mrule = self._get_mrules(bcd_i1_shape, bcd_i2_shape, out_shape)
-        i1_index = self._get_input_index_from_output(i1_mrule, index, bcd_i1_shape, s1)
-        i2_index = self._get_input_index_from_output(i2_mrule, index, bcd_i2_shape, s2)
-        operation = self._operations[node.op]
-        return operation(
-            self._eval_node_at(n1, i1_index, in_group, mats),
-            self._eval_node_at(n2, i2_index, in_group, mats),
-        )
+            result = operation(self._eval_node_at(n1, i1_index, in_group, mats))
+        else:
+            n1, n2 = node.inputs
+            s1 = () if n1.op == Op.CONST else self._concrete(n1.shape)
+            s2 = () if n2.op == Op.CONST else self._concrete(n2.shape)
+            out_shape = self._concrete(node.shape)
+            bcd_i1_shape, bcd_i2_shape = self._broadcast(s1, s2, out_shape)
+            i1_mrule, i2_mrule = self._get_mrules(bcd_i1_shape, bcd_i2_shape, out_shape)
+            i1_index = self._get_input_index_from_output(
+                i1_mrule, index, bcd_i1_shape, s1
+            )
+            i2_index = self._get_input_index_from_output(
+                i2_mrule, index, bcd_i2_shape, s2
+            )
+            operation = self._operations[node.op]
+            result = operation(
+                self._eval_node_at(n1, i1_index, in_group, mats),
+                self._eval_node_at(n2, i2_index, in_group, mats),
+            )
+        if node.op is Op.CAST or (node.dtype.kind == "float" and node.dtype.bits == 16):
+            return Buffer([result], node.dtype).to_list()[0]
+        return result
 
     def _external_load(self, node, index, mats):
         data, strides, offset, itemsize = mats[node]
@@ -1280,7 +1295,7 @@ class Executor:
     def _resolve_for_kernel(self, node, values):
         value = values[node]
         if not isinstance(value, Handle):
-            return ("lit", value, node.dtype.kind, node.dtype.bits)
+            return ("lit", value, node.dtype.kind, node.dtype.bits, node.dtype)
         base, shape, strides, offset = self._unwrap_tensor(value)
         return ("buf", base, shape, strides, offset)
 

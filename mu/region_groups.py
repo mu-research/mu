@@ -170,10 +170,23 @@ def _fast_out_buffer(name: str, shape: tuple[Dim, ...], dtype: Any) -> Buffer:
 
 
 def _const_from_resolved(resolved) -> Const:
-    _, value, kind, bits = resolved
+    if len(resolved) >= 5:
+        dtype = resolved[4]
+    else:
+        _, value, kind, bits = resolved[:4]
+        dtype = _dtype(kind, bits)
+    _, value = resolved[:2]
     if isinstance(value, bool):
         value = int(value)
-    return Const(value, _dtype(kind, bits))
+    return Const(value, dtype)
+
+
+def _same_dtype(a: Any, b: Any) -> bool:
+    return (
+        a.kind == b.kind
+        and a.bits == b.bits
+        and getattr(a, "name", None) == getattr(b, "name", None)
+    )
 
 
 def _load_index_for(
@@ -447,9 +460,8 @@ def _build_reduction_region(
             raise UnsupportedKernel(
                 f"reduction epilogue must end at a {red_out} elementwise node"
             )
-        if (terminal.dtype.kind, terminal.dtype.bits) != (
-            red.dtype.kind,
-            red.dtype.bits,
+        if not _same_dtype(terminal.dtype, red.dtype) and not any(
+            n.op is Op.CAST for n in epis
         ):
             raise UnsupportedKernel("reduction epilogue must preserve dtype")
         epi_set = set(epis)
@@ -495,7 +507,8 @@ def _build_reduction_region(
     kept = [i for i in range(rank) if i not in reduce_axes]
     reduced = [i for i in range(rank) if i in reduce_axes]
     out_axis_names = [f"i{ax}" for ax in kept]
-    out = _fast_out_buffer("out", out_shape, red.dtype)
+    final_dtype = red.dtype if terminal is red else terminal.dtype
+    out = _fast_out_buffer("out", out_shape, final_dtype)
     if any(dim == 0 for dim in out_shape):
         return Region("reduction", buffers=(out, *inputs), body=())
     out_terms = tuple(
@@ -548,7 +561,7 @@ def _build_reduction_region(
             args = [epi_value(n.inputs[0], target_name)]
             if len(n.inputs) == 2:
                 args.append(epi_value(n.inputs[1], target_name))
-            elem = Elem(n.op, tuple(args), red.dtype)
+            elem = Elem(n.op, tuple(args), n.dtype)
             epi_cache[(node, target_name)] = elem
             return elem
         idx = index_of.get(node)
@@ -585,7 +598,10 @@ def _build_reduction_region(
     ]
     red_axis = red_axes[0] if len(red_axes) == 1 else tuple(red_axes)
     if red.dtype.kind == "float":
-        acc_dtype = red.dtype if allow_f32_reduction_accum else dtypes.float64
+        if red.dtype.bits == 16:
+            acc_dtype = dtypes.float32
+        else:
+            acc_dtype = red.dtype if allow_f32_reduction_accum else dtypes.float64
     else:
         acc_dtype = red.dtype
     reduce_stmt = Reduce("red", red.op, red_axis, of, red.dtype, acc_dtype)
@@ -657,12 +673,15 @@ def _build_matmul_region(nodes, terminal, resolve_input) -> Region:
     out_shape = _shape_tuple(node.shape)
     if batch + (m, cols) != out_shape:
         raise ValueError(f"matmul out shape {node.shape} != {batch + (m, cols)}")
+    final_dtype = (
+        terminal.dtype if terminal is not node and terminal in epi else node.dtype
+    )
 
     if any(dim == 0 for dim in out_shape):
-        out = _fast_out_buffer("out", out_shape, node.dtype)
+        out = _fast_out_buffer("out", out_shape, final_dtype)
         return Region("matmul", buffers=(out, *inputs), body=())
     if k1 == 0:
-        out = _fast_out_buffer("out", out_shape, node.dtype)
+        out = _fast_out_buffer("out", out_shape, final_dtype)
         axes = [_make_axis(f"i{j}", dim) for j, dim in enumerate(out_shape)]
         terms = tuple(
             (f"i{j}", out.strides[j]) for j in range(len(out_shape)) if out.strides[j]
@@ -675,7 +694,7 @@ def _build_matmul_region(nodes, terminal, resolve_input) -> Region:
         )
 
     batch_names = [f"b{t}" for t in range(len(batch))]
-    out = _fast_out_buffer("out", out_shape, node.dtype)
+    out = _fast_out_buffer("out", out_shape, final_dtype)
     out_strides = out.strides
 
     def chain_check(chain_nodes):
@@ -697,7 +716,6 @@ def _build_matmul_region(nodes, terminal, resolve_input) -> Region:
             [MM_ROW_AXIS, MM_K_AXIS] if side == "a" else [MM_K_AXIS, MM_COL_AXIS]
         )
         operand_shape = operand_desc.shape
-        operand_dtype = operand_desc.dtype
         cache: dict = {}
 
         def value(node):
@@ -709,7 +727,7 @@ def _build_matmul_region(nodes, terminal, resolve_input) -> Region:
                 args = [value(n.inputs[0])]
                 if len(n.inputs) == 2:
                     args.append(value(n.inputs[1]))
-                elem = Elem(n.op, tuple(args), operand_dtype)
+                elem = Elem(n.op, tuple(args), n.dtype)
                 cache[node] = elem
                 return elem
             if node.op is Op.CONST:
@@ -746,16 +764,15 @@ def _build_matmul_region(nodes, terminal, resolve_input) -> Region:
             raise UnsupportedKernel(
                 f"matmul epilogue must end at a {out_shape} elementwise node"
             )
-        if (terminal.dtype.kind, terminal.dtype.bits) != (
-            node.dtype.kind,
-            node.dtype.bits,
-        ):
-            raise UnsupportedKernel("matmul epilogue must preserve dtype")
         epis = [
             ep_node for ep_node in epi if _reaches_in_group(in_group, terminal, ep_node)
         ]
         if not epis:
             raise UnsupportedKernel("matmul epilogue is unattached")
+        if not _same_dtype(terminal.dtype, node.dtype) and not any(
+            n.op is Op.CAST for n in epis
+        ):
+            raise UnsupportedKernel("matmul epilogue must preserve dtype")
         epi_set = set(epis)
         for ep_node in epis:
             for i in ep_node.inputs:
@@ -765,7 +782,6 @@ def _build_matmul_region(nodes, terminal, resolve_input) -> Region:
                     raise UnsupportedKernel("matmul epilogue reads an internal node")
         epi_index = {n: i for i, n in enumerate(epis)}
         out_axes = batch_names + [MM_ROW_AXIS, MM_COL_AXIS]
-        out_dtype = node.dtype
         epi_cache: dict = {}
 
         def epi_value(n):
@@ -779,7 +795,7 @@ def _build_matmul_region(nodes, terminal, resolve_input) -> Region:
                 args = [epi_value(en.inputs[0])]
                 if len(en.inputs) == 2:
                     args.append(epi_value(en.inputs[1]))
-                elem = Elem(en.op, tuple(args), out_dtype)
+                elem = Elem(en.op, tuple(args), en.dtype)
                 epi_cache[n] = elem
                 return elem
             if n.op is Op.CONST:
@@ -816,11 +832,12 @@ def _build_matmul_region(nodes, terminal, resolve_input) -> Region:
             if out_strides[t]
         )
     )
-    acc_dtype = (
-        dtypes.float64
-        if node.dtype.kind == "float" and os.environ.get("MU_ACC") == "double"
-        else node.dtype
-    )
+    if node.dtype.kind == "float" and os.environ.get("MU_ACC") == "double":
+        acc_dtype = dtypes.float64
+    elif node.dtype.kind == "float" and node.dtype.bits == 16:
+        acc_dtype = dtypes.float32
+    else:
+        acc_dtype = node.dtype
     stage = Matmul(
         a_desc,
         b_desc,
@@ -863,12 +880,16 @@ def _build_gather_region(node, terminal, resolve_input, nodes=None) -> Region:
     if len(node.inputs) != 2:
         raise UnsupportedKernel("GATHER needs table and indices inputs")
     table_node, indices_node = node.inputs
-    if node.dtype.kind != "float" or node.dtype.bits != 32:
-        raise UnsupportedKernel("4b-1 gather output must be float32")
-    if table_node.dtype.kind != "float" or table_node.dtype.bits != 32:
-        raise UnsupportedKernel("4b-1 gather table must be float32")
+    if (
+        node.dtype.kind != "float"
+        or node.dtype.bits not in (16, 32)
+        or not _same_dtype(node.dtype, table_node.dtype)
+    ):
+        raise UnsupportedKernel(
+            "gather output/table must share float16, bfloat16, or float32 dtype"
+        )
     if indices_node.dtype.kind != "int" or indices_node.dtype.bits != 32:
-        raise UnsupportedKernel("4b-1 gather indices must be int32")
+        raise UnsupportedKernel("gather indices must be int32")
     table_shape = _shape_tuple(table_node.shape)
     index_shape = _shape_tuple(indices_node.shape)
     if len(table_shape) < 1:
@@ -964,10 +985,7 @@ def _build_write_region(nodes, terminal, resolve_input) -> Region:
             f"pad slice [{start}, {start + shape_c[dim]}) "
             f"does not fit axis {dim} of {out_shape}"
         )
-    if (_base.dtype.kind, _base.dtype.bits) != (
-        node.dtype.kind,
-        node.dtype.bits,
-    ):
+    if not _same_dtype(_base.dtype, node.dtype):
         raise UnsupportedKernel("pad must preserve dtype")
     out = _fast_out_buffer("out", out_shape, node.dtype)
     inp = _make_buffer(

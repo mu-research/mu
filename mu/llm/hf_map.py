@@ -1,7 +1,8 @@
-"""Hugging Face safetensors weight mapping for `DecoderLM` (fp32 loading)."""
+"""Hugging Face safetensors weight mapping for `DecoderLM`."""
 
 from __future__ import annotations
 
+import sys
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -11,7 +12,9 @@ from mu.io import (
     read_safetensors_header,
     read_safetensors_index,
 )
+from mu.io.safetensors import _validate_conversion
 from mu.nn.decoder import DecoderLM
+from mu.nn.module import _check_module_dtype
 from mu.tensor import Tensor
 
 __all__ = ["load_hf_decoder"]
@@ -131,26 +134,37 @@ def _collect_file_tensors(
 
 
 def _write_param(param: Tensor, src, transpose: bool) -> None:
+    if sys.byteorder != "little":
+        raise RuntimeError("load_hf_decoder requires a little-endian host")
     buffer = param.buffer
     if buffer is None:
         raise ValueError("model parameter has no realized buffer")
+    if src.dtype is not param.dtype:
+        raise TypeError(
+            f"checkpoint buffer dtype {src.dtype} != parameter dtype {param.dtype}"
+        )
     if not transpose:
         buffer.copy_from(src)
         return
     in_f, out_f = tuple(param.shape)
-    if src.nbytes != in_f * out_f * 4:
+    itemsize = param.dtype.itemsize
+    if itemsize not in (2, 4):
         raise ValueError(
-            f"transpose source has {src.nbytes} bytes, expected {in_f * out_f * 4}"
+            f"cannot transpose {param.dtype} weights of itemsize {itemsize}"
+        )
+    if src.nbytes != in_f * out_f * itemsize:
+        raise ValueError(
+            f"transpose source has {src.nbytes} bytes, expected "
+            f"{in_f * out_f * itemsize}"
         )
     raw = memoryview(src.data).cast("B")
-    row_bytes = in_f * 4
-    src_rows = [raw[i * row_bytes : (i + 1) * row_bytes] for i in range(out_f)]
-    out = bytearray(in_f * out_f * 4)
-    out_row_bytes = out_f * 4
+    words = raw.cast("H" if itemsize == 2 else "I")
+    out = bytearray(in_f * out_f * itemsize)
+    dest = memoryview(out).cast("H" if itemsize == 2 else "I")
     for j in range(in_f):
-        out[j * out_row_bytes : (j + 1) * out_row_bytes] = b"".join(
-            row[j * 4 : (j + 1) * 4] for row in src_rows
-        )
+        row = j * out_f
+        for i in range(out_f):
+            dest[row + i] = words[i * in_f + j]
     tensor = Tensor.from_bytes(bytes(out), tuple(param.shape), param.dtype)
     param.copy_(tensor)
 
@@ -161,6 +175,7 @@ def load_hf_decoder(model: DecoderLM, path: str | Path) -> DecoderLM:
         raise TypeError(
             f"load_hf_decoder needs a DecoderLM, got {type(model).__name__}"
         )
+    _check_module_dtype(model.dtype, "DecoderLM")
     specs = _hf_specs(model)
     by_hf = {
         hf_name: (canonical, transpose, param)
@@ -179,6 +194,7 @@ def load_hf_decoder(model: DecoderLM, path: str | Path) -> DecoderLM:
         raise ValueError(f"unexpected checkpoint tensors: {unexpected}")
     for hf_name, (_canonical, transpose, param) in by_hf.items():
         _shard, meta = file_tensors[hf_name]
+        _validate_conversion(meta.dtype, model.dtype)
         want_shape = _expected_hf_shape(param, transpose)
         if meta.shape != want_shape:
             raise ValueError(
@@ -187,6 +203,7 @@ def load_hf_decoder(model: DecoderLM, path: str | Path) -> DecoderLM:
             )
     if config.tie_word_embeddings and "lm_head.weight" in file_tensors:
         _shard, meta = file_tensors["lm_head.weight"]
+        _validate_conversion(meta.dtype, model.dtype)
         embed = model.embed_tokens.weight
         if meta.shape != tuple(embed.shape):
             raise ValueError(
@@ -203,7 +220,9 @@ def load_hf_decoder(model: DecoderLM, path: str | Path) -> DecoderLM:
         for hf_name, shard, transpose, param in load_items:
             reader = readers.get(shard)
             if reader is None:
-                reader = stack.enter_context(SafeTensorsReader(shard))
+                reader = stack.enter_context(
+                    SafeTensorsReader(shard, target_dtype=model.dtype)
+                )
                 readers[shard] = reader
             src = reader.read_tensor(hf_name)
             _write_param(param, src, transpose)

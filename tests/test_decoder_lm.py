@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import random
 
 import numpy as np
@@ -23,10 +24,15 @@ from mu.llm import (
 from mu.nn import (
     DecoderConfig,
     DecoderLM,
+    Embedding,
     GroupedQueryAttention,
+    Linear,
+    RMSNorm,
     StandardKVCache,
+    SwiGLU,
 )
 from mu.scheduler import Scheduler
+from mu.storage import View, materialize
 from mu.stitch import Op, Stitch
 
 METAL = has_metal()
@@ -56,9 +62,15 @@ def _tiny_config(*, qk_norm: bool, tie: bool = True) -> DecoderConfig:
     )
 
 
-def _make_model(cfg: DecoderConfig, backend: str, seed: int) -> DecoderLM:
+def _make_model(
+    cfg: DecoderConfig,
+    backend: str,
+    seed: int,
+    *,
+    dtype=dtypes.float32,
+) -> DecoderLM:
     random.seed(seed)
-    return DecoderLM(cfg, backend=backend)
+    return DecoderLM(cfg, backend=backend, dtype=dtype)
 
 
 def _logits_array(tensor: Tensor) -> np.ndarray:
@@ -446,3 +458,255 @@ def test_decoder_lm_ids_validation():
         model(Tensor([[1, 2]], dtype=dtypes.int64))
     with pytest.raises(ValueError, match=r"\(batch, seq\)"):
         model(Tensor([1, 2], dtype=dtypes.int32))
+
+
+_HALF_DTYPES = (dtypes.float16, dtypes.bfloat16)
+
+
+def _metal_supports_dtype(dtype) -> bool:
+    if not METAL:
+        return False
+    if dtype is dtypes.bfloat16:
+        return MetalBackend().supports_bfloat16
+    return True
+
+
+def _require_dtype_and_backend(backend, dtype) -> None:
+    if backend != "metal":
+        return
+    if not METAL:
+        pytest.skip("Metal device/runtime unavailable")
+    if dtype is dtypes.bfloat16 and not MetalBackend().supports_bfloat16:
+        pytest.skip("Metal bfloat16 unsupported on this host")
+
+
+def test_module_dtype_validation_and_metadata():
+    qk_cfg = _tiny_config(qk_norm=True)
+    factories = {
+        "Linear": lambda dtype: Linear(4, 3, dtype=dtype),
+        "Embedding": lambda dtype: Embedding(4, 3, dtype=dtype),
+        "RMSNorm": lambda dtype: RMSNorm(4, dtype=dtype),
+        "SwiGLU": lambda dtype: SwiGLU(4, 6, dtype=dtype),
+        "GroupedQueryAttention": lambda dtype: GroupedQueryAttention(
+            8, 4, 2, 2, dtype=dtype
+        ),
+        "StandardKVCache": lambda dtype: StandardKVCache(1, 1, 1, 2, 4, dtype=dtype),
+        "DecoderLM": lambda dtype: DecoderLM(qk_cfg, dtype=dtype),
+    }
+    for name, factory in factories.items():
+        for bad, exc in (
+            ("float16", TypeError),
+            (None, TypeError),
+            (dtypes.float64, ValueError),
+            (dtypes.int32, ValueError),
+            (dtypes.bool, ValueError),
+        ):
+            with pytest.raises(exc, match="dtype"):
+                factory(bad)
+        for dtype in (dtypes.float32, dtypes.float16, dtypes.bfloat16):
+            obj = factory(dtype)
+            assert obj.dtype is dtype, name
+    cfg = _tiny_config(qk_norm=False)
+    assert not hasattr(cfg, "dtype")
+    for backend in ("c", "metal"):
+        if backend == "metal" and not METAL:
+            continue
+        for dtype in (dtypes.float32, dtypes.float16, dtypes.bfloat16):
+            if backend == "metal" and not _metal_supports_dtype(dtype):
+                continue
+            random.seed(3)
+            emb = Embedding(4, 3, backend=backend, dtype=dtype)
+            assert emb.weight.dtype is dtype
+            assert emb.weight.buffer.backend == backend
+            random.seed(4)
+            swiglu = SwiGLU(4, 6, bias=True, backend=backend, dtype=dtype)
+            for layer in (swiglu.gate_proj, swiglu.up_proj, swiglu.down_proj):
+                assert layer.weight.dtype is dtype
+                assert layer.weight.buffer.backend == backend
+                assert layer.bias is not None and layer.bias.dtype is dtype
+                assert layer.bias.buffer.backend == backend
+            rms = RMSNorm(4, backend=backend, dtype=dtype)
+            assert rms.weight.dtype is dtype
+            assert rms.weight.buffer.backend == backend
+            assert np.asarray(rms.weight.data, dtype=np.float64).tolist() == [1.0] * 4
+
+
+def test_module_init_preserves_rng_order_and_dtype_rounding():
+    for backend in ("c", "metal"):
+        if backend == "metal" and not METAL:
+            continue
+        random.seed(123)
+        scale = 0.5 / math.sqrt(4)
+        expected_weight = [
+            [random.gauss(0.0, 1.0) * scale for _ in range(3)] for _ in range(4)
+        ]
+        expected_bias = [0.0] * 3
+        for dtype in (dtypes.float32, dtypes.float16, dtypes.bfloat16):
+            if backend == "metal" and not _metal_supports_dtype(dtype):
+                continue
+            random.seed(123)
+            layer = Linear(4, 3, backend=backend, dtype=dtype)
+            want = Tensor(expected_weight, dtype=dtype)
+            assert layer.weight.dtype is dtype
+            assert layer.weight.buffer.backend == backend
+            assert layer.weight.buffer.data == want.buffer.data
+            assert layer.bias is not None
+            assert layer.bias.dtype is dtype
+            assert layer.bias.buffer.backend == backend
+            assert np.asarray(layer.bias.data, dtype=np.float64).tolist() == (
+                expected_bias
+            )
+
+        random.seed(456)
+        expected_emb = [
+            [random.gauss(0.0, 1.0) * 0.02 for _ in range(3)] for _ in range(5)
+        ]
+        for dtype in (dtypes.float32, dtypes.float16, dtypes.bfloat16):
+            if backend == "metal" and not _metal_supports_dtype(dtype):
+                continue
+            random.seed(456)
+            emb = Embedding(5, 3, backend=backend, dtype=dtype)
+            want = Tensor(expected_emb, dtype=dtype)
+            assert emb.weight.dtype is dtype
+            assert emb.weight.buffer.backend == backend
+            assert emb.weight.buffer.data == want.buffer.data
+
+
+def test_kv_cache_half_state_bytes_and_mismatched_update_dtype():
+    for dtype in _HALF_DTYPES:
+        cache = StandardKVCache(2, 1, 2, 4, 8, dtype=dtype, backend="c")
+        fp32 = StandardKVCache(2, 1, 2, 4, 8, dtype=dtypes.float32, backend="c")
+        assert cache.dtype is dtype
+        for (k, v), (k32, v32) in zip(cache._states, fp32._states):
+            assert k.dtype is dtype and v.dtype is dtype
+            assert k.buffer.nbytes * 2 == k32.buffer.nbytes
+            assert v.buffer.nbytes * 2 == v32.buffer.nbytes
+        k = Tensor.zeros((1, 2, 2, 4), dtype=dtype, backend="c")
+        other = dtypes.bfloat16 if dtype is dtypes.float16 else dtypes.float16
+        v_bad = Tensor.zeros((1, 2, 2, 4), dtype=other, backend="c")
+        with pytest.raises(TypeError, match="dtype"):
+            cache.update(0, k, v_bad)
+        k_bad = Tensor.zeros((1, 2, 2, 4), dtype=other, backend="c")
+        with pytest.raises(TypeError, match="dtype"):
+            cache.update(0, k_bad, k_bad)
+
+
+@pytest.mark.parametrize("dtype", _HALF_DTYPES, ids=["fp16", "bf16"])
+@pytest.mark.parametrize("qk_norm", [False, True])
+def test_decoder_lm_half_cached_decode_parity_and_metrics(dtype, qk_norm):
+    cfg = _tiny_config(qk_norm=qk_norm)
+    prompt = [3, 7, 11, 2, 9, 4, 15, 6]
+    steps = 8
+    oracle = _make_model(cfg, "c", seed=7)
+    with inference_mode():
+        full = oracle(Tensor([prompt], dtype=dtypes.int32))
+        full.realize(backend="c")
+    prefill_logits = np.asarray(full.buffer.to_list(), dtype=np.float64).reshape(
+        1, len(prompt), cfg.vocab_size
+    )
+    fed = []
+    expected = []
+    margins = []
+    prefix = list(prompt)
+    last = prefill_logits[0, -1, :]
+    for _ in range(steps):
+        sorted_vals = np.sort(last)
+        margins.append(float(sorted_vals[-1] - sorted_vals[-2]))
+        token = int(np.argmax(last))
+        fed.append(token)
+        prefix.append(token)
+        with inference_mode():
+            out = oracle(Tensor([prefix], dtype=dtypes.int32))
+            out.realize(backend="c")
+        arr = np.asarray(out.buffer.to_list(), dtype=np.float64).reshape(
+            1, len(prefix), cfg.vocab_size
+        )
+        last = arr[0, -1, :]
+        expected.append(last.copy())
+    assert min(margins) > 1e-2
+
+    rtol, atol = (1e-2, 1e-2) if dtype is dtypes.float16 else (5e-2, 5e-2)
+    for backend in ("c", "metal"):
+        if backend == "metal" and not _metal_supports_dtype(dtype):
+            continue
+        model = _make_model(cfg, backend, seed=7, dtype=dtype)
+        assert model.dtype is dtype
+        assert all(p.dtype is dtype for p in model.state_dict().values())
+        if backend == "metal":
+            assert all(p.buffer.backend == "metal" for p in model.state_dict().values())
+        assert model.rope._tables[0].dtype is dtypes.float32
+        assert model.rope._tables[1].dtype is dtypes.float32
+        state_names = {name for name, _ in model.named_tensors()}
+        assert not any("rope" in name or "mask" in name for name in state_names)
+        cache = StandardKVCache(
+            cfg.num_layers,
+            1,
+            cfg.num_kv_heads,
+            cfg.head_dim,
+            cfg.max_seq_len,
+            dtype=dtype,
+            backend=backend,
+        )
+        assert cache.dtype is dtype
+        state_k = cache._states[0][0]
+        expected_bytes = 1 * cfg.num_kv_heads * cfg.max_seq_len * cfg.head_dim * 2
+        assert state_k.buffer.nbytes == expected_bytes
+        if backend == "metal":
+            assert state_k.buffer.backend == "metal"
+
+        with inference_mode():
+            pre = model(Tensor([prompt], dtype=dtypes.int32), cache=cache, pos=0)
+        assert pre.dtype is dtype
+        stitch = Stitch(pre.node)
+        groups = Scheduler(stitch, backend=backend).schedule()
+        ex = Executor(
+            stitch,
+            backend=MetalBackend() if backend == "metal" else "c",
+            allow_f32_reduction_accum=True,
+        )
+        got_pre = ex.run_candidates(groups, backend=backend)
+        assert ex.interp_nodes == 0 and ex.metal_fallbacks == 0
+        pre_vals = (
+            materialize(got_pre.buffer)
+            if isinstance(got_pre.buffer, View)
+            else got_pre.buffer.to_list()
+        )
+        pre_arr = np.asarray(pre_vals, dtype=np.float64).reshape(
+            1, len(prompt), cfg.vocab_size
+        )
+        assert np.allclose(pre_arr, prefill_logits, rtol=rtol, atol=atol)
+        assert cache.seq_len == len(prompt)
+
+        decode = CompiledDecode(model, cache, batch_size=1, backend=backend)
+        if backend == "metal":
+            runner = decode.program.runner
+            compile_before = runner.backend.compile_count
+            commits_before = runner.cmd_buffer_commits
+            assert runner.staging_copies == 0
+        else:
+            compile_before = c_runtime._DEVICE.compiler.compile_count
+        baseline_allocs = None
+        for step, token in enumerate(fed):
+            if backend == "metal":
+                commits = runner.cmd_buffer_commits
+            with inference_mode():
+                res = decode.step(Tensor([[token]], dtype=dtypes.int32))
+            assert res.dtype is dtype
+            assert res.buffer.nbytes == cfg.vocab_size * 2
+            got = np.asarray(res.buffer.to_list(), dtype=np.float64).reshape(
+                cfg.vocab_size
+            )
+            assert np.allclose(got, expected[step], rtol=rtol, atol=atol)
+            assert int(np.argmax(got)) == int(np.argmax(expected[step]))
+            if backend == "metal":
+                assert runner.backend.compile_count == compile_before
+                assert runner.cmd_buffer_commits - commits == 1
+                assert runner.staging_copies == 0
+            else:
+                assert c_runtime._DEVICE.compiler.compile_count == compile_before
+            if baseline_allocs is None:
+                baseline_allocs = decode.program.replay_allocs
+            else:
+                assert decode.program.replay_allocs == baseline_allocs
+        if backend == "metal":
+            assert runner.cmd_buffer_commits > commits_before

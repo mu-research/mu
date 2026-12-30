@@ -392,6 +392,11 @@ def _vjp(tensor, node, grad):
         raise NotImplementedError(
             "GATHER backward is deferred (SCATTER_ADD not implemented yet)"
         )
+    elif node.op is Op.CAST:
+        (x,) = node.inputs
+        if x.dtype.kind != "float":
+            raise NotImplementedError("cast from non-float dtype has no gradient")
+        pairs = [(x, grad.cast(x.dtype))]
     elif node.op in (Op.INPUT, Op.CONST):
         pairs = []
     else:

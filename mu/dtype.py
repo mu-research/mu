@@ -1,5 +1,29 @@
 """DType definitions, promotion tables, and Python-list dtype inference."""
 
+import struct
+
+__all__ = [
+    "DType",
+    "DTypes",
+    "dtypes",
+    "bool_dtype",
+    "int8",
+    "int16",
+    "int32",
+    "int64",
+    "float16",
+    "bfloat16",
+    "float32",
+    "float64",
+    "infer_dtype",
+    "upper_dtypes",
+    "least_upper_dtype",
+    "f16_bits_to_f32",
+    "f32_to_f16_bits",
+    "bf16_bits_to_f32",
+    "f32_to_bf16_bits",
+]
+
 
 class DType:
     def __init__(self, name: str, kind: str, bits: int, priority: int):
@@ -101,7 +125,7 @@ def upper_dtypes(dtype):
         int16: {int16, int32, int64, float16, bfloat16, float32, float64},
         int32: {int32, int64, float16, bfloat16, float32, float64},
         int64: {int64, float16, bfloat16, float32, float64},
-        float16: {float16, bfloat16, float32, float64},
+        float16: {float16, float32, float64},
         bfloat16: {bfloat16, float32, float64},
         float32: {float32, float64},
         float64: {float64},
@@ -115,3 +139,100 @@ def least_upper_dtype(a_dtype, b_dtype):  # operation time
     intersection = upper_a_dtype.intersection(upper_b_dtype)
     least = min(intersection, key=lambda dtype: dtype.priority)
     return least
+
+
+def f16_bits_to_f32(u16: int) -> float:
+    """IEEE binary16 bits -> Python float (exact widening)."""
+    if isinstance(u16, bool) or not isinstance(u16, int) or not 0 <= u16 <= 0xFFFF:
+        raise ValueError(f"float16 bits must be in [0, 0xFFFF], got {u16!r}")
+    h = u16
+    sign = (h & 0x8000) << 16
+    exp = (h >> 10) & 0x1F
+    mant = h & 0x3FF
+    if exp == 0:
+        if mant == 0:
+            bits = sign
+        else:
+            e = -14
+            m = mant
+            while not (m & 0x400):
+                m <<= 1
+                e -= 1
+            bits = sign | ((e + 127) << 23) | ((m & 0x3FF) << 13)
+    elif exp == 31:
+        bits = sign | 0x7F800000 | (mant << 13)
+    else:
+        bits = sign | ((exp - 15 + 127) << 23) | (mant << 13)
+    return struct.unpack("<f", struct.pack("<I", bits))[0]
+
+
+def f32_to_f16_bits(val: float) -> int:
+    """Python float -> IEEE binary16 bits with round-to-nearest-even."""
+    raw = float(val)
+    try:
+        packed = struct.pack("<f", raw)
+    except OverflowError:
+        packed = struct.pack("<f", float("inf") if raw > 0 else float("-inf"))
+    bits = struct.unpack("<I", packed)[0]
+    sign = (bits >> 16) & 0x8000
+    exp = (bits >> 23) & 0xFF
+    mant = bits & 0x7FFFFF
+    if exp == 0xFF:
+        if mant:
+            payload = (mant >> 13) | 0x0200
+            return sign | 0x7C00 | payload
+        return sign | 0x7C00
+    if exp == 0:
+        return sign
+    unbiased = exp - 127
+    if unbiased > 15:
+        return sign | 0x7C00
+    if unbiased < -14:
+        sig = mant | 0x800000
+        shift = -unbiased - 1
+        if shift >= 32:
+            return sign
+        q = sig >> shift
+        rem = sig & ((1 << shift) - 1)
+        half = 1 << (shift - 1)
+        if rem > half or (rem == half and (q & 1)):
+            q += 1
+        if q == 0:
+            return sign
+        if q >= 1024:
+            return sign | (1 << 10)
+        return sign | q
+    he = unbiased + 15
+    q = mant >> 13
+    rem = mant & ((1 << 13) - 1)
+    half = 1 << 12
+    if rem > half or (rem == half and (q & 1)):
+        q += 1
+        if q == 1024:
+            q = 0
+            he += 1
+            if he >= 31:
+                return sign | 0x7C00
+    return sign | (he << 10) | q
+
+
+def bf16_bits_to_f32(u16: int) -> float:
+    """BFloat16 bits -> Python float (exact `u16 << 16` widening)."""
+    if isinstance(u16, bool) or not isinstance(u16, int) or not 0 <= u16 <= 0xFFFF:
+        raise ValueError(f"bfloat16 bits must be in [0, 0xFFFF], got {u16!r}")
+    bits = u16 << 16
+    return struct.unpack("<f", struct.pack("<I", bits))[0]
+
+
+def f32_to_bf16_bits(val: float) -> int:
+    """Python float -> BFloat16 bits with round-to-nearest-even."""
+    raw = float(val)
+    try:
+        packed = struct.pack("<f", raw)
+    except OverflowError:
+        packed = struct.pack("<f", float("inf") if raw > 0 else float("-inf"))
+    bits = struct.unpack("<I", packed)[0]
+    if (bits & 0x7F800000) == 0x7F800000 and (bits & 0x7FFFFF):
+        return ((bits >> 16) | 0x0040) & 0xFFFF
+    rounding_bias = 0x7FFF + ((bits >> 16) & 1)
+    return ((bits + rounding_bias) >> 16) & 0xFFFF

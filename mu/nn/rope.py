@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 
 from mu.nn.module import Module
-from mu.tensor import Tensor
+from mu.tensor import Tensor, dtypes
 
 __all__ = ["RoPE"]
 
@@ -84,14 +84,14 @@ class RoPE(Module):
             raise ValueError(f"RoPE(head_dim={self.head_dim}) got shape {x.shape}")
         t = x.shape[-2]
         half = self.head_dim // 2
+        x32 = x.cast(dtypes.float32)
         cos = self._tables[0].narrow(0, pos, t)
         sin = self._tables[1].narrow(0, pos, t)
-        cos_b = cos.expand(*x.shape[:-2], t, half)
-        sin_b = sin.expand(*x.shape[:-2], t, half)
-        x1 = x.narrow(rank - 1, 0, half)
-        x2 = x.narrow(rank - 1, half, half)
+        cos_b = cos.expand(*x32.shape[:-2], t, half)
+        sin_b = sin.expand(*x32.shape[:-2], t, half)
+        x1 = x32.narrow(rank - 1, 0, half)
+        x2 = x32.narrow(rank - 1, half, half)
         y1 = x1 * cos_b - x2 * sin_b
         y2 = x2 * cos_b + x1 * sin_b
-        return y1.pad(rank - 1, 0, self.head_dim) + y2.pad(
-            rank - 1, half, self.head_dim
-        )
+        out = y1.pad(rank - 1, 0, self.head_dim) + y2.pad(rank - 1, half, self.head_dim)
+        return out.cast(x.dtype)

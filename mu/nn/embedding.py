@@ -2,9 +2,9 @@
 
 import random
 
-from mu.nn.module import Module
+from mu.nn.module import Module, _check_module_dtype
 from mu.nn.parameter import Parameter
-from mu.tensor import Tensor, is_grad_enabled
+from mu.tensor import DType, Tensor, dtypes, is_grad_enabled
 
 
 class Embedding(Module):
@@ -16,9 +16,16 @@ class Embedding(Module):
     """
 
     def __init__(
-        self, num_embeddings: int, embedding_dim: int, *, backend: str = "c"
+        self,
+        num_embeddings: int,
+        embedding_dim: int,
+        *,
+        backend: str = "c",
+        dtype: DType = dtypes.float32,
     ) -> None:
         super().__init__()
+        _check_module_dtype(dtype, "Embedding")
+        self.dtype = dtype
         if num_embeddings <= 0 or embedding_dim <= 0:
             raise ValueError(
                 f"Embedding needs positive sizes, got {(num_embeddings, embedding_dim)}"
@@ -29,12 +36,12 @@ class Embedding(Module):
             [random.gauss(0.0, 1.0) * 0.02 for _ in range(embedding_dim)]
             for _ in range(num_embeddings)
         ]
-        if backend != "c":
-            cpu_weight = Tensor(weight)
+        if backend != "c" or dtype is not dtypes.float32:
+            cpu_weight = Tensor(weight, dtype=dtype)
             owned = Tensor.zeros(
                 num_embeddings,
                 embedding_dim,
-                dtype=cpu_weight.dtype,
+                dtype=dtype,
                 requires_grad=True,
                 backend=backend,
             )

@@ -88,9 +88,10 @@ ELEM_OPS = frozenset(
         Op.SQRT,
         Op.TANH,
         Op.EQ,
+        Op.CAST,
     }
 )
-UNARY_ELEM_OPS = frozenset({Op.EXP, Op.LOG, Op.SQRT, Op.TANH})
+UNARY_ELEM_OPS = frozenset({Op.EXP, Op.LOG, Op.SQRT, Op.TANH, Op.CAST})
 REDUCE_KINDS = (Op.SUM, Op.MAX)
 
 # Implicit coordinate axes for Matmul operand/epilogue expressions. Builders
@@ -508,13 +509,24 @@ class Gather:
         _dtype(self.out.dtype, "gather out dtype")
         _dtype(self.table.dtype, "gather table dtype")
         _dtype(self.indices.dtype, "gather indices dtype")
-        if (self.out.dtype.kind, self.out.dtype.bits) != (
-            "float",
-            32,
-        ) or (self.table.dtype.kind, self.table.dtype.bits) != ("float", 32):
-            raise ValueError("4b-1 gather supports float32 out/table only")
+
+        def _gather_float(dtype) -> bool:
+            return dtype.kind == "float" and dtype.bits in (16, 32)
+
+        if not _gather_float(self.out.dtype) or not _gather_float(self.table.dtype):
+            raise ValueError("gather supports float16/bfloat16/float32 out/table only")
+        if (
+            self.out.dtype.kind,
+            self.out.dtype.bits,
+            getattr(self.out.dtype, "name", None),
+        ) != (
+            self.table.dtype.kind,
+            self.table.dtype.bits,
+            getattr(self.table.dtype, "name", None),
+        ):
+            raise ValueError("gather out and table dtypes must match")
         if (self.indices.dtype.kind, self.indices.dtype.bits) != ("int", 32):
-            raise ValueError("4b-1 gather supports int32 indices only")
+            raise ValueError("gather supports int32 indices only")
         if len(self.table.shape) < 1:
             raise ValueError("gather table must have rank >= 1")
         expected = tuple(self.indices.shape) + tuple(self.table.shape[1:])

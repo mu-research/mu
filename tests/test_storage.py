@@ -44,13 +44,17 @@ def test_pack_unpack_roundtrip(dtype, sample):
         assert g == pytest.approx(s)
 
 
-def test_bfloat16_truncates_toward_float32_prefix():
+def test_bfloat16_rounds_to_nearest_even_prefix():
     import struct
 
-    b = Buffer([1.0, 2.5], dtypes.bfloat16)
-    assert b.nbytes == 4
-    assert b.to_list() == [1.0, 2.5]
-    assert b.data == bytearray(struct.pack("<f", 1.0)[2:] + struct.pack("<f", 2.5)[2:])
+    b = Buffer([1.0, 2.5, 1.01171875], dtypes.bfloat16)
+    assert b.nbytes == 6
+    assert b.to_list() == [1.0, 2.5, 1.015625]
+    assert b.data == bytearray(
+        struct.pack("<f", 1.0)[2:]
+        + struct.pack("<f", 2.5)[2:]
+        + struct.pack("<f", 1.015625)[2:]
+    )
 
 
 def test_buffer_rejects_misaligned_bytes():

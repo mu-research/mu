@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from typing import Any, Protocol, runtime_checkable
 
-from mu.tensor import Tensor
+from mu.nn.module import _check_module_dtype
+from mu.tensor import DType, Tensor, dtypes
 
 __all__ = ["KVCache", "StandardKVCache", "make_kv_cache"]
 
@@ -47,9 +48,10 @@ class StandardKVCache:
         head_dim: int,
         max_seq_len: int,
         *,
-        dtype: Any = None,
+        dtype: DType = dtypes.float32,
         backend: str = "c",
     ) -> None:
+        _check_module_dtype(dtype, "StandardKVCache")
         for name, value in (
             ("num_layers", num_layers),
             ("batch_size", batch_size),
@@ -59,11 +61,6 @@ class StandardKVCache:
         ):
             if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
                 raise ValueError(f"{name} must be a positive int, got {value!r}")
-        if dtype is not None and not (
-            getattr(dtype, "kind", None) == "float"
-            and getattr(dtype, "bits", None) == 32
-        ):
-            raise ValueError(f"StandardKVCache needs float32 dtype, got {dtype!r}")
         self.num_layers = num_layers
         self._batch_size = batch_size
         self.num_kv_heads = num_kv_heads

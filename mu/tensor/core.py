@@ -8,7 +8,7 @@ from mu.dim import (
     prod,
     strides_for_shape,
 )
-from mu.dtype import dtypes, infer_dtype, least_upper_dtype
+from mu.dtype import DType, dtypes, infer_dtype, least_upper_dtype
 from mu.executor.alloc import alloc_zeros
 from mu.executor.interpreter import CompileSession, Executor, materialize_view
 from mu.scheduler import Scheduler
@@ -347,6 +347,35 @@ class Tensor(Handle):
     def __neg__(self):
         return self * -1
 
+    _FLOAT_DTYPES = (dtypes.float16, dtypes.bfloat16, dtypes.float32, dtypes.float64)
+    _INT32_CAST_TARGETS = (dtypes.float16, dtypes.bfloat16, dtypes.float32)
+
+    def cast(self, dtype: DType) -> "Tensor":
+        """Explicit dtype cast (inference-first; float-to-float VJP allowed)."""
+        if not isinstance(dtype, DType):
+            raise TypeError(f"cast dtype must be a DType, got {dtype!r}")
+        if self.dtype is dtype:
+            return self
+        src_is_float = self.dtype in self._FLOAT_DTYPES
+        dst_is_float = dtype in self._FLOAT_DTYPES
+        if src_is_float and dst_is_float:
+            pass
+        elif self.dtype is dtypes.int32 and dtype in self._INT32_CAST_TARGETS:
+            if self.requires_grad and is_grad_enabled():
+                raise RuntimeError("int32 -> float cast does not support gradients")
+        else:
+            raise TypeError(
+                f"unsupported cast from {self.dtype} to {dtype} in Stage 4b-2"
+            )
+        node = _make_node(
+            op=Op.CAST,
+            inputs=[self.node],
+            shape=self.shape,
+            dtype=dtype,
+            arg=dtype,
+        )
+        return Tensor(shape=self.shape, dtype=dtype, node=node)
+
     def exp(self):
         """Elementwise exp; float-only (matches torch, not NumPy promotion)."""
         if self.dtype.kind != "float":
@@ -488,8 +517,10 @@ class Tensor(Handle):
             raise TypeError(f"gather dim must be an int, got {dim!r}")
         if dim != 0:
             raise ValueError(f"gather supports dim=0 only in 4b-1, got {dim!r}")
-        if self.dtype is not dtypes.float32:
-            raise TypeError(f"gather table must be float32, got {self.dtype}")
+        if self.dtype not in (dtypes.float16, dtypes.bfloat16, dtypes.float32):
+            raise TypeError(
+                f"gather table must be float16, bfloat16, or float32, got {self.dtype}"
+            )
         if indices.dtype is not dtypes.int32:
             raise TypeError(f"gather indices must be int32, got {indices.dtype}")
         if len(self.shape) < 1:
@@ -1045,10 +1076,13 @@ class Tensor(Handle):
     def _normalize_operand(self, value):
         if isinstance(value, Node):
             return value
-        elif isinstance(value, Tensor):
+        if isinstance(value, Tensor):
             return value.node
-        else:
-            value = Node(
-                op=Op.CONST, inputs=[], shape=(), dtype=infer_dtype(value), value=value
-            )
-        return value
+        dtype = infer_dtype(value)
+        if (
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and self.dtype.kind == "float"
+        ):
+            dtype = self.dtype
+        return Node(op=Op.CONST, inputs=[], shape=(), dtype=dtype, value=value)

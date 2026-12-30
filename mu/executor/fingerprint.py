@@ -72,6 +72,7 @@ def _fingerprint_group(compute, values, ex):
                     _encode(shape),
                     n.dtype.kind,
                     n.dtype.bits,
+                    getattr(n.dtype, "name", None),
                     _encode(n.arg),
                 )
             )
@@ -84,7 +85,13 @@ def _fingerprint_group(compute, values, ex):
                 seen.add(inp)
                 if inp.op is Op.CONST:
                     exts.append(
-                        ("lit", repr(inp.value), inp.dtype.kind, inp.dtype.bits)
+                        (
+                            "lit",
+                            repr(inp.value),
+                            inp.dtype.kind,
+                            inp.dtype.bits,
+                            getattr(inp.dtype, "name", None),
+                        )
                     )
                 else:
                     base, shape, strides, offset = ex._unwrap_tensor(values[inp])
@@ -99,6 +106,7 @@ def _fingerprint_group(compute, values, ex):
                             _encode(offset),
                             base.dtype.kind,
                             base.dtype.bits,
+                            getattr(base.dtype, "name", None),
                         )
                     )
     except KeyError:

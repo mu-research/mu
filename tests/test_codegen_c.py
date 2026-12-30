@@ -118,8 +118,43 @@ def test_int_div_falls_back_to_interp():
     assert result.data == pytest.approx([0.5, 0.5, 0.5])
 
 
+def test_float16_and_bfloat16_compile_cleanly():
+    for dtype, expected in (
+        (dtypes.float16, [2.0, 4.0]),
+        (dtypes.bfloat16, [2.0, 4.0]),
+    ):
+        a = Tensor([1.0, 2.0], dtype=dtype)
+        out, ex = realize_c(a + a)
+        assert out.dtype is dtype
+        assert out.buffer.nbytes == 4
+        assert out.data == expected
+        assert ex.stats["c_launches"] == 1
+
+
 def test_unsupported_dtype_raises():
-    a = Tensor([1.0, 2.0], dtype=dtypes.float16)
-    region = _region_for(a + a)
+    from mu.dtype import DType
+    from mu.region_ir import (
+        Axis,
+        Buffer as RegionBuffer,
+        For,
+        Index,
+        Load,
+        Store,
+        Region,
+    )
+
+    bad = DType("mystery", "float", 16, 99)
+    a = RegionBuffer("a", (2,), (1,), bad)
+    out = RegionBuffer("out", (2,), (1,), bad)
+    region = Region(
+        "copy",
+        buffers=(out, a),
+        body=(
+            For(
+                Axis("i", 2),
+                (Store(out, Index((("i", 1),)), Load(a, Index((("i", 1),)))),),
+            ),
+        ),
+    )
     with pytest.raises(UnsupportedKernel, match="no C type"):
         compile_region(region)
