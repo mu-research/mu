@@ -1295,7 +1295,7 @@ class Executor:
     def _resolve_for_kernel(self, node, values):
         value = values[node]
         if not isinstance(value, Handle):
-            return ("lit", value, node.dtype.kind, node.dtype.bits)
+            return ("lit", value, node.dtype.kind, node.dtype.bits, node.dtype)
         base, shape, strides, offset = self._unwrap_tensor(value)
         return ("buf", base, shape, strides, offset)
 

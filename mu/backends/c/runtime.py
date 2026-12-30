@@ -13,7 +13,7 @@ from mu.region_ir import UnsupportedKernel
 from mu.storage import Buffer
 
 from .region import lower_region
-from .render import _CTYPES
+from .render import _ctypes_type
 
 _DEVICE = CpuDevice()
 
@@ -66,12 +66,8 @@ class CompiledRegion:
         self._outputs = region.buffers[: region.n_outputs]
         self._inputs = region.buffers[region.n_outputs :]
         self.sym_params = region.sym_params
-        self._out_ts: list[Any] = [
-            _CTYPES[(buf.dtype.kind, buf.dtype.bits)] for buf in self._outputs
-        ]
-        self._in_ts: list[Any] = [
-            _CTYPES[(buf.dtype.kind, buf.dtype.bits)] for buf in self._inputs
-        ]
+        self._out_ts: list[Any] = [_ctypes_type(buf.dtype) for buf in self._outputs]
+        self._in_ts: list[Any] = [_ctypes_type(buf.dtype) for buf in self._inputs]
         self._out_shapes = [buf.shape for buf in self._outputs]
         self._fn = getattr(lib, func)
         argtypes = [ctypes.POINTER(t) for t in self._out_ts] + [

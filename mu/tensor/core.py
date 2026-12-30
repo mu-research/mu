@@ -517,8 +517,10 @@ class Tensor(Handle):
             raise TypeError(f"gather dim must be an int, got {dim!r}")
         if dim != 0:
             raise ValueError(f"gather supports dim=0 only in 4b-1, got {dim!r}")
-        if self.dtype is not dtypes.float32:
-            raise TypeError(f"gather table must be float32, got {self.dtype}")
+        if self.dtype not in (dtypes.float16, dtypes.bfloat16, dtypes.float32):
+            raise TypeError(
+                f"gather table must be float16, bfloat16, or float32, got {self.dtype}"
+            )
         if indices.dtype is not dtypes.int32:
             raise TypeError(f"gather indices must be int32, got {indices.dtype}")
         if len(self.shape) < 1:

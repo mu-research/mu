@@ -14,6 +14,7 @@ import hashlib
 import math
 import os
 import sys
+from dataclasses import fields, is_dataclass
 from typing import Any
 
 from mu.dim import render_dim
@@ -39,7 +40,7 @@ from mu.region_ir import (
 )
 from mu.stitch import Op
 
-from .render import _MINIMUM, _c_type
+from .render import _MINIMUM, _arith_type, _c_type, _half_suffix, _is_half
 
 _INFIX = {
     Op.ADD: "+",
@@ -65,7 +66,147 @@ def _as_int(value: Any) -> int:
 
 
 def _c_cast(dtype: Any) -> str:
-    return _c_type(dtype.kind, dtype.bits)
+    return _arith_type(dtype)
+
+
+_RAW_COPY_REGIONS = ("copy", "gather", "write")
+
+
+def _scan_half(value: Any, seen: set[int] | None = None) -> bool:
+    if _is_half(value):
+        return True
+    if value is None or isinstance(value, (str, bytes, int, float, bool)):
+        return False
+    if seen is None:
+        seen = set()
+    ident = id(value)
+    if ident in seen:
+        return False
+    seen.add(ident)
+    dtype = getattr(value, "dtype", None)
+    if dtype is not None and _is_half(dtype):
+        return True
+    if is_dataclass(value):
+        for field in fields(value):
+            if field.name == "sym_params":
+                continue
+            if _scan_half(getattr(value, field.name), seen):
+                return True
+        return False
+    if isinstance(value, (tuple, list)):
+        return any(_scan_half(item, seen) for item in value)
+    return False
+
+
+def _uses_half(region: Region) -> bool:
+    return _scan_half(region)
+
+
+def _helper_lines(region: Region) -> list[str]:
+    if not _uses_half(region):
+        return []
+    return [
+        "#ifndef MU_HALF_CONVERSION_HELPERS",
+        "#define MU_HALF_CONVERSION_HELPERS",
+        "#include <string.h>",
+        "static inline float mu_f16_to_f32(uint16_t h) {",
+        "  uint32_t sign = ((uint32_t)(h & 0x8000u)) << 16;",
+        "  uint32_t exp = ((uint32_t)h >> 10) & 0x1Fu;",
+        "  uint32_t mant = (uint32_t)h & 0x3FFu;",
+        "  uint32_t bits;",
+        "  if (exp == 0u) {",
+        "    if (mant == 0u) {",
+        "      bits = sign;",
+        "    } else {",
+        "      int e = -14;",
+        "      uint32_t m = mant;",
+        "      while (!(m & 0x400u)) { m <<= 1; e -= 1; }",
+        "      bits = sign | ((uint32_t)(e + 127) << 23) | ((m & 0x3FFu) << 13);",
+        "    }",
+        "  } else if (exp == 31u) {",
+        "    bits = sign | 0x7F800000u | (mant << 13);",
+        "  } else {",
+        "    bits = sign | ((exp - 15u + 127u) << 23) | (mant << 13);",
+        "  }",
+        "  float f;",
+        "  memcpy(&f, &bits, sizeof(f));",
+        "  return f;",
+        "}",
+        "static inline uint16_t mu_f32_to_f16(float f) {",
+        "  uint32_t bits;",
+        "  memcpy(&bits, &f, sizeof(bits));",
+        "  uint16_t sign = (uint16_t)((bits >> 16) & 0x8000u);",
+        "  uint32_t exp = (bits >> 23) & 0xFFu;",
+        "  uint32_t mant = bits & 0x7FFFFFu;",
+        "  if (exp == 0xFFu) {",
+        "    if (mant != 0u) {",
+        "      uint16_t payload = (uint16_t)((mant >> 13) | 0x0200u);",
+        "      return (uint16_t)(sign | 0x7C00u | payload);",
+        "    }",
+        "    return (uint16_t)(sign | 0x7C00u);",
+        "  }",
+        "  if (exp == 0u) return sign;",
+        "  int unbiased = (int)exp - 127;",
+        "  if (unbiased > 15) return (uint16_t)(sign | 0x7C00u);",
+        "  if (unbiased < -14) {",
+        "    uint32_t sig = mant | 0x800000u;",
+        "    int shift = -unbiased - 1;",
+        "    if (shift >= 32) return sign;",
+        "    uint32_t q = sig >> shift;",
+        "    uint32_t rem = sig & ((1u << shift) - 1u);",
+        "    uint32_t half = 1u << (shift - 1);",
+        "    if (rem > half || (rem == half && (q & 1u))) q += 1u;",
+        "    if (q == 0u) return sign;",
+        "    if (q >= 1024u) return (uint16_t)(sign | (1u << 10));",
+        "    return (uint16_t)(sign | q);",
+        "  }",
+        "  uint32_t he = (uint32_t)(unbiased + 15);",
+        "  uint32_t q = mant >> 13;",
+        "  uint32_t rem = mant & 0x1FFFu;",
+        "  uint32_t half = 0x1000u;",
+        "  if (rem > half || (rem == half && (q & 1u))) {",
+        "    q += 1u;",
+        "    if (q == 1024u) {",
+        "      q = 0u;",
+        "      he += 1u;",
+        "      if (he >= 31u) return (uint16_t)(sign | 0x7C00u);",
+        "    }",
+        "  }",
+        "  return (uint16_t)(sign | (he << 10) | q);",
+        "}",
+        "static inline float mu_bf16_to_f32(uint16_t b) {",
+        "  uint32_t bits = ((uint32_t)b) << 16;",
+        "  float f;",
+        "  memcpy(&f, &bits, sizeof(f));",
+        "  return f;",
+        "}",
+        "static inline uint16_t mu_f32_to_bf16(float f) {",
+        "  uint32_t bits;",
+        "  memcpy(&bits, &f, sizeof(bits));",
+        "  if ((bits & 0x7F800000u) == 0x7F800000u && (bits & 0x7FFFFFu)) {",
+        "    return (uint16_t)(((bits >> 16) | 0x0040u) & 0xFFFFu);",
+        "  }",
+        "  uint32_t rounding_bias = 0x7FFFu + ((bits >> 16) & 1u);",
+        "  return (uint16_t)(((bits + rounding_bias) >> 16) & 0xFFFFu);",
+        "}",
+        "#endif",
+        "",
+    ]
+
+
+def _load_half_expr(name: str, index: str, dtype: Any) -> str:
+    return f"mu_{_half_suffix(dtype)}_to_f32({name}[{index}])"
+
+
+def _store_half_expr(dtype: Any, value: str) -> str:
+    return f"mu_f32_to_{_half_suffix(dtype)}((float)({value}))"
+
+
+def _cast_expr(dtype: Any, arg: str) -> str:
+    if _is_half(dtype):
+        suffix = _half_suffix(dtype)
+        return f"mu_{suffix}_to_f32(mu_f32_to_{suffix}((float)({arg})))"
+    return f"({_arith_type(dtype)})({arg})"
 
 
 def _index_expr_map(index, axis_exprs: dict[str, str]) -> str:
@@ -242,10 +383,8 @@ def _lower_symbolic_region(region: Region) -> str:
     if "sym_vals" in buffer_names:
         raise ValueError("buffer name 'sym_vals' is reserved")
     sym_map = {var.name: f"sym_vals[{i}]" for i, var in enumerate(region.sym_params)}
-    buffer_c = {
-        b.name: _c_type(b.dtype.kind, b.dtype.bits)
-        for b in (*region.buffers, *region.scratch)
-    }
+    buffer_c = {b.name: _c_type(b.dtype) for b in (*region.buffers, *region.scratch)}
+    raw_half = region.name in _RAW_COPY_REGIONS
     taken: set[str] = set(buffer_names) | {"sym_vals"}
     counter = [0]
 
@@ -287,12 +426,18 @@ def _lower_symbolic_region(region: Region) -> str:
         if isinstance(value, Load):
             if value.buffer.name not in buffer_names:
                 raise ValueError(f"load from undeclared buffer {value.buffer.name!r}")
-            return f"{value.buffer.name}[{index_expr(value.index, axes)}]"
+            idx = index_expr(value.index, axes)
+            if _is_half(value.buffer.dtype) and not raw_half:
+                return _load_half_expr(value.buffer.name, idx, value.buffer.dtype)
+            return f"{value.buffer.name}[{idx}]"
         if isinstance(value, Ref):
             if value.name not in refs:
                 raise ValueError(f"ref {value.name!r} is not in scope")
             return refs[value.name]
         if isinstance(value, Elem):
+            if value.op is Op.CAST:
+                arg = value_expr(value.args[0], axes, refs)
+                return _cast_expr(value.dtype, arg)
             if value.op in UNARY_ELEM_OPS:
                 arg = value_expr(value.args[0], axes, refs)
                 text = f"{_FUNCS[value.op]}({arg})"
@@ -306,7 +451,7 @@ def _lower_symbolic_region(region: Region) -> str:
                 left = value_expr(value.args[0], axes, refs)
                 right = value_expr(value.args[1], axes, refs)
                 text = f"({left} {_INFIX[value.op]} {right})"
-            ctype = _c_type(value.dtype.kind, value.dtype.bits)
+            ctype = _arith_type(value.dtype)
             return f"({ctype})({text})"
         raise TypeError(f"unsupported region value {type(value).__name__}")
 
@@ -318,7 +463,7 @@ def _lower_symbolic_region(region: Region) -> str:
             if isinstance(st, Let):
                 name = take_local(st.name)
                 dtype = value_dtype(st.value)
-                ctype = _c_type(dtype.kind, dtype.bits)
+                ctype = _arith_type(dtype)
                 lines.append(
                     f"{pad}{ctype} {name} = {value_expr(st.value, axes, refs)};"
                 )
@@ -341,8 +486,8 @@ def _lower_symbolic_region(region: Region) -> str:
                 red_axes = st.axis if isinstance(st.axis, tuple) else (st.axis,)
                 for ax in red_axes:
                     take_local(ax.name)
-                acc_c = _c_type(st.acc_dtype.kind, st.acc_dtype.bits)
-                out_c = _c_type(st.dtype.kind, st.dtype.bits)
+                acc_c = _arith_type(st.acc_dtype)
+                out_c = _arith_type(st.dtype)
                 red_var = fresh("red")
                 lines.append(f"{pad}{acc_c} {red_var}_acc = 0;")
                 child_axes = dict(axes)
@@ -374,11 +519,22 @@ def _lower_symbolic_region(region: Region) -> str:
                 if st.buffer.name not in buffer_by_name:
                     raise ValueError(f"store to undeclared buffer {st.buffer.name!r}")
                 ctype = buffer_c[st.buffer.name]
+                buf_dtype = st.buffer.dtype
                 val = value_expr(st.value, axes, refs)
-                lines.append(
-                    f"{pad}{st.buffer.name}[{index_expr(st.index, axes)}] = "
-                    f"({ctype})({val});"
-                )
+                idx = index_expr(st.index, axes)
+                if _is_half(buf_dtype):
+                    if raw_half and isinstance(st.value, Load):
+                        lines.append(f"{pad}{st.buffer.name}[{idx}] = {val};")
+                        continue
+                    if raw_half and isinstance(st.value, Const) and st.value.value == 0:
+                        lines.append(f"{pad}{st.buffer.name}[{idx}] = (uint16_t)0;")
+                        continue
+                    lines.append(
+                        f"{pad}{st.buffer.name}[{idx}] = "
+                        f"{_store_half_expr(buf_dtype, val)};"
+                    )
+                    continue
+                lines.append(f"{pad}{st.buffer.name}[{idx}] = ({ctype})({val});")
                 continue
             if isinstance(st, Gather):
                 for name in (st.out.name, st.table.name, st.indices.name):
@@ -399,10 +555,15 @@ def _lower_symbolic_region(region: Region) -> str:
                     f"{pad}  int64_t {off_var} = ((int64_t)({tab_i})) + "
                     f"{idx_var} * ((int64_t)({stride0}));"
                 )
-                lines.append(
-                    f"{pad}  {st.out.name}[{out_i}] = ({ctype})"
-                    f"({st.table.name}[{off_var}]);"
-                )
+                if _is_half(st.out.dtype):
+                    lines.append(
+                        f"{pad}  {st.out.name}[{out_i}] = {st.table.name}[{off_var}];"
+                    )
+                else:
+                    lines.append(
+                        f"{pad}  {st.out.name}[{out_i}] = ({ctype})"
+                        f"({st.table.name}[{off_var}]);"
+                    )
                 lines.append(f"{pad}}}")
                 continue
             if isinstance(st, Matmul):
@@ -415,7 +576,7 @@ def _lower_symbolic_region(region: Region) -> str:
                         raise ValueError(
                             f"matmul {label} buffer {buf.name!r} is undeclared"
                         )
-                acc_c = _c_type(st.acc_dtype.kind, st.acc_dtype.bits)
+                acc_c = _arith_type(st.acc_dtype)
                 c_c = buffer_c[st.c.name]
                 row = fresh("mm_i")
                 col = fresh("mm_j")
@@ -448,17 +609,25 @@ def _lower_symbolic_region(region: Region) -> str:
                 if st.a_expr is not None:
                     a_val = value_expr(st.a_expr, mm_axes, refs)
                 else:
-                    a_val = (
-                        f"{st.a.name}[mu_mm_abase + ({row})*({dim_expr(st.a_strides[0])})"
-                        f" + ({kdim})*({dim_expr(st.a_strides[1])})]"
+                    a_idx = (
+                        f"mu_mm_abase + ({row})*({dim_expr(st.a_strides[0])})"
+                        f" + ({kdim})*({dim_expr(st.a_strides[1])})"
                     )
+                    if _is_half(st.a.dtype):
+                        a_val = _load_half_expr(st.a.name, a_idx, st.a.dtype)
+                    else:
+                        a_val = f"{st.a.name}[{a_idx}]"
                 if st.b_expr is not None:
                     b_val = value_expr(st.b_expr, mm_axes, refs)
                 else:
-                    b_val = (
-                        f"{st.b.name}[mu_mm_bbase + ({kdim})*({dim_expr(st.b_strides[0])})"
-                        f" + ({col})*({dim_expr(st.b_strides[1])})]"
+                    b_idx = (
+                        f"mu_mm_bbase + ({kdim})*({dim_expr(st.b_strides[0])})"
+                        f" + ({col})*({dim_expr(st.b_strides[1])})"
                     )
+                    if _is_half(st.b.dtype):
+                        b_val = _load_half_expr(st.b.name, b_idx, st.b.dtype)
+                    else:
+                        b_val = f"{st.b.name}[{b_idx}]"
                 lines.append(
                     f"{pad}        {acc} += ({acc_c})({a_val}) * ({acc_c})({b_val});"
                 )
@@ -476,10 +645,23 @@ def _lower_symbolic_region(region: Region) -> str:
                     f"mu_mm_cbase + ({row})*({dim_expr(st.c_strides[0])})"
                     f" + ({col})*({dim_expr(st.c_strides[1])})"
                 )
-                op = "+=" if st.accumulate else "="
-                lines.append(
-                    f"{pad}      {st.c.name}[{c_idx}] {op} ({c_c})({out_val});"
-                )
+                if _is_half(st.c.dtype):
+                    if st.accumulate:
+                        prev = _load_half_expr(st.c.name, c_idx, st.c.dtype)
+                        lines.append(
+                            f"{pad}      {st.c.name}[{c_idx}] = "
+                            f"{_store_half_expr(st.c.dtype, f'{prev} + (float)({out_val})')};"
+                        )
+                    else:
+                        lines.append(
+                            f"{pad}      {st.c.name}[{c_idx}] = "
+                            f"{_store_half_expr(st.c.dtype, out_val)};"
+                        )
+                else:
+                    op = "+=" if st.accumulate else "="
+                    lines.append(
+                        f"{pad}      {st.c.name}[{c_idx}] {op} ({c_c})({out_val});"
+                    )
                 lines.append(f"{pad}    }}")
                 lines.append(f"{pad}  }}")
                 lines.append(f"{pad}}}")
@@ -489,6 +671,7 @@ def _lower_symbolic_region(region: Region) -> str:
     lines = [
         "#include <stdint.h>",
         "#include <math.h>",
+        *_helper_lines(region),
         "",
     ]
     params = [f"{buffer_c[b.name]} *restrict {b.name}" for b in region.buffers]
@@ -514,14 +697,24 @@ def _lower_region(region: Region, matmul_schedule: str) -> str:
         if _as_int(b.numel) <= 0:
             raise UnsupportedKernel(f"scratchpad {b.name!r} needs a positive size")
     taken: set[str] = set(buffer_names)
-    cast_cache: dict[tuple[str, int], str] = {}
+    raw_half = region.name in _RAW_COPY_REGIONS
+    cast_cache: dict[tuple[str, int, str], str] = {}
+    arith_cache: dict[tuple[str, int, str], str] = {}
 
     def cast(dtype: Any) -> str:
-        key = (dtype.kind, dtype.bits)
+        key = (dtype.kind, dtype.bits, getattr(dtype, "name", ""))
         text = cast_cache.get(key)
         if text is None:
-            text = _c_type(*key)
+            text = _c_type(dtype)
             cast_cache[key] = text
+        return text
+
+    def arith_cast(dtype: Any) -> str:
+        key = (dtype.kind, dtype.bits, getattr(dtype, "name", ""))
+        text = arith_cache.get(key)
+        if text is None:
+            text = _arith_type(dtype)
+            arith_cache[key] = text
         return text
 
     buffer_c = {b.name: cast(b.dtype) for b in (*region.buffers, *region.scratch)}
@@ -564,7 +757,10 @@ def _lower_region(region: Region, matmul_schedule: str) -> str:
         if isinstance(value, Load):
             if value.buffer.name not in buffer_names:
                 raise ValueError(f"load from undeclared buffer {value.buffer.name!r}")
-            return f"{value.buffer.name}[{_index_expr_map(value.index, axis_exprs)}]"
+            idx = _index_expr_map(value.index, axis_exprs)
+            if _is_half(value.buffer.dtype) and not raw_half:
+                return _load_half_expr(value.buffer.name, idx, value.buffer.dtype)
+            return f"{value.buffer.name}[{idx}]"
         if isinstance(value, Ref):
             if ref_exprs is not None and value.name in ref_exprs:
                 return ref_exprs[value.name]
@@ -572,6 +768,15 @@ def _lower_region(region: Region, matmul_schedule: str) -> str:
                 raise ValueError(f"ref {value.name!r} is not in scope")
             return value.name
         if isinstance(value, Elem):
+            if value.op is Op.CAST:
+                arg = expr(
+                    value.args[0],
+                    env,
+                    axes,
+                    axis_exprs=axis_exprs,
+                    ref_exprs=ref_exprs,
+                )
+                return _cast_expr(value.dtype, arg)
             if value.op in UNARY_ELEM_OPS:
                 arg = expr(
                     value.args[0],
@@ -599,7 +804,7 @@ def _lower_region(region: Region, matmul_schedule: str) -> str:
                 text = f"({left} {_INFIX[value.op]} {right})"
             # Each region value has an explicit dtype; round to it like the
             # legacy per-temp C chain so nested expressions stay bit-identical.
-            return f"({cast(value.dtype)})({text})"
+            return f"({arith_cast(value.dtype)})({text})"
         raise TypeError(f"unsupported region value {type(value).__name__}")
 
     def _mm_axis_map(axes: set[str], **extra: str) -> dict[str, str]:
@@ -618,9 +823,13 @@ def _lower_region(region: Region, matmul_schedule: str) -> str:
             a0, a1 = st.a_strides
             if st.a_expr is None:
                 name = st.a.name
+                a_dtype = st.a.dtype
 
                 def direct_a(row: str, kdim: str) -> str:
-                    return f"{name}[mu_mm_abase + {row}*{a0} + {kdim}*{a1}]"
+                    idx = f"mu_mm_abase + {row}*{a0} + {kdim}*{a1}"
+                    if _is_half(a_dtype):
+                        return _load_half_expr(name, idx, a_dtype)
+                    return f"{name}[{idx}]"
 
                 return direct_a
             amap = {axis: axis for axis in axes}
@@ -633,9 +842,13 @@ def _lower_region(region: Region, matmul_schedule: str) -> str:
         b0, b1 = st.b_strides
         if st.b_expr is None:
             name = st.b.name
+            b_dtype = st.b.dtype
 
             def direct_b(kdim: str, col: str) -> str:
-                return f"{name}[mu_mm_bbase + {kdim}*{b0} + {col}*{b1}]"
+                idx = f"mu_mm_bbase + {kdim}*{b0} + {col}*{b1}"
+                if _is_half(b_dtype):
+                    return _load_half_expr(name, idx, b_dtype)
+                return f"{name}[{idx}]"
 
             return direct_b
         bmap = {axis: axis for axis in axes}
@@ -662,13 +875,19 @@ def _lower_region(region: Region, matmul_schedule: str) -> str:
                 amap = _mm_axis_map(axes, **{MM_ROW_AXIS: row, MM_K_AXIS: kdim})
                 return f"({expr(st.a_expr, env, axes, axis_exprs=amap)})"
             a0, a1 = st.a_strides
-            return f"{st.a.name}[mu_mm_abase + {row}*{a0} + {kdim}*{a1}]"
+            a_idx = f"mu_mm_abase + {row}*{a0} + {kdim}*{a1}"
+            if _is_half(st.a.dtype):
+                return _load_half_expr(st.a.name, a_idx, st.a.dtype)
+            return f"{st.a.name}[{a_idx}]"
         if st.b_expr is not None:
             assert kdim is not None and col is not None
             amap = _mm_axis_map(axes, **{MM_K_AXIS: kdim, MM_COL_AXIS: col})
             return f"({expr(st.b_expr, env, axes, axis_exprs=amap)})"
         b0, b1 = st.b_strides
-        return f"{st.b.name}[mu_mm_bbase + {kdim}*{b0} + {col}*{b1}]"
+        b_idx = f"mu_mm_bbase + {kdim}*{b0} + {col}*{b1}"
+        if _is_half(st.b.dtype):
+            return _load_half_expr(st.b.name, b_idx, st.b.dtype)
+        return f"{st.b.name}[{b_idx}]"
 
     def _mm_store_lines(
         st: Matmul,
@@ -681,6 +900,27 @@ def _lower_region(region: Region, matmul_schedule: str) -> str:
         indent: str,
     ) -> list[str]:
         c0, c1 = st.c_strides
+        c_idx = f"{st.c.name}[mu_mm_cbase + {row}*{c0} + {col}*{c1}]"
+        if _is_half(st.c.dtype):
+            if st.epilogue is not None:
+                emap = _mm_axis_map(axes, **{MM_ROW_AXIS: row, MM_COL_AXIS: col})
+                value = expr(
+                    st.epilogue,
+                    env,
+                    axes,
+                    axis_exprs=emap,
+                    ref_exprs={MM_ACCUM: f"(({c_c})({acc_var}))"},
+                )
+            else:
+                value = acc_var
+            if st.accumulate:
+                prev = _load_half_expr(
+                    st.c.name, f"mu_mm_cbase + {row}*{c0} + {col}*{c1}", st.c.dtype
+                )
+                return [
+                    f"{indent}{c_idx} = {_store_half_expr(st.c.dtype, f'{prev} + (float)({value})')};"
+                ]
+            return [f"{indent}{c_idx} = {_store_half_expr(st.c.dtype, value)};"]
         idx = f"{st.c.name}[mu_mm_cbase + {row}*{c0} + {col}*{c1}]"
         if st.epilogue is not None:
             # Render once per store in the generic path; the tuned emitter
@@ -721,7 +961,7 @@ def _lower_region(region: Region, matmul_schedule: str) -> str:
         a_base = _index_expr(st.a_index, axes)
         b_base = _index_expr(st.b_index, axes)
         c_base = _index_expr(st.c_index, axes)
-        acc_c = cast(st.acc_dtype)
+        acc_c = arith_cast(st.acc_dtype)
         tile = _MM_CACHE_TILE
         m, n, k = st.m, st.n, st.k
         rend = str(m) if row_end is None else row_end
@@ -815,7 +1055,7 @@ def _lower_region(region: Region, matmul_schedule: str) -> str:
                 axis_exprs=emap,
                 ref_exprs={MM_ACCUM: _ACC_TOK},
             )
-        c_c = cast(st.c.dtype)
+        c_c = arith_cast(st.c.dtype)
         c0, c1 = st.c_strides
         c_name = st.c.name
 
@@ -827,12 +1067,27 @@ def _lower_region(region: Region, matmul_schedule: str) -> str:
                     .replace(_COL_TOK, col)
                     .replace(_ACC_TOK, f"(({c_c})({acc_var}))")
                 )
+            else:
+                value = acc_var
+            if _is_half(st.c.dtype):
+                if st.accumulate:
+                    prev = _load_half_expr(
+                        c_name,
+                        f"mu_mm_cbase + {row}*{c0} + {col}*{c1}",
+                        st.c.dtype,
+                    )
+                    return (
+                        f"{indent}{idx} = "
+                        f"{_store_half_expr(st.c.dtype, f'{prev} + (float)({value})')};"
+                    )
+                return f"{indent}{idx} = {_store_half_expr(st.c.dtype, value)};"
+            if epi_tmpl is not None:
                 if st.accumulate:
                     return f"{indent}{idx} += ({c_c})({value});"
                 return f"{indent}{idx} = ({c_c})({value});"
             if st.accumulate:
-                return f"{indent}{idx} += ({c_c}){acc_var};"
-            return f"{indent}{idx} = ({c_c}){acc_var};"
+                return f"{indent}{idx} += ({c_c}){value};"
+            return f"{indent}{idx} = ({c_c}){value};"
 
         return load_a, load_b, store_line
 
@@ -857,7 +1112,7 @@ def _lower_region(region: Region, matmul_schedule: str) -> str:
         a_base = _index_expr(st.a_index, axes)
         b_base = _index_expr(st.b_index, axes)
         c_base = _index_expr(st.c_index, axes)
-        acc_c = cast(st.acc_dtype)
+        acc_c = arith_cast(st.acc_dtype)
         mt = _MM_CACHE_TILE
         rt = _MM_REGISTER_TILE
         assert rt == 4
@@ -1028,8 +1283,8 @@ def _lower_region(region: Region, matmul_schedule: str) -> str:
         a_base = _index_expr(st.a_index, axes)
         b_base = _index_expr(st.b_index, axes)
         c_base = _index_expr(st.c_index, axes)
-        acc_c = cast(st.acc_dtype)
-        c_c = cast(st.c.dtype)
+        acc_c = arith_cast(st.acc_dtype)
+        c_c = arith_cast(st.c.dtype)
         c0, c1 = st.c_strides
         m, n, k = st.m, st.n, st.k
         d1 = pad + "  "
@@ -1115,7 +1370,7 @@ def _lower_region(region: Region, matmul_schedule: str) -> str:
                 take(st.name, "let")
                 dtype = dtype_of(st.value, env)
                 out.append(
-                    f"{pad}{cast(dtype)} {st.name} = "
+                    f"{pad}{arith_cast(dtype)} {st.name} = "
                     f"{expr(st.value, env, axes, axis_exprs=axis_exprs)};"
                 )
                 env[st.name] = dtype
@@ -1135,8 +1390,8 @@ def _lower_region(region: Region, matmul_schedule: str) -> str:
                 red_axes = st.axis if isinstance(st.axis, tuple) else (st.axis,)
                 for ax in red_axes:
                     take(ax.name, "axis")
-                acc_c = cast(st.acc_dtype)
-                out_c = cast(st.dtype)
+                acc_c = arith_cast(st.acc_dtype)
+                out_c = arith_cast(st.dtype)
                 red_exprs = dict(axis_exprs)
                 for ax in red_axes:
                     red_exprs[ax.name] = ax.name
@@ -1176,11 +1431,22 @@ def _lower_region(region: Region, matmul_schedule: str) -> str:
                 if st.buffer.name not in buffer_by_name:
                     raise ValueError(f"store to undeclared buffer {st.buffer.name!r}")
                 c_type = buffer_c[st.buffer.name]
+                buf_dtype = st.buffer.dtype
                 value = expr(st.value, env, axes, axis_exprs=axis_exprs)
-                out.append(
-                    f"{pad}{st.buffer.name}[{_index_expr(st.index, axes)}] = "
-                    f"({c_type})({value});"
-                )
+                idx = _index_expr(st.index, axes)
+                if _is_half(buf_dtype):
+                    if raw_half and isinstance(st.value, Load):
+                        out.append(f"{pad}{st.buffer.name}[{idx}] = {value};")
+                        continue
+                    if raw_half and isinstance(st.value, Const) and st.value.value == 0:
+                        out.append(f"{pad}{st.buffer.name}[{idx}] = (uint16_t)0;")
+                        continue
+                    out.append(
+                        f"{pad}{st.buffer.name}[{idx}] = "
+                        f"{_store_half_expr(buf_dtype, value)};"
+                    )
+                    continue
+                out.append(f"{pad}{st.buffer.name}[{idx}] = ({c_type})({value});")
             elif isinstance(st, Gather):
                 for name in (st.out.name, st.table.name, st.indices.name):
                     if name not in buffer_names:
@@ -1198,10 +1464,16 @@ def _lower_region(region: Region, matmul_schedule: str) -> str:
                     f"{pad}  int64_t mu_gather_off = ((int64_t)({tab_i})) + "
                     f"mu_gather_idx * (int64_t)({stride0});"
                 )
-                out.append(
-                    f"{pad}  {st.out.name}[{out_i}] = ({cast(st.out.dtype)})"
-                    f"({st.table.name}[mu_gather_off]);"
-                )
+                if _is_half(st.out.dtype):
+                    out.append(
+                        f"{pad}  {st.out.name}[{out_i}] = "
+                        f"{st.table.name}[mu_gather_off];"
+                    )
+                else:
+                    out.append(
+                        f"{pad}  {st.out.name}[{out_i}] = ({cast(st.out.dtype)})"
+                        f"({st.table.name}[mu_gather_off]);"
+                    )
                 out.append(f"{pad}}}")
             elif isinstance(st, Matmul):
                 if matmul_schedule != "generic":
@@ -1223,8 +1495,8 @@ def _lower_region(region: Region, matmul_schedule: str) -> str:
                 a_base = _index_expr(st.a_index, axes)
                 b_base = _index_expr(st.b_index, axes)
                 c_base = _index_expr(st.c_index, axes)
-                acc_c = cast(st.acc_dtype)
-                c_c = cast(st.c.dtype)
+                acc_c = arith_cast(st.acc_dtype)
+                c_c = arith_cast(st.c.dtype)
                 a0, a1 = st.a_strides
                 b0, b1 = st.b_strides
                 c0, c1 = st.c_strides
@@ -1247,23 +1519,36 @@ def _lower_region(region: Region, matmul_schedule: str) -> str:
                 out.append(
                     f"{inner2}for (int64_t mu_mm_k = 0; mu_mm_k < {st.k}; ++mu_mm_k) {{"
                 )
-                a_expr = f"{st.a.name}[mu_mm_abase + mu_mm_i*{a0} + mu_mm_k*{a1}]"
+                a_idx = f"mu_mm_abase + mu_mm_i*{a0} + mu_mm_k*{a1}"
+                if _is_half(st.a.dtype):
+                    a_expr = _load_half_expr(st.a.name, a_idx, st.a.dtype)
+                else:
+                    a_expr = f"{st.a.name}[{a_idx}]"
                 out.append(f"{inner3}{acc_c} mu_mm_av = ({acc_c})({a_expr});")
                 for lane in range(4):
-                    b_expr = (
-                        f"{st.b.name}[mu_mm_bbase + mu_mm_k*{b0} + "
-                        f"(mu_mm_jb + {lane})*{b1}]"
-                    )
+                    b_idx = f"mu_mm_bbase + mu_mm_k*{b0} + (mu_mm_jb + {lane})*{b1}"
+                    if _is_half(st.b.dtype):
+                        b_expr = _load_half_expr(st.b.name, b_idx, st.b.dtype)
+                    else:
+                        b_expr = f"{st.b.name}[{b_idx}]"
                     out.append(
                         f"{inner3}mu_mm_acc{lane} += mu_mm_av * ({acc_c})({b_expr});"
                     )
                 out.append(f"{inner2}}}")
-                for lane in range(4):
-                    c_expr = (
-                        f"{st.c.name}[mu_mm_cbase + mu_mm_i*{c0} + "
-                        f"(mu_mm_jb + {lane})*{c1}]"
-                    )
-                    out.append(f"{inner2}{c_expr} += ({c_c})mu_mm_acc{lane};")
+                if _is_half(st.c.dtype):
+                    for lane in range(4):
+                        c_idx = f"mu_mm_cbase + mu_mm_i*{c0} + (mu_mm_jb + {lane})*{c1}"
+                        out.append(
+                            f"{inner2}{st.c.name}[{c_idx}] = "
+                            f"{_store_half_expr(st.c.dtype, f'mu_mm_acc{lane}')};"
+                        )
+                else:
+                    for lane in range(4):
+                        c_expr = (
+                            f"{st.c.name}[mu_mm_cbase + mu_mm_i*{c0} + "
+                            f"(mu_mm_jb + {lane})*{c1}]"
+                        )
+                        out.append(f"{inner2}{c_expr} += ({c_c})mu_mm_acc{lane};")
                 out.append(f"{inner}}}")
                 tail_start = st.n - st.n % 4
                 out.append(
@@ -1274,14 +1559,31 @@ def _lower_region(region: Region, matmul_schedule: str) -> str:
                 out.append(
                     f"{inner2}for (int64_t mu_mm_k = 0; mu_mm_k < {st.k}; ++mu_mm_k) {{"
                 )
-                a_expr2 = f"{st.a.name}[mu_mm_abase + mu_mm_i*{a0} + mu_mm_k*{a1}]"
-                b_expr2 = f"{st.b.name}[mu_mm_bbase + mu_mm_k*{b0} + mu_mm_j*{b1}]"
+                a_idx2 = f"mu_mm_abase + mu_mm_i*{a0} + mu_mm_k*{a1}"
+                b_idx2 = f"mu_mm_bbase + mu_mm_k*{b0} + mu_mm_j*{b1}"
+                a_expr2 = (
+                    _load_half_expr(st.a.name, a_idx2, st.a.dtype)
+                    if _is_half(st.a.dtype)
+                    else f"{st.a.name}[{a_idx2}]"
+                )
+                b_expr2 = (
+                    _load_half_expr(st.b.name, b_idx2, st.b.dtype)
+                    if _is_half(st.b.dtype)
+                    else f"{st.b.name}[{b_idx2}]"
+                )
                 out.append(
                     f"{inner3}mu_mm_acc += ({acc_c})({a_expr2}) * ({acc_c})({b_expr2});"
                 )
                 out.append(f"{inner2}}}")
-                c_expr2 = f"{st.c.name}[mu_mm_cbase + mu_mm_i*{c0} + mu_mm_j*{c1}]"
-                out.append(f"{inner2}{c_expr2} += ({c_c})mu_mm_acc;")
+                if _is_half(st.c.dtype):
+                    c_idx2 = f"mu_mm_cbase + mu_mm_i*{c0} + mu_mm_j*{c1}"
+                    out.append(
+                        f"{inner2}{st.c.name}[{c_idx2}] = "
+                        f"{_store_half_expr(st.c.dtype, 'mu_mm_acc')};"
+                    )
+                else:
+                    c_expr2 = f"{st.c.name}[mu_mm_cbase + mu_mm_i*{c0} + mu_mm_j*{c1}]"
+                    out.append(f"{inner2}{c_expr2} += ({c_c})mu_mm_acc;")
                 out.append(f"{inner}}}")
                 out.append(f"{pad}}}")
                 out.append(f"{pad}}}")
@@ -1324,6 +1626,7 @@ def _lower_region(region: Region, matmul_schedule: str) -> str:
         res = [
             "#include <stdint.h>",
             "#include <math.h>",
+            *_helper_lines(region),
             "#include <dispatch/dispatch.h>",
             "",
             "typedef struct {",
@@ -1476,6 +1779,7 @@ def _lower_region(region: Region, matmul_schedule: str) -> str:
         res = [
             "#include <stdint.h>",
             "#include <math.h>",
+            *_helper_lines(region),
             "#include <dispatch/dispatch.h>",
             "",
             "typedef struct {",
@@ -1511,7 +1815,7 @@ def _lower_region(region: Region, matmul_schedule: str) -> str:
         suffix = _suffix(f"mmt|{nthreads}", text)
         return text.replace(_SUF_TOK, suffix) + "\n"
 
-    lines = ["#include <stdint.h>", "#include <math.h>", ""]
+    lines = ["#include <stdint.h>", "#include <math.h>", *_helper_lines(region), ""]
     params = ", ".join(
         [f"{buffer_c[b.name]} *restrict {b.name}" for b in region.buffers]
     )

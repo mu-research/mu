@@ -62,6 +62,7 @@ class SlotPlan:
                 tuple(n.shape),
                 n.dtype.kind,
                 n.dtype.bits,
+                getattr(n.dtype, "name", None),
             )
             for n in self._terminals
         )

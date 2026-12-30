@@ -12,11 +12,19 @@ from mu.storage import Buffer
 
 from .lower import lower_region
 from .lower import supports_region as _lower_supports_region
+from .lower import uses_bfloat16
 from .runtime import CompiledMetalRegion, MetalProgram
 
 __all__ = ["MetalBackend"]
 
 _IS_DARWIN: bool = sys.platform == "darwin"
+
+_BFLOAT_PROBE_SOURCE = (
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "kernel void mu_bfloat_probe(device bfloat *a [[buffer(0)]]) { "
+    "a[0] = bfloat(0.0f); }\n"
+)
 
 
 class MetalBackend:
@@ -33,23 +41,28 @@ class MetalBackend:
         self._limits: dict[str, Any] | None = None
         self._pipelines: dict[tuple[str, str], Any] = {}
         self._dummy: Any = None
+        self._supports_bfloat16: bool | None = None
 
     def _ensure_runtime(self) -> Any:
         if self._module is not None:
             return self._module
         if not _IS_DARWIN:
+            self._supports_bfloat16 = False
             raise UnsupportedKernel("Metal backend is only available on macOS")
         from mu.device.metal import metal_compiler
 
         try:
             module = metal_compiler().load()
         except Exception as exc:  # noqa: BLE001 - report as unavailable/uncompiled
+            self._supports_bfloat16 = False
             raise UnsupportedKernel(f"Metal runtime unavailable: {exc}") from exc
         try:
             available = bool(module.available())
         except Exception as exc:  # noqa: BLE001
+            self._supports_bfloat16 = False
             raise UnsupportedKernel(f"Metal device probe failed: {exc}") from exc
         if not available:
+            self._supports_bfloat16 = False
             raise UnsupportedKernel("no Metal device available")
         self._module = module
         info = dict(module.device_info())
@@ -65,7 +78,22 @@ class MetalBackend:
             "max_threads_per_threadgroup": (int(width), int(height), int(depth)),
             "has_unified_memory": bool(info.get("has_unified_memory", False)),
         }
+        if self._supports_bfloat16 is None:
+            try:
+                module.compile_pipeline(_BFLOAT_PROBE_SOURCE, "mu_bfloat_probe")
+                self._supports_bfloat16 = True
+            except Exception:  # noqa: BLE001 - probe reports capability
+                self._supports_bfloat16 = False
         return module
+
+    @property
+    def supports_bfloat16(self) -> bool:
+        if self._supports_bfloat16 is None:
+            try:
+                self._ensure_runtime()
+            except UnsupportedKernel:
+                self._supports_bfloat16 = False
+        return bool(self._supports_bfloat16)
 
     def _device_limits(self) -> dict[str, Any]:
         self._ensure_runtime()
@@ -123,6 +151,8 @@ class MetalBackend:
         return True, ""
 
     def supports_region(self, region: Region) -> tuple[bool, str]:
+        if uses_bfloat16(region) and not self.supports_bfloat16:
+            return False, "bfloat16_unsupported"
         try:
             limits = self._device_limits()
         except UnsupportedKernel as exc:
@@ -161,6 +191,8 @@ class MetalBackend:
 
     def alloc_buffer(self, nbytes: int, dtype=None) -> Buffer:
         dtype = dtype or dtypes.float32
+        if dtype is dtypes.bfloat16 and not self.supports_bfloat16:
+            raise UnsupportedKernel("bfloat16_unsupported")
         if nbytes < 0:
             raise ValueError(f"cannot allocate {nbytes} bytes")
         if nbytes % dtype.itemsize:

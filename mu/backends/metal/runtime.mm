@@ -276,6 +276,9 @@ static PyObject *py_compile_pipeline(PyObject *, PyObject *args) {
             return nullptr;
         }
         MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
+        if (@available(macOS 14.0, *)) {
+            opts.languageVersion = MTLLanguageVersion3_1;
+        }
         NSError *error = nil;
         id<MTLLibrary> library = [dev newLibraryWithSource:ns_source options:opts error:&error];
         if (library == nil) {
