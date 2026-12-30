@@ -4,11 +4,11 @@
 and roots) so planning stays out of the executor core without a base class.
 """
 
-from mu.dim import is_contiguous, is_one, strides_for_shape
+from mu.dim import is_one, strides_for_shape
 from mu.region_groups import build_region
 from mu.region_ir import UnsupportedKernel
 from mu.stitch import FAMILY, Op
-from mu.storage import Handle, View
+from mu.storage import Handle, View, reshape_view_strides
 
 from .fingerprint import _fingerprint_group
 from .routing import GroupKeys, MatmulRoute, route_group
@@ -78,8 +78,9 @@ class Planner:
             return Handle(node=node, shape=node.shape, dtype=node.dtype, buffer=view)
         if node.op is Op.RESHAPE:
             new_shape = tuple(node.shape)
-            if is_contiguous(shape, strides):
-                view = View(base, new_shape, strides_for_shape(new_shape), offset)
+            view_strides = reshape_view_strides(shape, strides, new_shape)
+            if view_strides is not None:
+                view = View(base, new_shape, view_strides, offset)
             else:
                 view = View(
                     _PlannedBase(node.dtype), new_shape, strides_for_shape(new_shape), 0

@@ -22,6 +22,7 @@ from mu.region_ir import (
     For,
     Const,
     Elem,
+    Gather,
     Let,
     Load,
     Matmul,
@@ -378,6 +379,31 @@ def _lower_symbolic_region(region: Region) -> str:
                     f"{pad}{st.buffer.name}[{index_expr(st.index, axes)}] = "
                     f"({ctype})({val});"
                 )
+                continue
+            if isinstance(st, Gather):
+                for name in (st.out.name, st.table.name, st.indices.name):
+                    if name not in buffer_names:
+                        raise ValueError(f"gather buffer {name!r} is undeclared")
+                idx_var = fresh("gidx")
+                off_var = fresh("goff")
+                out_i = index_expr(st.out_index, axes)
+                idx_i = index_expr(st.indices_index, axes)
+                tab_i = index_expr(st.table_index, axes)
+                stride0 = dim_expr(st.table.strides[0])
+                ctype = buffer_c[st.out.name]
+                lines.append(f"{pad}{{")
+                lines.append(
+                    f"{pad}  int64_t {idx_var} = (int64_t)({st.indices.name}[{idx_i}]);"
+                )
+                lines.append(
+                    f"{pad}  int64_t {off_var} = ((int64_t)({tab_i})) + "
+                    f"{idx_var} * ((int64_t)({stride0}));"
+                )
+                lines.append(
+                    f"{pad}  {st.out.name}[{out_i}] = ({ctype})"
+                    f"({st.table.name}[{off_var}]);"
+                )
+                lines.append(f"{pad}}}")
                 continue
             if isinstance(st, Matmul):
                 for label, buf, needed in (
@@ -1155,6 +1181,28 @@ def _lower_region(region: Region, matmul_schedule: str) -> str:
                     f"{pad}{st.buffer.name}[{_index_expr(st.index, axes)}] = "
                     f"({c_type})({value});"
                 )
+            elif isinstance(st, Gather):
+                for name in (st.out.name, st.table.name, st.indices.name):
+                    if name not in buffer_names:
+                        raise ValueError(f"gather buffer {name!r} is undeclared")
+                out_i = _index_expr_map(st.out_index, axis_exprs)
+                idx_i = _index_expr_map(st.indices_index, axis_exprs)
+                tab_i = _index_expr_map(st.table_index, axis_exprs)
+                stride0 = st.table.strides[0]
+                out.append(f"{pad}{{")
+                out.append(
+                    f"{pad}  int64_t mu_gather_idx = (int64_t)"
+                    f"({st.indices.name}[{idx_i}]);"
+                )
+                out.append(
+                    f"{pad}  int64_t mu_gather_off = ((int64_t)({tab_i})) + "
+                    f"mu_gather_idx * (int64_t)({stride0});"
+                )
+                out.append(
+                    f"{pad}  {st.out.name}[{out_i}] = ({cast(st.out.dtype)})"
+                    f"({st.table.name}[mu_gather_off]);"
+                )
+                out.append(f"{pad}}}")
             elif isinstance(st, Matmul):
                 if matmul_schedule != "generic":
                     emit_matmul_tuned(st, out, pad, depth, axes, env)

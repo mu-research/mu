@@ -43,6 +43,16 @@ class WriteRoute:
         self.prologue = ()
 
 
+class GatherRoute:
+    """A standalone gather group: one GATHER node, no sub-groups."""
+
+    __slots__ = ("node", "prologue")
+
+    def __init__(self, node):
+        self.node = node
+        self.prologue = ()
+
+
 def route_group(compute):
     """Classify one scheduled group: MatmulRoute, ReductionRoute, WriteRoute, or None.
 
@@ -64,6 +74,12 @@ def route_group(compute):
         except UnsupportedKernel:
             return None
         return MatmulRoute(heavies[0], pro_a + pro_b)
+
+    gathers = [n for n in compute if FAMILY.get(n.op) == "gather"]
+    if gathers:
+        if len(gathers) != 1 or len(compute) != 1:
+            return None
+        return GatherRoute(gathers[0])
 
     writes = [n for n in compute if FAMILY.get(n.op) == "write"]
     if writes:
@@ -91,6 +107,8 @@ def terminal_route(route, compute, terminal, pos, pos_pro):
     """
     if route is None:
         return compute, "fused", ("compute", pos[terminal])
+    if isinstance(route, GatherRoute):
+        return compute, "gather", ("compute", pos[terminal])
     if isinstance(route, WriteRoute):
         return compute, "write", ("compute", pos[terminal])
     if isinstance(route, MatmulRoute):

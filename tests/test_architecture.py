@@ -50,7 +50,9 @@ LAYERS: dict[str, tuple[str, ...]] = {
         "dtype",
     ),
     "device": ("storage",),
+    "io": ("dtype", "storage"),
     "nn": ("tensor",),
+    "llm": ("nn", "io", "tensor"),
 }
 
 # Ratchet: remove an entry once the import is gone.

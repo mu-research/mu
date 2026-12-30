@@ -388,6 +388,10 @@ def _vjp(tensor, node, grad):
         (x,) = node.inputs
         dim, start = node.arg
         pairs = [(x, grad.narrow(dim, start, x.shape[dim]))]
+    elif node.op is Op.GATHER:
+        raise NotImplementedError(
+            "GATHER backward is deferred (SCATTER_ADD not implemented yet)"
+        )
     elif node.op in (Op.INPUT, Op.CONST):
         pairs = []
     else:

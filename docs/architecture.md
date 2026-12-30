@@ -48,13 +48,15 @@ executor         -> stitch, storage, region_ir, backends, scheduler, dim, dtype,
 device           -> storage
 tensor           -> dim, dtype, storage, stitch, scheduler, executor, backends,
                     region_match, regions, trace
+io               -> dtype, storage
 nn               -> tensor
+llm              -> nn, io, tensor
 ```
 
 Single-file layers stay flat (`dim.py`, `dtype.py`, `storage.py`, `stitch.py`,
 `scheduler.py`, `region_ir.py`, `region_groups.py`, `region_match.py`,
 `region_builders.py`, `regions.py`, `trace.py`). Multi-file layers are packages (`tensor/`,
-`executor/`, `nn/`, `backends/`, `device/`).
+`executor/`, `io/`, `nn/`, `llm/`, `backends/`, `device/`).
 
 ## The pieces
 
@@ -107,8 +109,15 @@ Single-file layers stay flat (`dim.py`, `dtype.py`, `storage.py`, `stitch.py`,
   and slot assignment (`slots.py`, `plan.py`), replay cache (`replay.py`),
   compile sessions (`session.py`), and backend-neutral persistent allocation
   (`alloc.py`). This is the correctness oracle.
-- **`mu/nn/`** — layers, losses, the optimizer, and the pluggable KV cache
-  (`kv_cache.py`) on top of `Tensor`.
+- **`mu/io/`** — zero-dependency safetensors reading: `safetensors.py` parses
+  headers/indexes over read-only `mmap` and converts `F32`/`F16`/`BF16` to CPU
+  `float32` `Buffer`s. Depends only on `dtype` and `storage`.
+- **`mu/nn/`** — layers, losses, the optimizer, the pluggable KV cache
+  (`kv_cache.py`), and dense decoder modules (`decoder.py`, `rope.py`) on top
+  of `Tensor` only.
+- **`mu/llm/`** — Hugging Face-facing layer: decoder config mapping/presets
+  (`config.py`) and the safetensors model loader (`hf_map.py`) built on `nn`,
+  `io`, and `Tensor`.
 
 ## Lazy values and views
 

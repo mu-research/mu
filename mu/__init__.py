@@ -6,6 +6,7 @@ from mu.tensor import (
     Tensor,
     enable_grad,
     inference_mode,
+    is_grad_enabled,
     no_grad,
 )
 from mu.trace import TraceContext, trace
@@ -17,6 +18,7 @@ __all__ = [
     "TraceContext",
     "enable_grad",
     "inference_mode",
+    "is_grad_enabled",
     "no_grad",
     "trace",
 ]

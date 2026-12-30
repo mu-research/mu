@@ -2,7 +2,13 @@
 
 from mu.tensor.compiled_decode import CompiledDecode
 from mu.tensor.compiled_step import CompiledStep
-from mu.tensor.core import Tensor, enable_grad, inference_mode, no_grad
+from mu.tensor.core import (
+    Tensor,
+    enable_grad,
+    inference_mode,
+    is_grad_enabled,
+    no_grad,
+)
 
 __all__ = [
     "CompiledDecode",
@@ -10,5 +16,6 @@ __all__ = [
     "Tensor",
     "enable_grad",
     "inference_mode",
+    "is_grad_enabled",
     "no_grad",
 ]

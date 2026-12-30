@@ -36,10 +36,12 @@ from mu.storage import (
     narrow_view,
     permute_view,
     reshape_view,
+    reshape_view_strides,
     resolve_narrow_bounds,
 )
 
 from .fingerprint import _fingerprint_group
+from .gather import validate_gathers
 from .program import Call, Program
 from .slots import assign_from_calls, group_terminals
 from .plan import Planner
@@ -127,6 +129,13 @@ class Executor:
 
     def _slice_write_nodes(self):
         return [node for node in self.stitch.topo_sort() if node.op is Op.SLICE_WRITE]
+
+    def _validate_gathers(self) -> None:
+        def resolve_buffer(node):
+            value = getattr(node, "value", None)
+            return value if isinstance(value, Buffer) else None
+
+        validate_gathers(self.stitch, self._sym_env, resolve_buffer)
 
     def _validate_slice_writes(self) -> None:
         backend_name = self._exec_backend_name()
@@ -270,6 +279,7 @@ class Executor:
         self.retained = {}
         keep = frozenset(keep)
         self._validate_slice_writes()
+        self._validate_gathers()
         values: dict = {}
         topo = self.stitch.topo_sort()
         remaining: dict = {}
@@ -372,6 +382,7 @@ class Executor:
             if resolved is not None:
                 self.backend = resolved
         self._validate_slice_writes()
+        self._validate_gathers()
         self._reset_stats()
         self.retained = {}
         keep = frozenset(keep)
@@ -849,6 +860,8 @@ class Executor:
             return self._execute_max(node, values)
         if node.op == Op.PAD:
             return self._execute_pad(node, values)
+        if node.op == Op.GATHER:
+            return self._execute_gather(node, values)
         if node.op == Op.SLICE_WRITE:
             return self._execute_slice_write(node, values)
         if node.op == Op.MATMUL:
@@ -928,6 +941,37 @@ class Executor:
         self.stats["allocs"] += 1
         self.stats["bytes_written"] += numel * node.dtype.itemsize
         self.stats["bytes_read"] += b.nbytes
+        return Handle(node=node, shape=node.shape, dtype=node.dtype, buffer=realized)
+
+    def _execute_gather(self, node, values):
+        table, indices = (values[i] for i in node.inputs)
+        tbase, tshape, tstrides, toff = self._array_parts(table)
+        ibase, ishape, istrides, ioff = self._array_parts(indices)
+        if tbase is None or ibase is None:
+            raise RuntimeError("gather needs tensor inputs")
+        out_shape = self._concrete(node.shape)
+        tdata = tbase.to_list()
+        idata = ibase.to_list()
+        a = len(ishape)
+        out = []
+        for pos in itertools.product(*[range(d) for d in out_shape]):
+            ipos = pos[:a]
+            tail = pos[a:]
+            iflat = ioff + sum(i * s for i, s in zip(ipos, istrides))
+            idx = idata[iflat]
+            tflat = (
+                toff
+                + idx * tstrides[0]
+                + sum(p * s for p, s in zip(tail, tstrides[1:]))
+            )
+            out.append(tdata[tflat])
+        realized = Buffer(out, node.dtype)
+        self.stats["launches"] += 1
+        self.stats["allocs"] += 1
+        self.stats["bytes_written"] += len(out) * node.dtype.itemsize
+        self.stats["bytes_read"] += len(out) * (
+            tbase.dtype.itemsize + ibase.dtype.itemsize
+        )
         return Handle(node=node, shape=node.shape, dtype=node.dtype, buffer=realized)
 
     def _execute_slice_write(self, node, values):
@@ -1167,26 +1211,29 @@ class Executor:
             )
         base, shape, strides, offset = self._unwrap_tensor(source)
         if node.op is Op.RESHAPE:
-            if self._backend != "interp" and not is_contiguous(
-                self._concrete(shape), self._concrete(strides)
-            ):
-                cc = self.backend.compile_region(
-                    copy_region(shape, strides, offset, base.dtype)
-                )
-                before = getattr(cc, "host_to_metal_copies", None)
-                copied = cc.run([base], sym_env=self._sym_env)
-                self._note_side_effects(cc, before)
-                if getattr(self.backend, "name", None) == "metal":
-                    self.metal_launches += 1
-                    self.stats["launches"] += 1
-                    self.stats["allocs"] += 1
-                    self.stats["bytes_written"] += copied.nbytes
-                    self.stats["bytes_read"] += base.nbytes
-                if self._capture_recorder is not None:
-                    self._capture_recorder.append(
-                        (cc, node, (source.node,), node.dtype, (base.dtype,))
+            if self._backend != "interp":
+                view_strides = reshape_view_strides(shape, strides, node.shape)
+                if view_strides is not None:
+                    out = View(base, node.shape, view_strides, offset)
+                    copied = None
+                else:
+                    cc = self.backend.compile_region(
+                        copy_region(shape, strides, offset, base.dtype)
                     )
-                out = View(copied, node.shape, strides_for_shape(node.shape), 0)
+                    before = getattr(cc, "host_to_metal_copies", None)
+                    copied = cc.run([base], sym_env=self._sym_env)
+                    self._note_side_effects(cc, before)
+                    if getattr(self.backend, "name", None) == "metal":
+                        self.metal_launches += 1
+                        self.stats["launches"] += 1
+                        self.stats["allocs"] += 1
+                        self.stats["bytes_written"] += copied.nbytes
+                        self.stats["bytes_read"] += base.nbytes
+                    if self._capture_recorder is not None:
+                        self._capture_recorder.append(
+                            (cc, node, (source.node,), node.dtype, (base.dtype,))
+                        )
+                    out = View(copied, node.shape, strides_for_shape(node.shape), 0)
             else:
                 out = reshape_view(base, shape, strides, offset, node.shape)
         elif node.op is Op.PERMUTE:

@@ -22,9 +22,11 @@ from mu.dim import (
     strides_for_shape,
     validate_env,
 )
-from mu.storage import Buffer
+from mu.storage import Buffer, reshape_view_strides
 from mu.stitch import Op
 from mu.trace import active_trace
+
+from .gather import collect_gather_specs, validate_gather_specs
 
 
 @dataclass(frozen=True)
@@ -51,6 +53,7 @@ class Program:
         "state_slots",
         "sym_params",
         "_last_env",
+        "_gather_specs",
     )
 
     def __init__(self, calls, plan, stitch, runner=None):
@@ -66,6 +69,7 @@ class Program:
             params.extend(getattr(call.artifact, "sym_params", ()))
         self.sym_params = free_vars(*params)
         self._last_env = None
+        self._gather_specs = collect_gather_specs(stitch, plan)
         self.key = (
             plan.key,
             tuple(
@@ -106,6 +110,7 @@ class Program:
                     f"state slot {slot} buffer backend {buf.backend!r} "
                     f"does not match execution backend {backend_name!r}"
                 )
+        validate_gather_specs(self._gather_specs, bindings, env)
         self.runner.replay(bindings, sym_env=env)
         self._last_env = env
         return self
@@ -157,6 +162,15 @@ class Program:
                 else:
                     raise ValueError(f"cannot expand dim {o} to {n}")
             out = (shape, tuple(out_strides), poff)
+        elif node.op is Op.RESHAPE:
+            (parent,) = node.inputs
+            pshape, pstrides, poff = self._layout(parent, env, cache)
+            shape = resolve_shape(tuple(node.shape), env)
+            view_strides = reshape_view_strides(pshape, pstrides, shape)
+            if view_strides is None:
+                out = (shape, cast(tuple[int, ...], strides_for_shape(shape)), 0)
+            else:
+                out = (shape, view_strides, poff)
         elif node.op is Op.STOP_GRAD:
             (parent,) = node.inputs
             out = self._layout(parent, env, cache)

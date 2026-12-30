@@ -14,6 +14,7 @@ from mu.region_ir import (
     Const,
     Elem,
     For,
+    Gather,
     Index,
     Let,
     Load,
@@ -224,6 +225,28 @@ class _Emitter:
                 f"{pad}{bname}[{idx}] = ({_msl_type(stmt.buffer.dtype)})({value});"
             )
             return
+        if isinstance(stmt, Gather):
+            out_name = _buffer_ident(self.buffer_map, stmt.out.name)
+            table_name = _buffer_ident(self.buffer_map, stmt.table.name)
+            idx_name = _buffer_ident(self.buffer_map, stmt.indices.name)
+            out_idx = _index_expr(stmt.out_index, axes, self.buffer_map)
+            tab_idx = _index_expr(stmt.table_index, axes, self.buffer_map)
+            idx_idx = _index_expr(stmt.indices_index, axes, self.buffer_map)
+            idx_var = self.fresh("gidx", "idx")
+            off_var = self.fresh("goff", "off")
+            stride0 = stmt.table.strides[0]
+            lines.append(f"{pad}{{")
+            lines.append(f"{pad}  long {idx_var} = (long)({idx_name}[{idx_idx}]);")
+            lines.append(
+                f"{pad}  long {off_var} = (long)({tab_idx}) + "
+                f"{idx_var} * (long)({stride0});"
+            )
+            lines.append(
+                f"{pad}  {out_name}[{out_idx}] = "
+                f"({_msl_type(stmt.out.dtype)})({table_name}[{off_var}]);"
+            )
+            lines.append(f"{pad}}}")
+            return
         if isinstance(stmt, Matmul):
             self.matmul_stmt(stmt, lines, pad, axes, refs)
             return
@@ -392,6 +415,31 @@ def _check_stmts(
                 if axis not in axes:
                     raise UnsupportedKernel(f"store axis {axis!r} is not in scope")
             _check_value(stmt.value, buffers, axes, local_refs)
+        elif isinstance(stmt, Gather):
+            for label, buf in (
+                ("out", stmt.out),
+                ("table", stmt.table),
+                ("indices", stmt.indices),
+            ):
+                if buf.name not in buffers:
+                    raise UnsupportedKernel(
+                        f"undeclared gather {label} buffer {buf.name!r}"
+                    )
+                if buf.space != "global":
+                    raise UnsupportedKernel("Metal gather buffers must be global")
+            if stmt.axis != 0:
+                raise UnsupportedKernel("Metal gather supports axis 0 only")
+            if not _is_f32(stmt.out.dtype) or not _is_f32(stmt.table.dtype):
+                raise UnsupportedKernel("Metal gather requires float32 out/table")
+            if (
+                getattr(stmt.indices.dtype, "kind", None) != "int"
+                or getattr(stmt.indices.dtype, "bits", None) != 32
+            ):
+                raise UnsupportedKernel("Metal gather requires int32 indices")
+            for index in (stmt.out_index, stmt.table_index, stmt.indices_index):
+                for axis, _stride in index.terms:
+                    if axis not in axes:
+                        raise UnsupportedKernel(f"gather axis {axis!r} is not in scope")
         elif isinstance(stmt, Matmul):
             if not _is_f32(stmt.acc_dtype):
                 raise UnsupportedKernel(
@@ -614,6 +662,45 @@ def _lower_symbolic_region(region: Region) -> MetalKernelSpec:
                 value = value_expr(stmt.value, axes, refs)
                 ctype = _msl_type(stmt.buffer.dtype)
                 lines.append(f"{pad}{ident}[{idx}] = ({ctype})({value});")
+                continue
+            if isinstance(stmt, Gather):
+                for label, buf in (
+                    ("out", stmt.out),
+                    ("table", stmt.table),
+                    ("indices", stmt.indices),
+                ):
+                    if buf.name not in buffer_ids and buf.name not in scratch_ids:
+                        raise UnsupportedKernel(
+                            f"gather {label} buffer {buf.name!r} is undeclared"
+                        )
+                out_ident = buffer_ids.get(
+                    stmt.out.name, scratch_ids.get(stmt.out.name)
+                )
+                table_ident = buffer_ids.get(
+                    stmt.table.name, scratch_ids.get(stmt.table.name)
+                )
+                indices_ident = buffer_ids.get(
+                    stmt.indices.name, scratch_ids.get(stmt.indices.name)
+                )
+                idx_var = fresh("gidx")
+                off_var = fresh("goff")
+                out_i = index_expr(stmt.out_index, axes)
+                tab_i = index_expr(stmt.table_index, axes)
+                idx_i = index_expr(stmt.indices_index, axes)
+                stride0 = dim_expr(stmt.table.strides[0])
+                lines.append(f"{pad}{{")
+                lines.append(
+                    f"{pad}  long {idx_var} = (long)({indices_ident}[{idx_i}]);"
+                )
+                lines.append(
+                    f"{pad}  long {off_var} = (long)({tab_i}) + "
+                    f"{idx_var} * (long)({stride0});"
+                )
+                lines.append(
+                    f"{pad}  {out_ident}[{out_i}] = "
+                    f"({_msl_type(stmt.out.dtype)})({table_ident}[{off_var}]);"
+                )
+                lines.append(f"{pad}}}")
                 continue
             if isinstance(stmt, Matmul):
                 for label, buf, needed in (
