@@ -30,13 +30,20 @@ __all__ = [
 ]
 
 MAX_HEADER_BYTES = 100 * 1024 * 1024
-_ITEMSIZE = {"F32": 4, "F16": 2, "BF16": 2}
+_ITEMSIZE = {"F32": 4, "F16": 2, "BF16": 2, "U32": 4}
 _STORED_DTYPES = {
     "F32": dtypes.float32,
     "F16": dtypes.float16,
     "BF16": dtypes.bfloat16,
+    "U32": dtypes.uint32,
 }
-_TARGET_DTYPES = (dtypes.float32, dtypes.float16, dtypes.bfloat16)
+_TARGET_DTYPES = (
+    dtypes.float32,
+    dtypes.float16,
+    dtypes.bfloat16,
+    dtypes.uint32,
+)
+_UNSET = object()
 _ENTRY_FIELDS = frozenset(("dtype", "shape", "data_offsets"))
 
 
@@ -238,8 +245,15 @@ def _validate_conversion(stored_dtype: str, target_dtype: DType | None) -> DType
     if stored_dtype not in _STORED_DTYPES:
         raise ValueError(f"unsupported safetensors dtype {stored_dtype!r}")
     _validate_target_dtype(target_dtype)
+    stored = _STORED_DTYPES[stored_dtype]
     if target_dtype is None:
-        return _STORED_DTYPES[stored_dtype]
+        return stored
+    if stored_dtype == "U32":
+        if target_dtype is not dtypes.uint32:
+            raise ValueError(f"cannot convert safetensors U32 to {target_dtype}")
+        return target_dtype
+    if target_dtype is dtypes.uint32:
+        raise ValueError(f"cannot convert safetensors {stored_dtype} to {target_dtype}")
     return target_dtype
 
 
@@ -407,16 +421,23 @@ class SafeTensorsReader:
         self._ensure_open()
         return dict(self._headers)
 
-    def read_tensor(self, name: str) -> Buffer:
+    def read_tensor(
+        self,
+        name: str,
+        *,
+        target_dtype: DType | None = _UNSET,  # type: ignore[assignment]
+    ) -> Buffer:
         """Read one tensor as a CPU Buffer in `target_dtype` (copy; valid after close)."""
         self._ensure_open()
         if name not in self._headers:
             raise KeyError(name)
         meta = self._headers[name]
+        effective = self._target_dtype if target_dtype is _UNSET else target_dtype
+        _validate_target_dtype(effective)
         start = self._data_start + meta.data_offsets[0]
         end = self._data_start + meta.data_offsets[1]
         assert self._mm is not None
-        return _convert_tensor(bytes(self._mm[start:end]), meta, self._target_dtype)
+        return _convert_tensor(bytes(self._mm[start:end]), meta, effective)
 
     def iter_tensors(self) -> Iterator[tuple[str, TensorMeta, Buffer]]:
         """Yield `(name, meta, buffer)` in header order, one at a time."""
