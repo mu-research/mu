@@ -59,6 +59,7 @@ class CompiledMetalRegion:
         first = self._outputs[0]
         self.out_shape = first.shape
         self.out_dtype = first.dtype
+        self.qmatmul = region.name == "qmatmul"
         self.host_to_metal_copies = 0
         self.staging_copies = 0
         matmul_k, has_reduce = _region_stats_info(region.body)

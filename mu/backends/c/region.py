@@ -14,6 +14,7 @@ import hashlib
 import math
 import os
 import sys
+from collections.abc import Callable
 from dataclasses import fields, is_dataclass
 from typing import Any
 
@@ -27,6 +28,7 @@ from mu.region_ir import (
     Let,
     Load,
     Matmul,
+    QMatmul,
     MM_ACCUM,
     MM_COL_AXIS,
     MM_K_AXIS,
@@ -40,7 +42,14 @@ from mu.region_ir import (
 )
 from mu.stitch import Op
 
-from .render import _MINIMUM, _arith_type, _c_type, _half_suffix, _is_half
+from .render import (
+    _MINIMUM,
+    _arith_type,
+    _c_type,
+    _half_suffix,
+    _is_half,
+    _is_uint8,
+)
 
 _INFIX = {
     Op.ADD: "+",
@@ -72,8 +81,12 @@ def _c_cast(dtype: Any) -> str:
 _RAW_COPY_REGIONS = ("copy", "gather", "write")
 
 
-def _scan_half(value: Any, seen: set[int] | None = None) -> bool:
-    if _is_half(value):
+def _scan_dtype(
+    value: Any,
+    predicate: Callable[[Any], bool],
+    seen: set[int] | None = None,
+) -> bool:
+    if predicate(value):
         return True
     if value is None or isinstance(value, (str, bytes, int, float, bool)):
         return False
@@ -84,27 +97,54 @@ def _scan_half(value: Any, seen: set[int] | None = None) -> bool:
         return False
     seen.add(ident)
     dtype = getattr(value, "dtype", None)
-    if dtype is not None and _is_half(dtype):
+    if dtype is not None and predicate(dtype):
         return True
     if is_dataclass(value):
         for field in fields(value):
             if field.name == "sym_params":
                 continue
-            if _scan_half(getattr(value, field.name), seen):
+            if _scan_dtype(getattr(value, field.name), predicate, seen):
                 return True
         return False
     if isinstance(value, (tuple, list)):
-        return any(_scan_half(item, seen) for item in value)
+        return any(_scan_dtype(item, predicate, seen) for item in value)
     return False
 
 
 def _uses_half(region: Region) -> bool:
-    return _scan_half(region)
+    return _scan_dtype(region, _is_half)
+
+
+def _uses_uint8(region: Region) -> bool:
+    return _scan_dtype(region, _is_uint8)
 
 
 def _helper_lines(region: Region) -> list[str]:
-    if not _uses_half(region):
+    has_half = _uses_half(region)
+    has_uint8 = _uses_uint8(region)
+    if not has_half and not has_uint8:
         return []
+    lines: list[str] = []
+    if has_half:
+        lines.extend(_half_helper_lines())
+    if has_uint8:
+        lines.extend(
+            [
+                "#ifndef MU_UINT8_CONVERSION_HELPERS",
+                "#define MU_UINT8_CONVERSION_HELPERS",
+                "static inline uint8_t mu_f32_to_u8(float v) {",
+                "  if (isnan(v) || v <= 0.0f) return (uint8_t)0;",
+                "  if (v >= 255.0f) return (uint8_t)255;",
+                "  return (uint8_t)rintf(v);",
+                "}",
+                "#endif",
+                "",
+            ]
+        )
+    return lines
+
+
+def _half_helper_lines() -> list[str]:
     return [
         "#ifndef MU_HALF_CONVERSION_HELPERS",
         "#define MU_HALF_CONVERSION_HELPERS",
@@ -202,7 +242,21 @@ def _store_half_expr(dtype: Any, value: str) -> str:
     return f"mu_f32_to_{_half_suffix(dtype)}((float)({value}))"
 
 
+def _load_float_expr(name: str, index: str, dtype: Any) -> str:
+    if _is_half(dtype):
+        return _load_half_expr(name, index, dtype)
+    return f"({name}[{index}])"
+
+
+def _store_float_expr(dtype: Any, value: str) -> str:
+    if _is_half(dtype):
+        return _store_half_expr(dtype, value)
+    return f"({_arith_type(dtype)})({value})"
+
+
 def _cast_expr(dtype: Any, arg: str) -> str:
+    if _is_uint8(dtype):
+        return f"mu_f32_to_u8((float)({arg}))"
     if _is_half(dtype):
         suffix = _half_suffix(dtype)
         return f"mu_{suffix}_to_f32(mu_f32_to_{suffix}((float)({arg})))"
@@ -564,6 +618,91 @@ def _lower_symbolic_region(region: Region) -> str:
                         f"{pad}  {st.out.name}[{out_i}] = ({ctype})"
                         f"({st.table.name}[{off_var}]);"
                     )
+                lines.append(f"{pad}}}")
+                continue
+            if isinstance(st, QMatmul):
+                for label, buf in (
+                    ("out", st.out),
+                    ("x", st.x),
+                    ("weight_q", st.weight_q),
+                    ("scales", st.scales),
+                    ("biases", st.biases),
+                ):
+                    if buf.name not in buffer_names:
+                        raise ValueError(
+                            f"qmatmul {label} buffer {buf.name!r} is undeclared"
+                        )
+                if st.bits != 4 or st.group_size not in (32, 64, 128):
+                    raise UnsupportedKernel("unsupported C qmatmul metadata")
+                m_expr = dim_expr(st.m)
+                n_expr = str(st.n)
+                k_val = st.k
+                words = k_val // 8
+                group = st.group_size
+                x_base_expr = index_expr(st.x_index, axes)
+                out_base_expr = index_expr(st.out_index, axes)
+                x_stride_m = dim_expr(st.x_stride_m)
+                x_offset = dim_expr(st.x_offset)
+                out_stride_m = dim_expr(st.out_stride_m)
+                x_base_parts = [
+                    part for part in (x_base_expr, x_offset) if part not in ("0", "0.0")
+                ]
+                out_base_parts = [
+                    part for part in (out_base_expr,) if part not in ("0", "0.0")
+                ]
+                lines.append(f"{pad}{{")
+                lines.append(
+                    f"{pad}  for (int64_t mu_qm_i = 0; mu_qm_i < ({m_expr}); ++mu_qm_i) {{"
+                )
+                lines.append(
+                    f"{pad}    for (int64_t mu_qm_j = 0; mu_qm_j < ({n_expr}); ++mu_qm_j) {{"
+                )
+                lines.append(f"{pad}      float mu_qm_acc = 0.0f;")
+                lines.append(
+                    f"{pad}      for (int64_t mu_qm_kw = 0; mu_qm_kw < {words}; ++mu_qm_kw) {{"
+                )
+                lines.append(
+                    f"{pad}        uint32_t mu_qm_word = {st.weight_q.name}[mu_qm_j * {words} + mu_qm_kw];"
+                )
+                lines.append(
+                    f"{pad}        int64_t mu_qm_g = (mu_qm_kw * 8) / {group};"
+                )
+                s_load = _load_float_expr(
+                    st.scales.name,
+                    f"mu_qm_j * {k_val // group} + mu_qm_g",
+                    st.scales.dtype,
+                )
+                b_load = _load_float_expr(
+                    st.biases.name,
+                    f"mu_qm_j * {k_val // group} + mu_qm_g",
+                    st.biases.dtype,
+                )
+                lines.append(f"{pad}        float mu_qm_s = {s_load};")
+                lines.append(f"{pad}        float mu_qm_b = {b_load};")
+                for nibble in range(8):
+                    k_expr = f"(mu_qm_kw * 8 + {nibble})"
+                    x_idx_parts = x_base_parts + [
+                        f"mu_qm_i * ({x_stride_m})",
+                        f"{k_expr} * ({st.x_stride_k})",
+                    ]
+                    x_idx = " + ".join(x_idx_parts) if x_idx_parts else "0"
+                    x_load = _load_float_expr(st.x.name, x_idx, st.x.dtype)
+                    lines.append(
+                        f"{pad}        mu_qm_acc += {x_load} * "
+                        f"((float)((mu_qm_word >> {4 * nibble}) & 0xFu) * mu_qm_s + mu_qm_b);"
+                    )
+                lines.append(f"{pad}      }}")
+                out_idx_parts = out_base_parts + [
+                    "mu_qm_i * (" + out_stride_m + ")",
+                    f"mu_qm_j * ({st.out_stride_n})",
+                ]
+                out_idx = " + ".join(out_idx_parts) if out_idx_parts else "0"
+                lines.append(
+                    f"{pad}      {st.out.name}[{out_idx}] = "
+                    f"{_store_float_expr(st.out.dtype, 'mu_qm_acc')};"
+                )
+                lines.append(f"{pad}    }}")
+                lines.append(f"{pad}  }}")
                 lines.append(f"{pad}}}")
                 continue
             if isinstance(st, Matmul):
@@ -1474,6 +1613,90 @@ def _lower_region(region: Region, matmul_schedule: str) -> str:
                         f"{pad}  {st.out.name}[{out_i}] = ({cast(st.out.dtype)})"
                         f"({st.table.name}[mu_gather_off]);"
                     )
+                out.append(f"{pad}}}")
+            elif isinstance(st, QMatmul):
+                for label, buf in (
+                    ("out", st.out),
+                    ("x", st.x),
+                    ("weight_q", st.weight_q),
+                    ("scales", st.scales),
+                    ("biases", st.biases),
+                ):
+                    if buf.name not in buffer_names:
+                        raise ValueError(
+                            f"qmatmul {label} buffer {buf.name!r} is undeclared"
+                        )
+                if st.bits != 4 or st.group_size not in (32, 64, 128):
+                    raise UnsupportedKernel("unsupported C qmatmul metadata")
+                m_val = _as_int(st.m)
+                n_val = st.n
+                k_val = st.k
+                words = k_val // 8
+                group = st.group_size
+                x_base_expr = _index_expr(st.x_index, axes)
+                out_base_expr = _index_expr(st.out_index, axes)
+                x_stride_m = _as_int(st.x_stride_m)
+                x_offset = _as_int(st.x_offset)
+                out_stride_m = _as_int(st.out_stride_m)
+                x_base_parts = [
+                    part
+                    for part in (x_base_expr, str(x_offset))
+                    if part not in ("0", "0.0")
+                ]
+                out_base_parts = [
+                    part for part in (out_base_expr,) if part not in ("0", "0.0")
+                ]
+                out.append(f"{pad}{{")
+                out.append(
+                    f"{pad}  for (int64_t mu_qm_i = 0; mu_qm_i < {m_val}; ++mu_qm_i) {{"
+                )
+                out.append(
+                    f"{pad}    for (int64_t mu_qm_j = 0; mu_qm_j < {n_val}; ++mu_qm_j) {{"
+                )
+                out.append(f"{pad}      float mu_qm_acc = 0.0f;")
+                out.append(
+                    f"{pad}      for (int64_t mu_qm_kw = 0; mu_qm_kw < {words}; ++mu_qm_kw) {{"
+                )
+                out.append(
+                    f"{pad}        uint32_t mu_qm_word = {st.weight_q.name}[mu_qm_j * {words} + mu_qm_kw];"
+                )
+                out.append(f"{pad}        int64_t mu_qm_g = (mu_qm_kw * 8) / {group};")
+                s_load = _load_float_expr(
+                    st.scales.name,
+                    f"mu_qm_j * {k_val // group} + mu_qm_g",
+                    st.scales.dtype,
+                )
+                b_load = _load_float_expr(
+                    st.biases.name,
+                    f"mu_qm_j * {k_val // group} + mu_qm_g",
+                    st.biases.dtype,
+                )
+                out.append(f"{pad}        float mu_qm_s = {s_load};")
+                out.append(f"{pad}        float mu_qm_b = {b_load};")
+                for nibble in range(8):
+                    k_expr = f"(mu_qm_kw * 8 + {nibble})"
+                    x_idx_parts = x_base_parts + [
+                        f"mu_qm_i * ({x_stride_m})",
+                        f"{k_expr} * ({st.x_stride_k})",
+                    ]
+                    x_idx = " + ".join(x_idx_parts) if x_idx_parts else "0"
+                    x_load = _load_float_expr(st.x.name, x_idx, st.x.dtype)
+                    out.append(
+                        f"{pad}        mu_qm_acc += {x_load} * "
+                        f"((float)((mu_qm_word >> {4 * nibble}) & 0xFu) * mu_qm_s + mu_qm_b);"
+                    )
+                out.append(f"{pad}      }}")
+                out_idx_parts = out_base_parts + [
+                    f"mu_qm_i * ({out_stride_m})",
+                    f"mu_qm_j * ({st.out_stride_n})",
+                ]
+                out_idx = " + ".join(out_idx_parts) if out_idx_parts else "0"
+                out.append(
+                    f"{pad}      {st.out.name}[{out_idx}] = "
+                    f"{_store_float_expr(st.out.dtype, 'mu_qm_acc')};"
+                )
+                out.append(f"{pad}    }}")
+                out.append(f"{pad}  }}")
                 out.append(f"{pad}}}")
             elif isinstance(st, Matmul):
                 if matmul_schedule != "generic":

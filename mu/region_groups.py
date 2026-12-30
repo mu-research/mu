@@ -12,7 +12,7 @@ from __future__ import annotations
 import os
 from typing import Any
 
-from mu.dim import Dim, max_value, min_value
+from mu.dim import Dim, is_contiguous, max_value, min_value
 from mu.dtype import dtypes
 from mu.region_ir import (
     Axis,
@@ -30,6 +30,7 @@ from mu.region_ir import (
     MM_K_AXIS,
     MM_ROW_AXIS,
     Reduce,
+    QMatmul,
     Ref,
     Region,
     Store,
@@ -54,6 +55,8 @@ _DTYPE_BY_KIND_BITS = {
     ("int", 16): dtypes.int16,
     ("int", 32): dtypes.int32,
     ("int", 64): dtypes.int64,
+    ("uint", 8): dtypes.uint8,
+    ("uint", 32): dtypes.uint32,
     ("float", 16): dtypes.float16,
     ("float", 32): dtypes.float32,
     ("float", 64): dtypes.float64,
@@ -868,6 +871,129 @@ def _build_matmul_region(nodes, terminal, resolve_input) -> Region:
     )
 
 
+def _build_qmatmul_region(nodes, terminal, resolve_input) -> Region:
+    if len(nodes) != 1 or nodes[0].op is not Op.QMATMUL:
+        raise UnsupportedKernel("qmatmul groups hold exactly one QMATMUL node")
+    node = nodes[0]
+    if terminal is not node:
+        raise UnsupportedKernel("qmatmul terminal must be the QMATMUL node")
+    if len(node.inputs) != 4:
+        raise UnsupportedKernel("QMATMUL needs x, weight_q, scales, biases inputs")
+    if not isinstance(node.arg, tuple) or len(node.arg) != 2:
+        raise UnsupportedKernel("QMATMUL needs arg=(bits, group_size)")
+    bits, group_size = node.arg
+    if bits != 4 or group_size not in (32, 64, 128):
+        raise UnsupportedKernel(f"unsupported QMATMUL metadata ({bits}, {group_size})")
+    x_node, w_node, s_node, b_node = node.inputs
+    bound = bound_input_nodes([node])
+    resolved_cache: dict = {}
+
+    def resolve(n):
+        r = resolved_cache.get(n)
+        if r is None:
+            r = resolve_input(n)
+            resolved_cache[n] = r
+        return r
+
+    inputs, index_of = _resolve_inputs(bound, resolve, "qmatmul")
+    for label, n in (
+        ("x", x_node),
+        ("weight_q", w_node),
+        ("scales", s_node),
+        ("biases", b_node),
+    ):
+        if n not in index_of:
+            raise UnsupportedKernel(f"qmatmul {label} must be a buffer")
+    x_buf = inputs[index_of[x_node]]
+    w_buf = inputs[index_of[w_node]]
+    s_buf = inputs[index_of[s_node]]
+    b_buf = inputs[index_of[b_node]]
+    if w_buf.dtype.kind != "uint" or w_buf.dtype.bits != 32:
+        raise UnsupportedKernel("qmatmul weight_q must be uint32")
+    if not _same_dtype(s_buf.dtype, x_buf.dtype) or not _same_dtype(
+        b_buf.dtype, x_buf.dtype
+    ):
+        raise UnsupportedKernel("qmatmul scales/biases must match x dtype")
+    x_shape = _shape_tuple(x_buf.shape)
+    w_shape = _shape_tuple(w_buf.shape)
+    if len(x_shape) < 2 or len(w_shape) != 2:
+        raise UnsupportedKernel("qmatmul needs rank>=2 x and 2-D weight_q")
+    k = x_shape[-1]
+    n = w_shape[0]
+    if (
+        isinstance(k, bool)
+        or not isinstance(k, int)
+        or k <= 0
+        or isinstance(n, bool)
+        or not isinstance(n, int)
+        or n <= 0
+    ):
+        raise UnsupportedKernel("qmatmul needs concrete positive K and N")
+    if w_shape != (n, k // 8):
+        raise ValueError(f"qmatmul weight_q shape {w_shape} != {(n, k // 8)}")
+    group_shape = (n, k // group_size)
+    if (
+        _shape_tuple(s_buf.shape) != group_shape
+        or _shape_tuple(b_buf.shape) != group_shape
+    ):
+        raise ValueError(f"qmatmul scales/biases shapes must be {group_shape}")
+    for label, buf, shape in (
+        ("weight_q", w_buf, w_shape),
+        ("scales", s_buf, group_shape),
+        ("biases", b_buf, group_shape),
+    ):
+        if buf.offset != 0 or tuple(buf.strides) != _contiguous_strides(shape):
+            raise UnsupportedKernel(f"qmatmul {label} must be contiguous row-major")
+
+    if len(x_shape) > 2:
+        if not is_contiguous(x_shape, x_buf.strides):
+            raise UnsupportedKernel(
+                "qmatmul non-contiguous rank > 2 x must be materialized"
+            )
+        x_stride_m: Dim = k
+        x_stride_k = 1
+    else:
+        x_stride_m = x_buf.strides[0]
+        x_stride_k = x_buf.strides[1]
+        if isinstance(x_stride_k, bool) or not isinstance(x_stride_k, int):
+            raise UnsupportedKernel("qmatmul 2-D x column stride must be concrete int")
+    m: Dim = 1
+    for dim in x_shape[:-1]:
+        m = m * dim
+    out_shape = tuple(x_shape[:-1]) + (n,)
+    out = _fast_out_buffer("out", out_shape, node.dtype)
+    if any(isinstance(d, int) and d == 0 for d in out_shape):
+        return Region("qmatmul", buffers=(out, *inputs), body=())
+    x_flat = _make_buffer(
+        x_buf.name,
+        (m, k),
+        (x_stride_m, x_stride_k),
+        x_buf.dtype,
+    )
+    out_flat = _make_buffer(out.name, (m, n), (n, 1), out.dtype)
+    stage = QMatmul(
+        out=out_flat,
+        x=x_flat,
+        weight_q=w_buf,
+        scales=s_buf,
+        biases=b_buf,
+        out_index=Index(),
+        x_index=Index(),
+        m=m,
+        n=n,
+        k=k,
+        bits=bits,
+        group_size=group_size,
+        acc_dtype=dtypes.float32,
+        x_offset=x_buf.offset,
+        x_stride_m=x_stride_m,
+        x_stride_k=x_stride_k,
+        out_stride_m=n,
+        out_stride_n=1,
+    )
+    return Region("qmatmul", buffers=(out, *inputs), body=(stage,))
+
+
 def _build_gather_region(node, terminal, resolve_input, nodes=None) -> Region:
     if node.op is not Op.GATHER:
         raise UnsupportedKernel("gather group needs a GATHER node")
@@ -1166,6 +1292,8 @@ def build_region(
         if len(nodes) != 1 or nodes[0].op is not Op.GATHER:
             raise UnsupportedKernel("gather groups hold exactly one GATHER node")
         return _build_gather_region(nodes[0], terminal, resolve_input, nodes=nodes)
+    if any(FAMILY.get(node.op) == "qmatmul" for node in nodes):
+        return _build_qmatmul_region(nodes, terminal, resolve_input)
     if any(FAMILY.get(node.op) == "heavy" for node in nodes):
         return _build_matmul_region(nodes, terminal, resolve_input)
     if any(FAMILY.get(node.op) == "reduction" for node in nodes):

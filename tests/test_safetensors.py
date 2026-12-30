@@ -28,7 +28,7 @@ from mu.io import (
     read_safetensors_index,
 )
 from mu.llm import hf_map, load_hf_decoder
-from mu.nn import DecoderConfig, DecoderLM
+from mu.nn import DecoderConfig, DecoderLM, QuantizedLinear
 from mu.device.metal import has_metal
 from mu.storage import Buffer
 
@@ -45,7 +45,7 @@ def _make_file(path, entries, metadata=None):
     if metadata is not None:
         header["__metadata__"] = metadata
     for name, (dtype, shape, raw) in entries.items():
-        itemsize = 4 if dtype == "F32" else 2
+        itemsize = 4 if dtype in ("F32", "U32") else 2
         pad = (-len(data)) % itemsize
         if pad:
             data.extend(b"\x00" * pad)
@@ -868,3 +868,356 @@ def test_load_hf_decoder_pass1_model_dtype_and_byteorder_guard(tmp_path, monkeyp
         load_hf_decoder(target, path)
     for name, param in target.state_dict().items():
         assert bytes(param.buffer.data) == snapshot[name], name
+
+
+def test_safetensors_u32_wire_roundtrip_and_per_call_target_dtype(tmp_path):
+    values = [0, 1, 127, 255, 65535, 70000, 0x7FFFFFFF, 0xFFFFFFFF]
+    raw = struct.pack("<8I", *values)
+    path = tmp_path / "u32.safetensors"
+    _make_file(
+        path,
+        {
+            "u32": ("U32", (2, 4), raw),
+            "f32": ("F32", (2,), _f32([1.5, -2.25])),
+        },
+    )
+    _meta, headers = read_safetensors_header(path)
+    meta = headers["u32"]
+    assert meta.dtype == "U32"
+    assert meta.itemsize == 4
+    assert meta.numel == 8
+    assert meta.nbytes == len(raw)
+
+    with SafeTensorsReader(path, target_dtype=None) as reader:
+        native = reader.read_tensor("u32")
+        assert native.dtype is dtypes.uint32
+        assert bytes(native.data) == raw
+        assert native.to_list() == values
+        explicit = reader.read_tensor("u32", target_dtype=dtypes.uint32)
+        assert explicit.dtype is dtypes.uint32
+        assert bytes(explicit.data) == raw
+        f32 = reader.read_tensor("f32")
+        assert f32.dtype is dtypes.float32
+        assert f32.to_list() == pytest.approx([1.5, -2.25])
+        with pytest.raises(ValueError, match="U32"):
+            reader.read_tensor("u32", target_dtype=dtypes.float32)
+        with pytest.raises(ValueError, match="U32"):
+            reader.read_tensor("u32", target_dtype=dtypes.float16)
+        with pytest.raises(ValueError, match="uint32"):
+            reader.read_tensor("f32", target_dtype=dtypes.uint32)
+        with pytest.raises(ValueError, match="target_dtype"):
+            reader.read_tensor("u32", target_dtype=dtypes.int32)
+
+    with SafeTensorsReader(path) as reader:
+        with pytest.raises(ValueError, match="U32"):
+            reader.read_tensor("u32")
+        override = reader.read_tensor("u32", target_dtype=dtypes.uint32)
+        assert override.dtype is dtypes.uint32
+        assert bytes(override.data) == raw
+        no_target = reader.read_tensor("u32", target_dtype=None)
+        assert no_target.dtype is dtypes.uint32
+        assert bytes(no_target.data) == raw
+
+    with SafeTensorsReader(path, target_dtype=dtypes.uint32) as reader:
+        assert bytes(reader.read_tensor("u32").data) == raw
+        with pytest.raises(ValueError, match="uint32"):
+            reader.read_tensor("f32")
+
+    native_all = load_safetensors(path, target_dtype=None)
+    assert native_all["u32"].dtype is dtypes.uint32
+    assert bytes(native_all["u32"].data) == raw
+    assert native_all["f32"].dtype is dtypes.float32
+    with pytest.raises(ValueError, match="U32"):
+        load_safetensors(path)
+    only = tmp_path / "u32_only.safetensors"
+    _make_file(only, {"u32": ("U32", (8,), raw)})
+    loaded = load_safetensors(only, target_dtype=dtypes.uint32)["u32"]
+    assert loaded.dtype is dtypes.uint32 and bytes(loaded.data) == raw
+
+
+_QUANT_CFG_ARGS = dict(
+    vocab_size=64,
+    d_model=128,
+    num_layers=1,
+    num_heads=2,
+    num_kv_heads=2,
+    head_dim=64,
+    d_ff=128,
+    max_seq_len=32,
+    norm_eps=1e-5,
+    rope_theta=10000.0,
+    attention_bias=False,
+    mlp_bias=False,
+    tie_word_embeddings=True,
+    qk_norm=False,
+)
+_QUANT_PROJECTIONS = (
+    ("self_attn", "q_proj"),
+    ("self_attn", "k_proj"),
+    ("self_attn", "v_proj"),
+    ("self_attn", "o_proj"),
+    ("mlp", "gate_proj"),
+    ("mlp", "up_proj"),
+    ("mlp", "down_proj"),
+)
+
+
+def _quant_cfg():
+    return DecoderConfig(**_QUANT_CFG_ARGS)
+
+
+def _flatten_nested(values):
+    out = []
+    for value in values:
+        if isinstance(value, list):
+            out.extend(_flatten_nested(value))
+        else:
+            out.append(value)
+    return out
+
+
+def _bf16_raw(values):
+    return struct.pack(
+        f"<{len(values)}H", *[f32_to_bf16_bits(float(v)) for v in values]
+    )
+
+
+def _u32_raw(values):
+    return struct.pack(f"<{len(values)}I", *[int(v) for v in values])
+
+
+def _quant_reference_model(source, dtype):
+    cfg = source.config
+    model = DecoderLM(cfg, backend="c", dtype=dtype, quant_group_size=64)
+    model.embed_tokens.weight.copy_(source.embed_tokens.weight)
+    model.norm.weight.copy_(source.norm.weight)
+    for bq, bs in zip(model.layers, source.layers):
+        bq.input_layernorm.weight.copy_(bs.input_layernorm.weight)
+        bq.post_attention_layernorm.weight.copy_(bs.post_attention_layernorm.weight)
+        for owner, name in _QUANT_PROJECTIONS:
+            linear = getattr(getattr(bs, owner), name)
+            quantized = QuantizedLinear.from_linear(linear, group_size=64)
+            target = getattr(getattr(bq, owner), name)
+            target.weight.copy_(quantized.weight)
+            target.scales.copy_(quantized.scales)
+            target.biases.copy_(quantized.biases)
+    return model
+
+
+def _mlx_entries(model):
+    entries = {}
+    for canonical, param in model.state_dict().items():
+        hf_name, transpose = _hf_key(canonical)
+        if param.dtype is dtypes.uint32:
+            transpose = False
+        values = _flatten_nested(param.tolist())
+        shape = tuple(param.shape)
+        if transpose:
+            arr = (
+                np.asarray(values, dtype=np.float32)
+                .reshape(shape)
+                .T.reshape(-1)
+                .tolist()
+            )
+            shape = (shape[1], shape[0])
+        else:
+            arr = values
+        if param.dtype is dtypes.uint32:
+            entries[hf_name] = ("U32", shape, _u32_raw(arr))
+        elif param.dtype is dtypes.bfloat16:
+            entries[hf_name] = ("BF16", shape, _bf16_raw(arr))
+        elif param.dtype is dtypes.float16:
+            entries[hf_name] = (
+                "F16",
+                shape,
+                struct.pack(f"<{len(arr)}H", *[f32_to_f16_bits(float(v)) for v in arr]),
+            )
+        else:
+            entries[hf_name] = ("F32", shape, _f32(arr))
+    return entries
+
+
+def _snapshot_bytes(model):
+    return {
+        name: bytes(param.buffer.data) for name, param in model.state_dict().items()
+    }
+
+
+def _assert_snapshot(model, snapshot):
+    for name, param in model.state_dict().items():
+        assert bytes(param.buffer.data) == snapshot[name], name
+
+
+def _model_logits(model, backend):
+    ids = Tensor([[3, 7, 11]], dtype=dtypes.int32)
+    with inference_mode():
+        out = model(ids)
+        out.realize(backend=backend)
+    return np.asarray(out.buffer.to_list(), dtype=np.float64).reshape(1, 3, 64)
+
+
+@pytest.mark.parametrize("backend", ["c", "metal"])
+def test_load_hf_decoder_mode_a_mlx_quantized(tmp_path, backend):
+    if backend == "metal":
+        if not METAL:
+            pytest.skip("Metal device/runtime unavailable")
+        from mu.backends.metal import MetalBackend
+
+        if not MetalBackend().supports_bfloat16:
+            pytest.skip("Metal bfloat16 unsupported on this host")
+    cfg = _quant_cfg()
+    random.seed(41)
+    source = DecoderLM(cfg, backend="c", dtype=dtypes.bfloat16)
+    reference = _quant_reference_model(source, dtypes.bfloat16)
+    path = tmp_path / "mode_a.safetensors"
+    _make_file(path, _mlx_entries(reference))
+    target = DecoderLM(cfg, backend=backend, dtype=dtypes.bfloat16, quant_group_size=64)
+    assert load_hf_decoder(target, path) is target
+    ref_state = reference.state_dict()
+    for name, param in target.state_dict().items():
+        ref = ref_state[name]
+        assert param.buffer.dtype is ref.buffer.dtype, name
+        assert param.buffer.backend == backend, name
+        assert bytes(param.buffer.data) == bytes(ref.buffer.data), name
+    got = _model_logits(target, backend)
+    expected = _model_logits(reference, "c")
+    assert np.allclose(got, expected, rtol=5e-2, atol=5e-2)
+
+
+@pytest.mark.parametrize("backend", ["c", "metal"])
+def test_load_hf_decoder_mode_b_quantizes_on_load(tmp_path, backend):
+    if backend == "metal":
+        if not METAL:
+            pytest.skip("Metal device/runtime unavailable")
+        from mu.backends.metal import MetalBackend
+
+        if not MetalBackend().supports_bfloat16:
+            pytest.skip("Metal bfloat16 unsupported on this host")
+    cfg = _quant_cfg()
+    random.seed(42)
+    source = DecoderLM(cfg, backend="c", dtype=dtypes.bfloat16)
+    path = tmp_path / "mode_b.safetensors"
+    _make_file(path, _checkpoint_entries(source, "BF16"))
+    reference = _quant_reference_model(source, dtypes.bfloat16)
+    target = DecoderLM(cfg, backend=backend, dtype=dtypes.bfloat16, quant_group_size=64)
+    load_hf_decoder(target, path)
+    ref_state = reference.state_dict()
+    for name, param in target.state_dict().items():
+        ref = ref_state[name]
+        assert param.buffer.dtype is ref.buffer.dtype, name
+        assert param.buffer.backend == backend, name
+        assert bytes(param.buffer.data) == bytes(ref.buffer.data), name
+    got = _model_logits(target, backend)
+    expected = _model_logits(reference, "c")
+    assert np.allclose(got, expected, rtol=5e-2, atol=5e-2)
+
+
+def test_load_hf_decoder_quantized_pass1_rejects_malformed_without_mutation(tmp_path):
+    cfg = _quant_cfg()
+    random.seed(43)
+    source = DecoderLM(cfg, backend="c", dtype=dtypes.bfloat16)
+    reference = _quant_reference_model(source, dtypes.bfloat16)
+    mode_a = _mlx_entries(reference)
+    mode_b = _checkpoint_entries(source, "BF16")
+    target = DecoderLM(cfg, dtype=dtypes.bfloat16, quant_group_size=64)
+    snapshot = _snapshot_bytes(target)
+
+    def reject(entries, exc, match):
+        path = tmp_path / f"bad_{len(list(tmp_path.iterdir()))}.safetensors"
+        _make_file(path, entries)
+        with pytest.raises(exc, match=match):
+            load_hf_decoder(target, path)
+        _assert_snapshot(target, snapshot)
+
+    missing = dict(mode_a)
+    missing.pop("model.layers.0.self_attn.q_proj.scales")
+    reject(missing, ValueError, "missing")
+
+    wrong_dtype = dict(mode_a)
+    wrong_dtype["model.layers.0.self_attn.q_proj.weight"] = (
+        "F32",
+        (128, 16),
+        b"\0" * (128 * 16 * 4),
+    )
+    reject(wrong_dtype, ValueError, "dtype")
+
+    wrong_shape = dict(mode_a)
+    wrong_shape["model.layers.0.self_attn.q_proj.weight"] = (
+        "U32",
+        (128, 17),
+        b"\0" * (128 * 17 * 4),
+    )
+    reject(wrong_shape, ValueError, "shape")
+
+    wrong_scales_shape = dict(mode_a)
+    wrong_scales_shape["model.layers.0.self_attn.q_proj.scales"] = (
+        "BF16",
+        (128, 3),
+        b"\0" * (128 * 3 * 2),
+    )
+    reject(wrong_scales_shape, ValueError, "shape")
+
+    wrong_scales_dtype = dict(mode_a)
+    wrong_scales_dtype["model.layers.0.self_attn.q_proj.scales"] = (
+        "U32",
+        (128, 2),
+        b"\0" * (128 * 2 * 4),
+    )
+    reject(wrong_scales_dtype, ValueError, "U32")
+
+    partial = dict(mode_b)
+    partial["model.layers.0.self_attn.q_proj.weight"] = (
+        "U32",
+        (128, 16),
+        b"\0" * (128 * 16 * 4),
+    )
+    reject(partial, ValueError, "missing|shape|dtype")
+
+    wrong_b_shape = dict(mode_b)
+    wrong_b_shape["model.layers.0.self_attn.q_proj.weight"] = (
+        "BF16",
+        (129, 128),
+        b"\0" * (129 * 128 * 2),
+    )
+    reject(wrong_b_shape, ValueError, "shape")
+
+    bias_mismatch_a = dict(mode_a)
+    bias_mismatch_a["model.layers.0.self_attn.q_proj.bias"] = (
+        "BF16",
+        (128,),
+        b"\0" * (128 * 2),
+    )
+    reject(bias_mismatch_a, ValueError, "unexpected")
+
+    bias_mismatch_b = dict(mode_b)
+    bias_mismatch_b["model.layers.0.self_attn.q_proj.bias"] = (
+        "BF16",
+        (128,),
+        b"\0" * (128 * 2),
+    )
+    reject(bias_mismatch_b, ValueError, "unexpected")
+
+    quantized_embed = dict(mode_a)
+    quantized_embed["model.embed_tokens.weight"] = (
+        "U32",
+        (64, 16),
+        b"\0" * (64 * 16 * 4),
+    )
+    quantized_embed["model.embed_tokens.scales"] = (
+        "BF16",
+        (64, 1),
+        b"\0" * (64 * 2),
+    )
+    quantized_embed["model.embed_tokens.biases"] = (
+        "BF16",
+        (64, 1),
+        b"\0" * (64 * 2),
+    )
+    reject(quantized_embed, NotImplementedError, "embed_tokens")
+
+    target._quant_group_size = 48
+    try:
+        reject(mode_b, ValueError, "divisible")
+    finally:
+        target._quant_group_size = 64
+    _assert_snapshot(target, snapshot)

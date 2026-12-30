@@ -54,6 +54,7 @@ class Program:
         "sym_params",
         "_last_env",
         "_gather_specs",
+        "_qmatmul_slots",
     )
 
     def __init__(self, calls, plan, stitch, runner=None):
@@ -70,6 +71,11 @@ class Program:
         self.sym_params = free_vars(*params)
         self._last_env = None
         self._gather_specs = collect_gather_specs(stitch, plan)
+        self._qmatmul_slots = tuple(
+            tuple(plan.slot_of(inp) for inp in node.inputs)
+            for node in stitch.topo_sort()
+            if node.op is Op.QMATMUL
+        )
         self.key = (
             plan.key,
             tuple(
@@ -109,6 +115,23 @@ class Program:
                 raise ValueError(
                     f"state slot {slot} buffer backend {buf.backend!r} "
                     f"does not match execution backend {backend_name!r}"
+                )
+        for operand_slots in self._qmatmul_slots:
+            tags = set()
+            for slot in operand_slots:
+                buf = bindings.get(slot)
+                if buf is None:
+                    tags.add(backend_name)
+                    continue
+                if not isinstance(buf, Buffer):
+                    raise ValueError(
+                        f"QMATMUL operand slot {slot} must be a Buffer, "
+                        f"got {type(buf).__name__}"
+                    )
+                tags.add(buf.backend)
+            if len(tags) > 1:
+                raise ValueError(
+                    f"QMATMUL operands must share one backend, got {sorted(tags)}"
                 )
         validate_gather_specs(self._gather_specs, bindings, env)
         self.runner.replay(bindings, sym_env=env)

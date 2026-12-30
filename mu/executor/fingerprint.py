@@ -52,6 +52,8 @@ def _fingerprint_group(compute, values, ex):
         kind = "sum"
     elif len(compute) == 1 and compute[0].op is Op.GATHER:
         kind = "gather"
+    elif len(compute) == 1 and compute[0].op is Op.QMATMUL:
+        kind = "qmatmul"
     elif len(compute) == 1 and compute[0].op in (Op.PAD, Op.SLICE_WRITE):
         kind = "write"
     elif all(FAMILY.get(n.op) == "elementwise" for n in compute):

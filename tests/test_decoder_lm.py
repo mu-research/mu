@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import math
 import random
 
@@ -27,9 +28,13 @@ from mu.nn import (
     Embedding,
     GroupedQueryAttention,
     Linear,
+    QuantizedKVCache,
+    QuantizedLinear,
     RMSNorm,
     StandardKVCache,
     SwiGLU,
+    dequantize_affine_4bit,
+    make_kv_cache,
 )
 from mu.scheduler import Scheduler
 from mu.storage import View, materialize
@@ -710,3 +715,295 @@ def test_decoder_lm_half_cached_decode_parity_and_metrics(dtype, qk_norm):
                 assert decode.program.replay_allocs == baseline_allocs
         if backend == "metal":
             assert runner.cmd_buffer_commits > commits_before
+
+
+def _quant_config(*, tie: bool = True) -> DecoderConfig:
+    return DecoderConfig(
+        vocab_size=64,
+        d_model=128,
+        num_layers=2,
+        num_heads=2,
+        num_kv_heads=2,
+        head_dim=64,
+        d_ff=128,
+        max_seq_len=32,
+        norm_eps=1e-5,
+        rope_theta=10000.0,
+        attention_bias=False,
+        mlp_bias=False,
+        tie_word_embeddings=tie,
+        qk_norm=False,
+    )
+
+
+_QUANT_PROJECTIONS = (
+    ("self_attn", "q_proj"),
+    ("self_attn", "k_proj"),
+    ("self_attn", "v_proj"),
+    ("self_attn", "o_proj"),
+    ("mlp", "gate_proj"),
+    ("mlp", "up_proj"),
+    ("mlp", "down_proj"),
+)
+_QUANT_PROMPT = [3, 7, 11, 2, 9, 4, 15, 6]
+_QUANT_FED = [2, 5, 9, 4, 1, 7, 3, 6]
+
+
+def _projection(model: DecoderLM, layer: int, owner: str, name: str):
+    block = model.layers[layer]
+    return getattr(getattr(block, owner), name)
+
+
+@functools.lru_cache(maxsize=None)
+def _quant_source(dtype) -> DecoderLM:
+    random.seed(17)
+    return DecoderLM(_quant_config(), backend="c", dtype=dtype)
+
+
+@functools.lru_cache(maxsize=None)
+def _quantized_template(dtype) -> DecoderLM:
+    source = _quant_source(dtype)
+    template = DecoderLM(_quant_config(), backend="c", dtype=dtype, quant_group_size=64)
+    template.embed_tokens.weight.copy_(source.embed_tokens.weight)
+    template.norm.weight.copy_(source.norm.weight)
+    for i, (block_t, block_s) in enumerate(zip(template.layers, source.layers)):
+        block_t.input_layernorm.weight.copy_(block_s.input_layernorm.weight)
+        block_t.post_attention_layernorm.weight.copy_(
+            block_s.post_attention_layernorm.weight
+        )
+        for owner, name in _QUANT_PROJECTIONS:
+            linear = _projection(source, i, owner, name)
+            quantized = QuantizedLinear.from_linear(linear, group_size=64)
+            target = _projection(template, i, owner, name)
+            target.weight.copy_(quantized.weight)
+            target.scales.copy_(quantized.scales)
+            target.biases.copy_(quantized.biases)
+    return template
+
+
+@functools.lru_cache(maxsize=None)
+def _dequant_oracle_template(dtype) -> DecoderLM:
+    source = _quant_source(dtype)
+    oracle = DecoderLM(_quant_config(), backend="c", dtype=dtype)
+    oracle.embed_tokens.weight.copy_(source.embed_tokens.weight)
+    oracle.norm.weight.copy_(source.norm.weight)
+    for i, (block_o, block_s) in enumerate(zip(oracle.layers, source.layers)):
+        block_o.input_layernorm.weight.copy_(block_s.input_layernorm.weight)
+        block_o.post_attention_layernorm.weight.copy_(
+            block_s.post_attention_layernorm.weight
+        )
+        for owner, name in _QUANT_PROJECTIONS:
+            linear = _projection(source, i, owner, name)
+            quantized = QuantizedLinear.from_linear(linear, group_size=64)
+            deq = dequantize_affine_4bit(
+                quantized.weight,
+                quantized.scales,
+                quantized.biases,
+                group_size=64,
+            )
+            deq_weight = Tensor(
+                np.asarray(deq.tolist(), dtype=np.float32).T.tolist(),
+                dtype=dtype,
+            )
+            _projection(oracle, i, owner, name).weight.copy_(deq_weight)
+    return oracle
+
+
+def _make_quantized_model(dtype, backend: str) -> DecoderLM:
+    model = DecoderLM(
+        _quant_config(), backend=backend, dtype=dtype, quant_group_size=64
+    )
+    template = _quantized_template(dtype)
+    for name, param in model.state_dict().items():
+        param.copy_(template.state_dict()[name])
+    return model
+
+
+@functools.lru_cache(maxsize=None)
+def _quantized_oracle_logits(dtype):
+    cfg = _quant_config()
+    oracle = _dequant_oracle_template(dtype)
+    cache = StandardKVCache(
+        cfg.num_layers,
+        1,
+        cfg.num_kv_heads,
+        cfg.head_dim,
+        cfg.max_seq_len,
+        dtype=dtype,
+        backend="c",
+    )
+    with inference_mode():
+        pre = oracle(Tensor([_QUANT_PROMPT], dtype=dtypes.int32), cache=cache, pos=0)
+        pre.realize(backend="c")
+    pre_ref = np.asarray(pre.buffer.to_list(), dtype=np.float32).reshape(
+        1, len(_QUANT_PROMPT), cfg.vocab_size
+    )
+    decode = CompiledDecode(oracle, cache, batch_size=1, backend="c")
+    step_refs = []
+    for token in _QUANT_FED:
+        with inference_mode():
+            res = decode.step(Tensor([[token]], dtype=dtypes.int32))
+        step_refs.append(
+            np.asarray(res.buffer.to_list(), dtype=np.float32)
+            .reshape(cfg.vocab_size)
+            .copy()
+        )
+    return pre_ref.copy(), tuple(step_refs)
+
+
+@pytest.mark.parametrize(
+    "dtype",
+    [dtypes.float32, dtypes.float16, dtypes.bfloat16],
+    ids=["fp32", "fp16", "bf16"],
+)
+def test_decoder_lm_quant_group_size_threading_and_state_dict(dtype):
+    cfg = _quant_config()
+    default = DecoderLM(cfg, backend="c", dtype=dtype)
+    assert default.quant_group_size is None
+    for block in default.layers:
+        for owner, name in _QUANT_PROJECTIONS:
+            projection = getattr(getattr(block, owner), name)
+            assert isinstance(projection, Linear)
+            assert not isinstance(projection, QuantizedLinear)
+
+    model = DecoderLM(cfg, backend="c", dtype=dtype, quant_group_size=64)
+    assert model.quant_group_size == 64
+    with pytest.raises(AttributeError):
+        model.quant_group_size = 32  # type: ignore[misc]
+    for block in model.layers:
+        for owner, name in _QUANT_PROJECTIONS:
+            projection = getattr(getattr(block, owner), name)
+            assert isinstance(projection, QuantizedLinear)
+            assert projection.group_size == 64 and projection.dtype is dtype
+            assert projection.weight.dtype is dtypes.uint32
+            assert projection.scales.dtype is dtype and projection.biases.dtype is dtype
+            assert projection.weight.buffer.backend == "c"
+    assert isinstance(model.embed_tokens, Embedding)
+    assert model.lm_head is None
+    assert model.embed_tokens.weight.dtype is dtype
+
+    untied_cfg = _quant_config(tie=False)
+    untied = DecoderLM(untied_cfg, backend="c", dtype=dtype, quant_group_size=64)
+    assert isinstance(untied.lm_head, Linear)
+    assert not isinstance(untied.lm_head, QuantizedLinear)
+    assert untied.lm_head.weight.dtype is dtype
+
+    names = [name for name, _ in model.named_tensors()]
+    state = model.state_dict()
+    assert names == list(state)
+    assert len(names) == len(model.parameters())
+    for i in range(cfg.num_layers):
+        for owner, name in _QUANT_PROJECTIONS:
+            prefix = f"layers.{i}.{owner}.{name}"
+            for suffix in ("weight", "scales", "biases"):
+                assert f"{prefix}.{suffix}" in state
+            projection = getattr(getattr(model.layers[i], owner), name)
+            in_features = projection.in_features
+            out_features = projection.out_features
+            assert projection.weight.shape == (out_features, in_features // 8)
+            assert projection.scales.shape == (out_features, in_features // 64)
+            assert projection.biases.shape == (out_features, in_features // 64)
+            assert state[f"{prefix}.scales"] is projection.scales
+            assert state[f"{prefix}.biases"] is projection.biases
+    assert "layers.0.self_attn.q_proj.weight" in state
+    assert "layers.0.mlp.down_proj.biases" in state
+    assert not any("rope" in name or "mask" in name for name in names)
+
+    for bad in (0, 16, 256, True, 1.5, "64"):
+        with pytest.raises(ValueError):
+            DecoderLM(cfg, backend="c", dtype=dtype, quant_group_size=bad)
+
+
+@pytest.mark.parametrize(
+    "dtype", [dtypes.float16, dtypes.bfloat16], ids=["fp16", "bf16"]
+)
+@pytest.mark.parametrize("backend", ["c", "metal"])
+def test_decoder_lm_quantized_compiled_decode_parity_and_metrics(dtype, backend):
+    _require_dtype_and_backend(backend, dtype)
+    cfg = _quant_config()
+    pre_ref, step_refs = _quantized_oracle_logits(dtype)
+    model = _make_quantized_model(dtype, backend)
+    assert model.dtype is dtype and model.quant_group_size == 64
+    cache = make_kv_cache(
+        "q8",
+        num_layers=cfg.num_layers,
+        batch_size=1,
+        num_kv_heads=cfg.num_kv_heads,
+        head_dim=cfg.head_dim,
+        max_seq_len=cfg.max_seq_len,
+        group_size=64,
+        dtype=dtype,
+        backend=backend,
+    )
+    assert isinstance(cache, QuantizedKVCache)
+    standard = StandardKVCache(
+        cfg.num_layers,
+        1,
+        cfg.num_kv_heads,
+        cfg.head_dim,
+        cfg.max_seq_len,
+        dtype=dtype,
+        backend=backend,
+    )
+    expected_bytes = (
+        standard.state_nbytes * (1 + 2 * dtype.itemsize / 64) / dtype.itemsize
+    )
+    assert cache.state_nbytes == expected_bytes
+    assert cache.state_nbytes == standard.state_nbytes * 0.53125
+    assert cache.k_q[0].shape == (1, 2, 32, 1, 64)
+    assert cache.k_scales[0].shape == (1, 2, 32, 1)
+    assert cache.k_q[0].buffer.backend == backend
+
+    rtol, atol = (1e-2, 1e-2) if dtype is dtypes.float16 else (5e-2, 5e-2)
+    with inference_mode():
+        pre = model(Tensor([_QUANT_PROMPT], dtype=dtypes.int32), cache=cache, pos=0)
+    stitch = Stitch(pre.node)
+    groups = Scheduler(stitch, backend=backend).schedule()
+    ex = Executor(
+        stitch,
+        backend=MetalBackend() if backend == "metal" else "c",
+        allow_f32_reduction_accum=True,
+    )
+    got_pre = ex.run_candidates(groups, backend=backend)
+    assert ex.interp_nodes == 0 and ex.metal_fallbacks == 0
+    pre_vals = (
+        materialize(got_pre.buffer)
+        if isinstance(got_pre.buffer, View)
+        else got_pre.buffer.to_list()
+    )
+    pre_arr = np.asarray(pre_vals, dtype=np.float32).reshape(
+        1, len(_QUANT_PROMPT), cfg.vocab_size
+    )
+    assert np.allclose(pre_arr, pre_ref, rtol=rtol, atol=atol)
+    assert cache.seq_len == len(_QUANT_PROMPT)
+
+    decode = CompiledDecode(model, cache, batch_size=1, backend=backend)
+    if backend == "metal":
+        runner = decode.program.runner
+        compile_before = runner.backend.compile_count
+        commits_before = runner.cmd_buffer_commits
+        assert runner.staging_copies == 0
+    else:
+        compile_before = c_runtime._DEVICE.compiler.compile_count
+    baseline_allocs = None
+    for step, token in enumerate(_QUANT_FED):
+        if backend == "metal":
+            commits = runner.cmd_buffer_commits
+        with inference_mode():
+            res = decode.step(Tensor([[token]], dtype=dtypes.int32))
+        assert res.dtype is dtype
+        assert res.buffer.nbytes == cfg.vocab_size * dtype.itemsize
+        got = np.asarray(res.buffer.to_list(), dtype=np.float32).reshape(cfg.vocab_size)
+        assert np.allclose(got, step_refs[step], rtol=rtol, atol=atol)
+        if backend == "metal":
+            assert runner.backend.compile_count == compile_before
+            assert runner.cmd_buffer_commits - commits == 1
+            assert runner.staging_copies == 0
+        else:
+            assert c_runtime._DEVICE.compiler.compile_count == compile_before
+        if baseline_allocs is None:
+            baseline_allocs = decode.program.replay_allocs
+        else:
+            assert decode.program.replay_allocs == baseline_allocs
+    if backend == "metal":
+        assert runner.cmd_buffer_commits > commits_before

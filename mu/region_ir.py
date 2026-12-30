@@ -47,6 +47,7 @@ __all__ = [
     "Store",
     "Matmul",
     "Gather",
+    "QMatmul",
     "Region",
 ]
 
@@ -265,6 +266,29 @@ def _collect_dims(value: Any, out: list[Any]) -> None:
         _collect_dims(value.out_index, out)
         _collect_dims(value.table_index, out)
         _collect_dims(value.indices_index, out)
+        return
+    if isinstance(value, QMatmul):
+        for buf in (
+            value.out,
+            value.x,
+            value.weight_q,
+            value.scales,
+            value.biases,
+        ):
+            _collect_dims(buf, out)
+        for field in (
+            value.out_index,
+            value.x_index,
+            value.m,
+            value.n,
+            value.k,
+            value.x_offset,
+            value.x_stride_m,
+            value.x_stride_k,
+            value.out_stride_m,
+            value.out_stride_n,
+        ):
+            _collect_dims(field, out)
         return
     if isinstance(value, (tuple, list)):
         for item in value:
@@ -536,7 +560,85 @@ class Gather:
             )
 
 
-Stmt = Let | For | Reduce | Store | Matmul | Gather
+@dataclass(frozen=True)
+class QMatmul:
+    """Fused 4-bit affine quantized matmul over flattened rows.
+
+    `out[i, j] = sum_k x[x_offset + i*x_stride_m + k*x_stride_k] * `
+    `(nibble(weight_q[j, k // 8], k % 8) * scales[j, k // G] + biases[j, k // G])`
+    with `float32` accumulation; `m` is the total flattened row count across
+    leading batch dims and `M`.
+    """
+
+    out: Buffer
+    x: Buffer
+    weight_q: Buffer
+    scales: Buffer
+    biases: Buffer
+    out_index: Index
+    x_index: Index
+    m: Dim
+    n: int
+    k: int
+    bits: int
+    group_size: int
+    acc_dtype: Any
+    x_offset: Dim
+    x_stride_m: Dim
+    x_stride_k: int
+    out_stride_m: Dim
+    out_stride_n: int
+
+    def __post_init__(self) -> None:
+        for name, buf in (
+            ("out", self.out),
+            ("x", self.x),
+            ("weight_q", self.weight_q),
+            ("scales", self.scales),
+            ("biases", self.biases),
+        ):
+            if not isinstance(buf, Buffer):
+                raise TypeError(
+                    f"qmatmul {name} must be a Buffer, got {type(buf).__name__}"
+                )
+            _dtype(buf.dtype, f"qmatmul {name} dtype")
+        for name, idx in (("out_index", self.out_index), ("x_index", self.x_index)):
+            if not isinstance(idx, Index):
+                raise TypeError(
+                    f"qmatmul {name} must be an Index, got {type(idx).__name__}"
+                )
+        _positive("qmatmul m", self.m)
+        if isinstance(self.n, bool) or not isinstance(self.n, int) or self.n <= 0:
+            raise ValueError(f"qmatmul n must be a positive int, got {self.n!r}")
+        if isinstance(self.k, bool) or not isinstance(self.k, int) or self.k <= 0:
+            raise ValueError(f"qmatmul k must be a positive int, got {self.k!r}")
+        if isinstance(self.bits, bool) or self.bits != 4:
+            raise ValueError(f"qmatmul bits must be 4, got {self.bits!r}")
+        if isinstance(self.group_size, bool) or self.group_size not in (32, 64, 128):
+            raise ValueError(
+                f"qmatmul group_size must be 32, 64, or 128, got {self.group_size!r}"
+            )
+        if self.k % self.group_size or self.k % 8:
+            raise ValueError(
+                f"qmatmul k {self.k} must be divisible by group_size "
+                f"{self.group_size} and 8"
+            )
+        _dtype(self.acc_dtype, "qmatmul acc_dtype")
+        for name in ("x_offset", "x_stride_m", "out_stride_m"):
+            dim = getattr(self, name)
+            if isinstance(dim, bool) or not isinstance(dim, (int, Var, Expr)):
+                raise ValueError(f"qmatmul {name} must be a Dim, got {dim!r}")
+        for name in ("x_stride_k", "out_stride_n"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise ValueError(f"qmatmul {name} must be an int, got {value!r}")
+        if self.weight_q.dtype.kind != "uint" or self.weight_q.dtype.bits != 32:
+            raise ValueError(
+                f"qmatmul weight_q must be uint32, got {self.weight_q.dtype}"
+            )
+
+
+Stmt = Let | For | Reduce | Store | Matmul | Gather | QMatmul
 
 
 @dataclass(frozen=True)

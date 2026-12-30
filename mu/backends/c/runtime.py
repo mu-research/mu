@@ -80,6 +80,7 @@ class CompiledRegion:
         first = self._outputs[0]
         self.out_shape = first.shape
         self.out_dtype = first.dtype
+        self.qmatmul = region.name == "qmatmul"
         self.write: Any
         self.matmul: Any
         self.reduce: Any

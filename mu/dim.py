@@ -165,21 +165,52 @@ def _fold(op: str, args: tuple[Dim, ...]) -> Dim | None:
     raise ValueError(f"unknown dim op {op!r}")
 
 
+def _flatten_mul_args(args: tuple[Dim, ...]) -> tuple[Dim, ...]:
+    flat: list[Dim] = []
+
+    def walk(arg: Dim) -> None:
+        if isinstance(arg, Expr) and arg.op == "mul":
+            for sub in arg.args:
+                walk(sub)
+        else:
+            flat.append(arg)
+
+    for arg in args:
+        walk(arg)
+    return tuple(flat)
+
+
 def make_expr(op: str, args: tuple[Dim, ...]) -> Dim:
     args = tuple(_as_dim(a) for a in args)
     if op in ("floordiv", "mod") and len(args) != 2:
         raise ValueError(f"{op} needs exactly two dims")
     if op not in ("add", "mul", "floordiv", "mod", "max", "min"):
         raise ValueError(f"unknown dim op {op!r}")
+    if op == "mul":
+        flat = _flatten_mul_args(args)
+        int_factor = 1
+        has_int = False
+        symbolic: list[Dim] = []
+        for arg in flat:
+            if isinstance(arg, int):
+                has_int = True
+                int_factor *= arg
+            else:
+                symbolic.append(arg)
+        if has_int and int_factor == 0:
+            return 0
+        if has_int and int_factor != 1:
+            symbolic.append(int_factor)
+        if not symbolic:
+            return 1
+        if len(symbolic) == 1:
+            return symbolic[0]
+        return Expr("mul", tuple(sorted(symbolic, key=repr)))
     folded = _fold(op, args)
     if folded is not None:
         return folded
     if op == "add":
         args = tuple(a for a in args if a != 0)
-    elif op == "mul":
-        if any(a == 0 for a in args):
-            return 0
-        args = tuple(a for a in args if a != 1)
     elif op == "floordiv" and args[1] == 1:
         return args[0]
     elif op == "mod" and args[1] == 1:

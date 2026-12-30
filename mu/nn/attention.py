@@ -11,6 +11,7 @@ import math
 from mu.nn.linear import Linear
 from mu.nn.module import Module, _check_module_dtype
 from mu.nn.norm import RMSNorm
+from mu.nn.quant import QuantizedLinear, _check_group_size
 from mu.tensor import DType, Tensor, dtypes
 
 
@@ -117,10 +118,14 @@ class GroupedQueryAttention(Module):
         attention_bias: bool = False,
         backend: str = "c",
         dtype: DType = dtypes.float32,
+        quant_group_size: int | None = None,
     ) -> None:
         super().__init__()
         _check_module_dtype(dtype, "GroupedQueryAttention")
+        if quant_group_size is not None:
+            _check_group_size(quant_group_size)
         self.dtype = dtype
+        self.quant_group_size = quant_group_size
         for name, value in (
             ("d_model", d_model),
             ("num_heads", num_heads),
@@ -143,34 +148,72 @@ class GroupedQueryAttention(Module):
         self.group_size = num_heads // num_kv_heads
         self.qk_norm = qk_norm
         self.rope = rope
-        self.q_proj = Linear(
-            d_model,
-            num_heads * head_dim,
-            bias=attention_bias,
-            backend=backend,
-            dtype=dtype,
-        )
-        self.k_proj = Linear(
-            d_model,
-            num_kv_heads * head_dim,
-            bias=attention_bias,
-            backend=backend,
-            dtype=dtype,
-        )
-        self.v_proj = Linear(
-            d_model,
-            num_kv_heads * head_dim,
-            bias=attention_bias,
-            backend=backend,
-            dtype=dtype,
-        )
-        self.o_proj = Linear(
-            num_heads * head_dim,
-            d_model,
-            bias=attention_bias,
-            backend=backend,
-            dtype=dtype,
-        )
+        self.q_proj: Linear | QuantizedLinear
+        self.k_proj: Linear | QuantizedLinear
+        self.v_proj: Linear | QuantizedLinear
+        self.o_proj: Linear | QuantizedLinear
+        if quant_group_size is None:
+            self.q_proj = Linear(
+                d_model,
+                num_heads * head_dim,
+                bias=attention_bias,
+                backend=backend,
+                dtype=dtype,
+            )
+            self.k_proj = Linear(
+                d_model,
+                num_kv_heads * head_dim,
+                bias=attention_bias,
+                backend=backend,
+                dtype=dtype,
+            )
+            self.v_proj = Linear(
+                d_model,
+                num_kv_heads * head_dim,
+                bias=attention_bias,
+                backend=backend,
+                dtype=dtype,
+            )
+            self.o_proj = Linear(
+                num_heads * head_dim,
+                d_model,
+                bias=attention_bias,
+                backend=backend,
+                dtype=dtype,
+            )
+        else:
+            self.q_proj = QuantizedLinear(
+                d_model,
+                num_heads * head_dim,
+                group_size=quant_group_size,
+                bias=attention_bias,
+                dtype=dtype,
+                backend=backend,
+            )
+            self.k_proj = QuantizedLinear(
+                d_model,
+                num_kv_heads * head_dim,
+                group_size=quant_group_size,
+                bias=attention_bias,
+                dtype=dtype,
+                backend=backend,
+            )
+            self.v_proj = QuantizedLinear(
+                d_model,
+                num_kv_heads * head_dim,
+                group_size=quant_group_size,
+                bias=attention_bias,
+                dtype=dtype,
+                backend=backend,
+            )
+            self.o_proj = QuantizedLinear(
+                num_heads * head_dim,
+                d_model,
+                group_size=quant_group_size,
+                bias=attention_bias,
+                dtype=dtype,
+                backend=backend,
+            )
         self.q_norm: RMSNorm | None
         self.k_norm: RMSNorm | None
         if qk_norm:

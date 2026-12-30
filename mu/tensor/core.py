@@ -53,6 +53,23 @@ def is_grad_enabled() -> bool:
     return bool(_GRAD_ENABLED.get())
 
 
+_UNSIGNED_DTYPES = (dtypes.uint8, dtypes.uint32)
+
+
+def _check_unsigned(dtype, op_name):
+    if dtype in _UNSIGNED_DTYPES:
+        raise TypeError(f"{op_name} does not support unsigned dtype {dtype}")
+
+
+def _tensor_backend_tag(tensor):
+    buf = tensor.buffer
+    if buf is None:
+        return None
+    if isinstance(buf, View):
+        buf = buf.base
+    return getattr(buf, "backend", None)
+
+
 def _make_node(op, inputs, shape, dtype, arg=None):
     """Create a computed node, honouring `no_grad` as well as propagation."""
     node = Node(op=op, inputs=inputs, shape=shape, dtype=dtype, arg=arg)
@@ -267,6 +284,8 @@ class Tensor(Handle):
 
     def __add__(self, other):
         other = self._normalize_operand(other)
+        _check_unsigned(self.dtype, "add")
+        _check_unsigned(other.dtype, "add")
 
         out_shape = ShapeInference([self.shape, other.shape], Op.ADD).infer_out_shape()
 
@@ -283,6 +302,8 @@ class Tensor(Handle):
 
     def __sub__(self, other):
         other = self._normalize_operand(other)
+        _check_unsigned(self.dtype, "sub")
+        _check_unsigned(other.dtype, "sub")
 
         out_shape = ShapeInference([self.shape, other.shape], Op.SUB).infer_out_shape()
 
@@ -295,6 +316,8 @@ class Tensor(Handle):
 
     def __rsub__(self, other):
         other = self._normalize_operand(other)
+        _check_unsigned(self.dtype, "sub")
+        _check_unsigned(other.dtype, "sub")
 
         out_shape = ShapeInference([other.shape, self.shape], Op.SUB).infer_out_shape()
 
@@ -307,6 +330,8 @@ class Tensor(Handle):
 
     def __mul__(self, other):
         other = self._normalize_operand(other)
+        _check_unsigned(self.dtype, "mul")
+        _check_unsigned(other.dtype, "mul")
 
         out_shape = ShapeInference([self.shape, other.shape], Op.MUL).infer_out_shape()
 
@@ -322,6 +347,8 @@ class Tensor(Handle):
 
     def __truediv__(self, other):
         other = self._normalize_operand(other)
+        _check_unsigned(self.dtype, "div")
+        _check_unsigned(other.dtype, "div")
 
         out_shape = ShapeInference([self.shape, other.shape], Op.DIV).infer_out_shape()
 
@@ -334,6 +361,8 @@ class Tensor(Handle):
 
     def __rtruediv__(self, other):
         other = self._normalize_operand(other)
+        _check_unsigned(self.dtype, "div")
+        _check_unsigned(other.dtype, "div")
 
         out_shape = ShapeInference([other.shape, self.shape], Op.DIV).infer_out_shape()
 
@@ -356,17 +385,32 @@ class Tensor(Handle):
             raise TypeError(f"cast dtype must be a DType, got {dtype!r}")
         if self.dtype is dtype:
             return self
-        src_is_float = self.dtype in self._FLOAT_DTYPES
-        dst_is_float = dtype in self._FLOAT_DTYPES
-        if src_is_float and dst_is_float:
-            pass
-        elif self.dtype is dtypes.int32 and dtype in self._INT32_CAST_TARGETS:
-            if self.requires_grad and is_grad_enabled():
-                raise RuntimeError("int32 -> float cast does not support gradients")
-        else:
-            raise TypeError(
-                f"unsupported cast from {self.dtype} to {dtype} in Stage 4b-2"
+        if self.dtype is dtypes.uint32 or dtype is dtypes.uint32:
+            raise NotImplementedError(
+                f"uint32 cast is not supported: {self.dtype} -> {dtype}"
             )
+        if self.dtype is dtypes.uint8 or dtype is dtypes.uint8:
+            allowed = (self.dtype is dtypes.float32 and dtype is dtypes.uint8) or (
+                self.dtype is dtypes.uint8 and dtype is dtypes.float32
+            )
+            if not allowed:
+                raise NotImplementedError(
+                    f"unsupported uint8 cast: {self.dtype} -> {dtype}"
+                )
+            if self.requires_grad and is_grad_enabled():
+                raise RuntimeError("uint8 cast does not support gradients")
+        else:
+            src_is_float = self.dtype in self._FLOAT_DTYPES
+            dst_is_float = dtype in self._FLOAT_DTYPES
+            if src_is_float and dst_is_float:
+                pass
+            elif self.dtype is dtypes.int32 and dtype in self._INT32_CAST_TARGETS:
+                if self.requires_grad and is_grad_enabled():
+                    raise RuntimeError("int32 -> float cast does not support gradients")
+            else:
+                raise TypeError(
+                    f"unsupported cast from {self.dtype} to {dtype} in Stage 4b-2"
+                )
         node = _make_node(
             op=Op.CAST,
             inputs=[self.node],
@@ -427,6 +471,8 @@ class Tensor(Handle):
         """
         if not isinstance(other, Tensor):
             raise TypeError(f"matmul requires a Tensor, got {type(other).__name__}")
+        _check_unsigned(self.dtype, "matmul")
+        _check_unsigned(other.dtype, "matmul")
         if len(self.shape) < 2 or len(other.shape) < 2:
             raise ValueError(
                 f"matmul needs rank >= 2, got {self.shape} @ {other.shape}"
@@ -448,8 +494,119 @@ class Tensor(Handle):
         )
         return Tensor(shape=out_shape, dtype=out_dtype, node=node)
 
+    def qmatmul(
+        self,
+        weight_q: "Tensor",
+        scales: "Tensor",
+        biases: "Tensor",
+        *,
+        group_size: int = 64,
+        bits: int = 4,
+    ) -> "Tensor":
+        """Fused 4-bit affine quantized matmul: `x @ dequant(weight_q)^T`."""
+        if not isinstance(weight_q, Tensor):
+            raise TypeError(
+                f"qmatmul weight_q must be a Tensor, got {type(weight_q).__name__}"
+            )
+        if not isinstance(scales, Tensor):
+            raise TypeError(
+                f"qmatmul scales must be a Tensor, got {type(scales).__name__}"
+            )
+        if not isinstance(biases, Tensor):
+            raise TypeError(
+                f"qmatmul biases must be a Tensor, got {type(biases).__name__}"
+            )
+        if isinstance(bits, bool) or bits != 4:
+            raise ValueError(f"qmatmul supports bits=4 only, got {bits!r}")
+        if isinstance(group_size, bool) or group_size not in (32, 64, 128):
+            raise ValueError(
+                f"qmatmul group_size must be 32, 64, or 128, got {group_size!r}"
+            )
+        if self.dtype not in self._FLOAT_DTYPES[:3]:
+            raise ValueError(
+                f"qmatmul x must be float32/float16/bfloat16, got {self.dtype}"
+            )
+        if weight_q.dtype is not dtypes.uint32:
+            raise ValueError(f"qmatmul weight_q must be uint32, got {weight_q.dtype}")
+        if scales.dtype is not self.dtype:
+            raise ValueError(
+                f"qmatmul scales dtype {scales.dtype} must equal x dtype {self.dtype}"
+            )
+        if biases.dtype is not self.dtype:
+            raise ValueError(
+                f"qmatmul biases dtype {biases.dtype} must equal x dtype {self.dtype}"
+            )
+        if len(self.shape) < 2:
+            raise ValueError(f"qmatmul x needs rank >= 2, got {self.shape}")
+        if len(weight_q.shape) != 2:
+            raise ValueError(
+                f"qmatmul weight_q must be 2-D, got shape {weight_q.shape}"
+            )
+        in_features = self.shape[-1]
+        if (
+            isinstance(in_features, bool)
+            or not isinstance(in_features, int)
+            or in_features <= 0
+        ):
+            raise ValueError(
+                f"qmatmul needs a concrete positive K, got {in_features!r}"
+            )
+        if in_features % group_size:
+            raise ValueError(
+                f"qmatmul K={in_features} must be divisible by group_size {group_size}"
+            )
+        out_features = weight_q.shape[0]
+        if (
+            isinstance(out_features, bool)
+            or not isinstance(out_features, int)
+            or out_features <= 0
+        ):
+            raise ValueError(
+                f"qmatmul needs a concrete positive N, got {out_features!r}"
+            )
+        if tuple(weight_q.shape) != (out_features, in_features // 8):
+            raise ValueError(
+                f"qmatmul weight_q shape {weight_q.shape} != "
+                f"{(out_features, in_features // 8)}"
+            )
+        group_shape = (out_features, in_features // group_size)
+        if tuple(scales.shape) != group_shape or tuple(biases.shape) != group_shape:
+            raise ValueError(
+                f"qmatmul scales/biases shapes must be {group_shape}, got "
+                f"{scales.shape} and {biases.shape}"
+            )
+        tags = {
+            tag
+            for tag in (
+                _tensor_backend_tag(self),
+                _tensor_backend_tag(weight_q),
+                _tensor_backend_tag(scales),
+                _tensor_backend_tag(biases),
+            )
+            if tag is not None
+        }
+        if len(tags) > 1:
+            raise ValueError(f"qmatmul inputs span multiple backends: {sorted(tags)}")
+        if is_grad_enabled() and any(
+            t.requires_grad for t in (self, weight_q, scales, biases)
+        ):
+            raise RuntimeError("qmatmul is inference-only and rejects requires_grad")
+        out_shape = ShapeInference(
+            [self.shape, weight_q.shape], Op.QMATMUL
+        ).infer_out_shape()
+        node = _make_node(
+            op=Op.QMATMUL,
+            inputs=[self.node, weight_q.node, scales.node, biases.node],
+            shape=out_shape,
+            dtype=self.dtype,
+            arg=(bits, group_size),
+        )
+        node.requires_grad = False
+        return Tensor(shape=out_shape, dtype=self.dtype, node=node)
+
     def sum(self, dim=None):
         """Sum over dims (negative allowed, like torch); reduced dims are dropped."""
+        _check_unsigned(self.dtype, "sum")
         if dim is None:
             axes = tuple(range(len(self.shape)))
         elif isinstance(dim, int):
@@ -477,6 +634,7 @@ class Tensor(Handle):
         Ties split the gradient equally; max over an empty axis raises
         at execution (NumPy/torch agree it is undefined).
         """
+        _check_unsigned(self.dtype, "max")
         if dim is None:
             axes = tuple(range(len(self.shape)))
         elif isinstance(dim, int):
@@ -501,6 +659,8 @@ class Tensor(Handle):
     def eq(self, other):
         """Elementwise ==; always bool dtype (used for one-hot masks)."""
         other = self._normalize_operand(other)
+        _check_unsigned(self.dtype, "eq")
+        _check_unsigned(other.dtype, "eq")
         out_shape = ShapeInference([self.shape, other.shape], Op.EQ).infer_out_shape()
         node = _make_node(
             op=Op.EQ, inputs=[self.node, other], shape=out_shape, dtype=dtypes.bool
