@@ -849,10 +849,11 @@ def test_quantized_kv_cache_state_nbytes_shapes_and_factory():
             )
             assert quantized.state_nbytes == expected
             assert standard.state_nbytes == 2 * 2 * (2 * 8 * 64 * dtype.itemsize)
-            if dtype is dtypes.float16 and group_size == 16:
-                assert quantized.state_nbytes * 8 == standard.state_nbytes * 5
-            if dtype is dtypes.float16 and group_size == 64:
-                assert quantized.state_nbytes == standard.state_nbytes * 0.53125
+            if dtype in (dtypes.float16, dtypes.bfloat16):
+                if group_size == 16:
+                    assert quantized.state_nbytes * 8 == standard.state_nbytes * 5
+                if group_size == 64:
+                    assert quantized.state_nbytes == standard.state_nbytes * 0.53125
             assert quantized.k_q[0].shape == (
                 1,
                 2,
@@ -973,7 +974,6 @@ def test_quantized_kv_cache_update_zero_span_roundtrip_and_state(backend):
     stitch = Stitch([k_out.node, v_out.node])
     if backend == "interp":
         results = Executor(stitch).run()
-        ex = None
     else:
         groups = Scheduler(stitch, backend=backend).schedule()
         ex = Executor(
@@ -992,7 +992,6 @@ def test_quantized_kv_cache_update_zero_span_roundtrip_and_state(backend):
     assert np.all(np.isfinite(k_at)) and np.all(np.isfinite(v_at))
     assert np.all(k_at[0, 1, 0, :] == np.float32(0.5))
     assert np.all(v_at[0, 0, 1, :] == np.float32(-0.25))
-    assert np.all(np.not_equal(k_at, k_np.astype(np.float32)) | np.isfinite(k_at))
     # Output equals host dequantization of the stored state buffers.
     for state_group, scales_group, biases_group, got in (
         (cache.k_q, cache.k_scales, cache.k_biases, k_at),

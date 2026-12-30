@@ -338,7 +338,7 @@ class QuantizedKVCache:
     ) -> tuple[Tensor, Tensor]:
         _validate_update_inputs(self, layer_idx, k, v)
         start_pos = self._seq_len if pos is None else pos
-        b, h, t, d = k.shape
+        b, h, t, _ = k.shape
         active_len = start_pos + t
         k_q_g, k_s, k_b = self._quantize(k)
         v_q_g, v_s, v_b = self._quantize(v)

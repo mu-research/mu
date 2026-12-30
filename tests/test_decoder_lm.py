@@ -880,7 +880,7 @@ def test_decoder_lm_quant_group_size_threading_and_state_dict(dtype):
             assert projection.weight.buffer.backend == "c"
     assert isinstance(model.embed_tokens, Embedding)
     assert model.lm_head is None
-    unquantized_tied = model.embed_tokens.weight.dtype is dtype
+    assert model.embed_tokens.weight.dtype is dtype
 
     untied_cfg = _quant_config(tie=False)
     untied = DecoderLM(untied_cfg, backend="c", dtype=dtype, quant_group_size=64)
@@ -908,7 +908,6 @@ def test_decoder_lm_quant_group_size_threading_and_state_dict(dtype):
     assert "layers.0.self_attn.q_proj.weight" in state
     assert "layers.0.mlp.down_proj.biases" in state
     assert not any("rope" in name or "mask" in name for name in names)
-    assert unquantized_tied
 
     for bad in (0, 16, 256, True, 1.5, "64"):
         with pytest.raises(ValueError):
@@ -950,8 +949,7 @@ def test_decoder_lm_quantized_compiled_decode_parity_and_metrics(dtype, backend)
         standard.state_nbytes * (1 + 2 * dtype.itemsize / 64) / dtype.itemsize
     )
     assert cache.state_nbytes == expected_bytes
-    if dtype is dtypes.float16 or dtype is dtypes.bfloat16:
-        assert cache.state_nbytes == standard.state_nbytes * 0.53125
+    assert cache.state_nbytes == standard.state_nbytes * 0.53125
     assert cache.k_q[0].shape == (1, 2, 32, 1, 64)
     assert cache.k_scales[0].shape == (1, 2, 32, 1)
     assert cache.k_q[0].buffer.backend == backend

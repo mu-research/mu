@@ -433,7 +433,6 @@ class SafeTensorsReader:
             raise KeyError(name)
         meta = self._headers[name]
         effective = self._target_dtype if target_dtype is _UNSET else target_dtype
-        _validate_target_dtype(effective)
         start = self._data_start + meta.data_offsets[0]
         end = self._data_start + meta.data_offsets[1]
         assert self._mm is not None

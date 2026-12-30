@@ -284,11 +284,11 @@ class DecoderLM(Module):
         return items
 
     def named_tensors(self) -> list[tuple[str, Tensor]]:
-        """Canonical model weight names -> live Parameter Tensors."""
+        """Canonical model tensor names -> live Tensors."""
         return self._state_items()
 
     def state_dict(self) -> dict[str, Tensor]:
-        """Canonical model weight names -> live Parameter Tensors."""
+        """Canonical model tensor names -> live Tensors."""
         return dict(self._state_items())
 
     def _mask_for(self, s, start) -> Tensor | None:

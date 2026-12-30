@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, fields, is_dataclass
 from typing import Any
 
@@ -130,12 +131,20 @@ def _param_msl_type(dtype: Any, raw_half: bool) -> str:
     return _msl_type(dtype)
 
 
-def _scan_bfloat16(value: Any, seen: set[int] | None = None) -> bool:
-    if (
-        getattr(value, "kind", None) == "float"
-        and getattr(value, "bits", None) == 16
-        and getattr(value, "name", None) == "bfloat16"
-    ):
+def _is_bfloat16(dtype: Any) -> bool:
+    return (
+        getattr(dtype, "kind", None) == "float"
+        and getattr(dtype, "bits", None) == 16
+        and getattr(dtype, "name", None) == "bfloat16"
+    )
+
+
+def _scan_dtype(
+    value: Any,
+    predicate: Callable[[Any], bool],
+    seen: set[int] | None = None,
+) -> bool:
+    if predicate(value):
         return True
     if value is None or isinstance(value, (str, bytes, int, float, bool)):
         return False
@@ -146,57 +155,26 @@ def _scan_bfloat16(value: Any, seen: set[int] | None = None) -> bool:
         return False
     seen.add(ident)
     dtype = getattr(value, "dtype", None)
-    if (
-        dtype is not None
-        and getattr(dtype, "kind", None) == "float"
-        and getattr(dtype, "bits", None) == 16
-        and getattr(dtype, "name", None) == "bfloat16"
-    ):
+    if dtype is not None and predicate(dtype):
         return True
     if is_dataclass(value):
         for field in fields(value):
             if field.name == "sym_params":
                 continue
-            if _scan_bfloat16(getattr(value, field.name), seen):
+            if _scan_dtype(getattr(value, field.name), predicate, seen):
                 return True
         return False
     if isinstance(value, (tuple, list)):
-        return any(_scan_bfloat16(item, seen) for item in value)
+        return any(_scan_dtype(item, predicate, seen) for item in value)
     return False
 
 
 def uses_bfloat16(region: Region) -> bool:
-    return _scan_bfloat16(region)
-
-
-def _scan_uint8(value: Any, seen: set[int] | None = None) -> bool:
-    if _is_uint8(value):
-        return True
-    if value is None or isinstance(value, (str, bytes, int, float, bool)):
-        return False
-    if seen is None:
-        seen = set()
-    ident = id(value)
-    if ident in seen:
-        return False
-    seen.add(ident)
-    dtype = getattr(value, "dtype", None)
-    if dtype is not None and _is_uint8(dtype):
-        return True
-    if is_dataclass(value):
-        for field in fields(value):
-            if field.name == "sym_params":
-                continue
-            if _scan_uint8(getattr(value, field.name), seen):
-                return True
-        return False
-    if isinstance(value, (tuple, list)):
-        return any(_scan_uint8(item, seen) for item in value)
-    return False
+    return _scan_dtype(region, _is_bfloat16)
 
 
 def _uses_uint8(region: Region) -> bool:
-    return _scan_uint8(region)
+    return _scan_dtype(region, _is_uint8)
 
 
 def _helper_lines(region: Region) -> list[str]:
