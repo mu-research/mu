@@ -13,6 +13,7 @@ from mu.nn.linear import Linear
 from mu.nn.mlp import SwiGLU
 from mu.nn.module import Module, _check_module_dtype
 from mu.nn.norm import RMSNorm
+from mu.nn.quant import QuantizedLinear, _check_group_size
 from mu.nn.rope import RoPE
 from mu.tensor import DType, Tensor, dtypes
 
@@ -99,7 +100,13 @@ class DecoderConfig:
 
 class _DecoderBlock(Module):
     def __init__(
-        self, config: DecoderConfig, rope: RoPE, *, backend: str, dtype: DType
+        self,
+        config: DecoderConfig,
+        rope: RoPE,
+        *,
+        backend: str,
+        dtype: DType,
+        quant_group_size: int | None = None,
     ) -> None:
         super().__init__()
         self.input_layernorm = RMSNorm(
@@ -116,6 +123,7 @@ class _DecoderBlock(Module):
             attention_bias=config.attention_bias,
             backend=backend,
             dtype=dtype,
+            quant_group_size=quant_group_size,
         )
         self.post_attention_layernorm = RMSNorm(
             config.d_model, eps=config.norm_eps, backend=backend, dtype=dtype
@@ -126,6 +134,7 @@ class _DecoderBlock(Module):
             bias=config.mlp_bias,
             backend=backend,
             dtype=dtype,
+            quant_group_size=quant_group_size,
         )
 
     def forward(
@@ -161,6 +170,7 @@ class DecoderLM(Module):
         *,
         dtype: DType = dtypes.float32,
         backend: str = "c",
+        quant_group_size: int | None = None,
     ) -> None:
         super().__init__()
         if not isinstance(config, DecoderConfig):
@@ -168,8 +178,11 @@ class DecoderLM(Module):
                 f"DecoderLM needs a DecoderConfig, got {type(config).__name__}"
             )
         _check_module_dtype(dtype, "DecoderLM")
+        if quant_group_size is not None:
+            _check_group_size(quant_group_size)
         self.config = config
         self.dtype = dtype
+        self._quant_group_size = quant_group_size
         self.vocab_size = config.vocab_size
         self.max_seq_len = config.max_seq_len
         self.backend = backend
@@ -184,7 +197,13 @@ class DecoderLM(Module):
         )
         self.layers: list[_DecoderBlock] = []
         for i in range(config.num_layers):
-            block = _DecoderBlock(config, self.rope, backend=backend, dtype=dtype)
+            block = _DecoderBlock(
+                config,
+                self.rope,
+                backend=backend,
+                dtype=dtype,
+                quant_group_size=quant_group_size,
+            )
             self.layers.append(block)
             self._modules[f"layers.{i}"] = block
         self.norm = RMSNorm(
@@ -203,6 +222,21 @@ class DecoderLM(Module):
             )
         self._masks: dict[tuple[int, int], Tensor] = {}
 
+    @property
+    def quant_group_size(self) -> int | None:
+        return self._quant_group_size
+
+    @staticmethod
+    def _projection_items(prefix: str, projection) -> list[tuple[str, Tensor]]:
+        items: list[tuple[str, Tensor]] = [(f"{prefix}.weight", projection.weight)]
+        if isinstance(projection, QuantizedLinear):
+            items.append((f"{prefix}.scales", projection.scales))
+            items.append((f"{prefix}.biases", projection.biases))
+        bias = getattr(projection, "bias", None)
+        if bias is not None:
+            items.append((f"{prefix}.bias", bias))
+        return items
+
     def _state_items(self) -> list[tuple[str, Tensor]]:
         items: list[tuple[str, Tensor]] = [
             ("embed_tokens.weight", self.embed_tokens.weight)
@@ -213,12 +247,17 @@ class DecoderLM(Module):
             items.extend(
                 [
                     (f"{p}.input_layernorm.weight", block.input_layernorm.weight),
-                    (f"{p}.self_attn.q_proj.weight", attn.q_proj.weight),
-                    (f"{p}.self_attn.k_proj.weight", attn.k_proj.weight),
-                    (f"{p}.self_attn.v_proj.weight", attn.v_proj.weight),
-                    (f"{p}.self_attn.o_proj.weight", attn.o_proj.weight),
                 ]
             )
+            for name, projection in (
+                ("q_proj", attn.q_proj),
+                ("k_proj", attn.k_proj),
+                ("v_proj", attn.v_proj),
+                ("o_proj", attn.o_proj),
+            ):
+                items.extend(
+                    self._projection_items(f"{p}.self_attn.{name}", projection)
+                )
             if self.config.qk_norm:
                 assert attn.q_norm is not None and attn.k_norm is not None
                 items.extend(
@@ -227,17 +266,18 @@ class DecoderLM(Module):
                         (f"{p}.self_attn.k_norm.weight", attn.k_norm.weight),
                     ]
                 )
-            items.extend(
-                [
-                    (
-                        f"{p}.post_attention_layernorm.weight",
-                        block.post_attention_layernorm.weight,
-                    ),
-                    (f"{p}.mlp.gate_proj.weight", block.mlp.gate_proj.weight),
-                    (f"{p}.mlp.up_proj.weight", block.mlp.up_proj.weight),
-                    (f"{p}.mlp.down_proj.weight", block.mlp.down_proj.weight),
-                ]
+            items.append(
+                (
+                    f"{p}.post_attention_layernorm.weight",
+                    block.post_attention_layernorm.weight,
+                )
             )
+            for name, projection in (
+                ("gate_proj", block.mlp.gate_proj),
+                ("up_proj", block.mlp.up_proj),
+                ("down_proj", block.mlp.down_proj),
+            ):
+                items.extend(self._projection_items(f"{p}.mlp.{name}", projection))
         items.append(("norm.weight", self.norm.weight))
         if self.lm_head is not None:
             items.append(("lm_head.weight", self.lm_head.weight))

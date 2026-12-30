@@ -6,7 +6,12 @@ from mu.nn.decoder import DecoderConfig, DecoderLM
 from mu.nn.embedding import Embedding
 from mu.nn.block import TransformerBlock
 from mu.nn.linear import Linear
-from mu.nn.kv_cache import KVCache, StandardKVCache, make_kv_cache
+from mu.nn.kv_cache import (
+    KVCache,
+    QuantizedKVCache,
+    StandardKVCache,
+    make_kv_cache,
+)
 from mu.nn.lm import TransformerLM
 from mu.nn.loss import CrossEntropyLoss, MSELoss
 from mu.nn.mlp import SwiGLU
@@ -46,6 +51,7 @@ __all__ = [
     "PositionalEncoding",
     "KVCache",
     "StandardKVCache",
+    "QuantizedKVCache",
     "make_kv_cache",
     "QuantizedLinear",
     "quantize_affine_4bit",

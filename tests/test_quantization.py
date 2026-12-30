@@ -40,13 +40,21 @@ from mu.executor.interpreter import materialize_view
 from mu.nn import (
     Linear,
     Parameter,
+    QuantizedKVCache,
     QuantizedLinear,
+    StandardKVCache,
     dequantize_affine_4bit,
+    make_kv_cache,
     quantize_affine_4bit,
 )
 from mu.region_groups import build_region
 from mu.scheduler import Scheduler
-from mu.storage import Buffer, View, reshape_view, reshape_view_strides
+from mu.storage import (
+    Buffer,
+    View,
+    reshape_view,
+    reshape_view_strides,
+)
 from mu.stitch import Node, Op, Stitch
 
 from mu.device.metal import has_metal
@@ -818,3 +826,205 @@ def test_quantized_linear_forward_matches_dequant_oracle(backend):
     expected = expected + np.asarray(qlinear.bias.tolist(), dtype=np.float32)
     got = np.asarray(_flat_values(handle), dtype=np.float32).reshape(4, 5)
     assert np.allclose(got, expected, rtol=1e-4, atol=1e-4)
+
+
+def test_quantized_kv_cache_state_nbytes_shapes_and_factory():
+    for dtype in (dtypes.float32, dtypes.float16, dtypes.bfloat16):
+        for group_size in (16, 64):
+            quantized = QuantizedKVCache(
+                2,
+                1,
+                2,
+                64,
+                8,
+                group_size=group_size,
+                dtype=dtype,
+                backend="c",
+            )
+            standard = StandardKVCache(2, 1, 2, 64, 8, dtype=dtype, backend="c")
+            expected = (
+                standard.state_nbytes
+                * (1 + 2 * dtype.itemsize / group_size)
+                / dtype.itemsize
+            )
+            assert quantized.state_nbytes == expected
+            assert standard.state_nbytes == 2 * 2 * (2 * 8 * 64 * dtype.itemsize)
+            if dtype is dtypes.float16 and group_size == 16:
+                assert quantized.state_nbytes * 8 == standard.state_nbytes * 5
+            if dtype is dtypes.float16 and group_size == 64:
+                assert quantized.state_nbytes == standard.state_nbytes * 0.53125
+            assert quantized.k_q[0].shape == (
+                1,
+                2,
+                8,
+                64 // group_size,
+                group_size,
+            )
+            assert quantized.num_layers == 2
+            assert quantized.batch_size == 1
+            assert quantized.max_seq_len == 8
+            assert quantized.seq_len == 0
+            assert quantized.group_size == group_size
+            assert quantized.n_groups == 64 // group_size
+            for group in (
+                quantized.k_q,
+                quantized.v_q,
+                quantized.k_scales,
+                quantized.v_scales,
+                quantized.k_biases,
+                quantized.v_biases,
+            ):
+                assert isinstance(group, tuple) and len(group) == 2
+                for tensor in group:
+                    assert tensor.buffer is not None
+                    assert tensor.buffer.backend == "c"
+                    assert tensor.dtype is (
+                        dtypes.uint8
+                        if group in (quantized.k_q, quantized.v_q)
+                        else dtype
+                    )
+            for tensor in quantized.k_q + quantized.v_q:
+                assert tensor.shape == (1, 2, 8, 64 // group_size, group_size)
+            for tensor in (
+                quantized.k_scales
+                + quantized.v_scales
+                + quantized.k_biases
+                + quantized.v_biases
+            ):
+                assert tensor.shape == (1, 2, 8, 64 // group_size)
+            with pytest.raises(AttributeError):
+                quantized.k_q = ()  # type: ignore[misc]
+
+    q8 = make_kv_cache(
+        "q8",
+        num_layers=1,
+        batch_size=1,
+        num_kv_heads=1,
+        head_dim=64,
+        max_seq_len=4,
+    )
+    assert isinstance(q8, QuantizedKVCache)
+    assert q8.dtype is dtypes.float16 and q8.group_size == 64
+    assert q8.k_q[0].shape == (1, 1, 4, 1, 64)
+    standard = make_kv_cache(
+        "standard",
+        num_layers=1,
+        batch_size=1,
+        num_kv_heads=1,
+        head_dim=4,
+        max_seq_len=4,
+    )
+    assert isinstance(standard, StandardKVCache)
+    with pytest.raises(ValueError, match="unknown"):
+        make_kv_cache("bogus")
+
+    for bad_dim in (0, -1, True, 1.5):
+        with pytest.raises(ValueError, match="positive int"):
+            QuantizedKVCache(bad_dim, 1, 1, 64, 8)
+        with pytest.raises(ValueError, match="positive int"):
+            QuantizedKVCache(1, bad_dim, 1, 64, 8)
+        with pytest.raises(ValueError, match="positive int"):
+            QuantizedKVCache(1, 1, bad_dim, 64, 8)
+        with pytest.raises(ValueError, match="positive int"):
+            QuantizedKVCache(1, 1, 1, bad_dim, 8)
+        with pytest.raises(ValueError, match="positive int"):
+            QuantizedKVCache(1, 1, 1, 64, bad_dim)
+    for bad_group in (0, -8, True, 1.5):
+        with pytest.raises(ValueError, match="group_size"):
+            QuantizedKVCache(1, 1, 1, 64, 8, group_size=bad_group)
+    with pytest.raises(ValueError, match="divisible"):
+        QuantizedKVCache(1, 1, 1, 12, 8, group_size=8)
+    with pytest.raises(TypeError, match="dtype"):
+        QuantizedKVCache(1, 1, 1, 64, 8, dtype="float16")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="dtype"):
+        QuantizedKVCache(1, 1, 1, 64, 8, dtype=dtypes.float64)
+    cache = QuantizedKVCache(1, 1, 1, 16, 4, group_size=16, dtype=dtypes.float16)
+    with pytest.raises(ValueError, match="advance"):
+        cache.advance(-1)
+    with pytest.raises(ValueError, match="advance"):
+        cache.advance(True)
+    cache.advance(4)
+    with pytest.raises(ValueError, match="exceeds"):
+        cache.advance(1)
+    cache.reset()
+    assert cache.seq_len == 0
+
+
+@pytest.mark.parametrize("backend", ["interp", "c", "metal"])
+def test_quantized_kv_cache_update_zero_span_roundtrip_and_state(backend):
+    _skip_metal(backend)
+    rng = np.random.default_rng(13)
+    B, H, L, D, G, T = 1, 2, 8, 16, 16, 2
+    cache_backend = "c" if backend == "interp" else backend
+    cache = QuantizedKVCache(
+        1, B, H, D, L, group_size=G, dtype=dtypes.float16, backend=cache_backend
+    )
+    k_np = rng.standard_normal((B, H, T, D)).astype(np.float16)
+    v_np = rng.standard_normal((B, H, T, D)).astype(np.float16)
+    # One constant group must reconstruct x_min exactly with no NaNs.
+    k_np[0, 1, 0, :] = np.float16(0.5)
+    v_np[0, 0, 1, :] = np.float16(-0.25)
+    k = Tensor(k_np.astype(np.float32).tolist(), dtype=dtypes.float16)
+    v = Tensor(v_np.astype(np.float32).tolist(), dtype=dtypes.float16)
+    k_out, v_out = cache.update(0, k, v, pos=0)
+    assert k_out.shape == (B, H, T, D)
+    assert v_out.shape == (B, H, T, D)
+    assert k_out.dtype is dtypes.float16 and v_out.dtype is dtypes.float16
+    stitch = Stitch([k_out.node, v_out.node])
+    if backend == "interp":
+        results = Executor(stitch).run()
+        ex = None
+    else:
+        groups = Scheduler(stitch, backend=backend).schedule()
+        ex = Executor(
+            stitch,
+            backend=get_backend(backend),
+            allow_f32_reduction_accum=True,
+        )
+        results = ex.run_candidates(groups, backend=backend)
+        assert ex.interp_nodes == 0 and ex.metal_fallbacks == 0
+    k_at = np.asarray(_flat_values(results[k_out.node]), dtype=np.float32).reshape(
+        B, H, T, D
+    )
+    v_at = np.asarray(_flat_values(results[v_out.node]), dtype=np.float32).reshape(
+        B, H, T, D
+    )
+    assert np.all(np.isfinite(k_at)) and np.all(np.isfinite(v_at))
+    assert np.all(k_at[0, 1, 0, :] == np.float32(0.5))
+    assert np.all(v_at[0, 0, 1, :] == np.float32(-0.25))
+    assert np.all(np.not_equal(k_at, k_np.astype(np.float32)) | np.isfinite(k_at))
+    # Output equals host dequantization of the stored state buffers.
+    for state_group, scales_group, biases_group, got in (
+        (cache.k_q, cache.k_scales, cache.k_biases, k_at),
+        (cache.v_q, cache.v_scales, cache.v_biases, v_at),
+    ):
+        q = np.asarray(state_group[0].buffer.to_list(), dtype=np.int32).reshape(
+            B, H, L, 1, G
+        )
+        scales = np.asarray(scales_group[0].buffer.to_list(), dtype=np.float32).reshape(
+            B, H, L, 1
+        )
+        biases = np.asarray(biases_group[0].buffer.to_list(), dtype=np.float32).reshape(
+            B, H, L, 1
+        )
+        deq = (q.astype(np.float32) * scales[..., None] + biases[..., None]).reshape(
+            B, H, L, D
+        )
+        assert np.allclose(got, deq[:, :, :T, :], rtol=0, atol=2e-3)
+    assert cache.seq_len == 0
+
+    # Validation matches StandardKVCache.
+    other = dtypes.bfloat16
+    with pytest.raises(TypeError, match="layer_idx"):
+        cache.update(True, k, v)
+    with pytest.raises(ValueError, match="layer_idx"):
+        cache.update(1, k, v)
+    with pytest.raises(TypeError, match="Tensor"):
+        cache.update(0, [[0.0]], v)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="needs"):
+        cache.update(0, Tensor.zeros((B, H, T), dtype=dtypes.float16), v)
+    with pytest.raises(ValueError, match="does not match"):
+        cache.update(0, Tensor.zeros((B, H + 1, T, D), dtype=dtypes.float16), v)
+    bad = Tensor.zeros((B, H, T, D), dtype=other, backend=cache_backend)
+    with pytest.raises(TypeError, match="dtype"):
+        cache.update(0, k, bad)
