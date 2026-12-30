@@ -96,7 +96,7 @@ test causal hypotheses.
 
 | Tap | Location |
 |---|---|
-| `embed` | `TransformerLM` token + positional embedding output |
+| `embed` | `TransformerLM` / `DecoderLM` token (+ positional) embedding output |
 | `block{i}.resid_pre` | residual stream entering block `i` |
 | `block{i}.attn.scores` | pre-softmax QK scores |
 | `block{i}.attn.probs` | post-softmax attention weights |
@@ -147,5 +147,5 @@ timing check recorded in [Performance](performance.md).
 - No `CompiledStep` trace capture/replay in v1 (explicit refusal).
 - `mu_interp/` scripts and checkpoint/load-save utilities are follow-up work
   outside core.
-- No sparse/modular execution primitives (`TOPK`, `WHERE`, `GATHER`/
-  `SCATTER_ADD`, block-sparse skipping) before the Metal spike and Stage 4.
+- `GATHER` and `SLICE_WRITE` exist for inference/state updates; `TOPK`,
+  `WHERE`, `SCATTER_ADD`, and block-sparse skipping remain deferred.

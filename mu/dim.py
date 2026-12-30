@@ -398,7 +398,7 @@ def max_value(dim: Dim) -> int:
     Raises `ValueError` when a variable is unbounded or the operation has no
     interval rule; workspace sizing and static bound checks must fail loudly.
     """
-    lo, hi = _bounds(dim)
+    _, hi = _bounds(dim)
     if hi is None:
         raise ValueError(f"symbolic dimension {dim!r} is unbounded")
     return hi

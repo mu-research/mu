@@ -9,7 +9,7 @@
 Windows is not supported yet. The runtime has no Python dependencies; kernels
 are generated as C and compiled with the system compiler on first use.
 
-`mu` is not published on PyPI, so `pip install mu` will not install this
+`mu` is not yet published on PyPI, so `pip install mu` will not install this
 project.
 
 ## Install from source
@@ -64,8 +64,39 @@ python examples/train_mlp.py
 ```
 
 It builds a two-layer MLP with `mu.nn`, trains it with SGD, and prints a loss
-that falls from about 7.2 to about 0.77 over 20 steps. The
+that falls from about 7.22 to about 0.77 over 20 steps. The
 [MLP tutorial](tutorial-mlp.md) walks through the same code line by line.
+
+For repeated training, `CompiledStep` captures the forward pass, backward
+pass, and optimizer update into one replayable program. See
+[CompiledStep](api/compiled-step.md).
+
+## Train a tiny language model
+
+[`examples/train_tiny_lm.py`](../examples/train_tiny_lm.py) trains a small
+character-level transformer language model on `examples/data/tiny.txt` using
+`TransformerLM`, `CrossEntropyLoss`, and `SGD`:
+
+```sh
+python examples/train_tiny_lm.py
+```
+
+For decoder-only LLM inference, `mu` includes `DecoderLM`, grouped-query
+attention, RoPE, KV caches, half precision, 4-bit weight quantization, and
+safetensors loading. See [LLM inference & checkpoints](api/llm.md).
+
+## Optional Metal backend
+
+On Apple Silicon macOS, the optional Metal backend can execute supported
+regions with `backend="metal"`:
+
+```python
+x = Tensor([[1.0, 2.0], [3.0, 4.0]])
+out = (x @ x).realize(backend="metal")
+```
+
+The CPU `backend="c"` remains the default and complete training path. See
+[Limitations](limitations.md) for the current Metal coverage.
 
 ## Run the test suite
 
@@ -86,6 +117,8 @@ uv run mypy
 - [Build and train an MLP](tutorial-mlp.md)
 - [Tensor API](api/tensor.md)
 - [nn API](api/nn.md)
+- [LLM inference & checkpoints](api/llm.md)
 - [CompiledStep](api/compiled-step.md)
+- [CompiledDecode](api/compiled-decode.md)
 - [Architecture](architecture.md)
 - [Limitations](limitations.md)

@@ -74,10 +74,6 @@ def _as_int(value: Any) -> int:
     return value
 
 
-def _c_cast(dtype: Any) -> str:
-    return _arith_type(dtype)
-
-
 _RAW_COPY_REGIONS = ("copy", "gather", "write")
 
 
@@ -294,7 +290,7 @@ def _index_expr(index, axes: set[str]) -> str:
     return " + ".join(terms) if terms else "0"
 
 
-def _literal(value: float | int, dtype: Any) -> str:
+def _literal(value: float | int) -> str:
     # Render like the legacy C emitter: plain C literals (not narrowed casts) so
     # int/float constants follow the same C promotion and rounding rules.
     if isinstance(value, int):
@@ -476,7 +472,7 @@ def _lower_symbolic_region(region: Region) -> str:
 
     def value_expr(value, axes: dict[str, str], refs: dict[str, str]) -> str:
         if isinstance(value, Const):
-            return _literal(value.value, value.dtype)
+            return _literal(value.value)
         if isinstance(value, Load):
             if value.buffer.name not in buffer_names:
                 raise ValueError(f"load from undeclared buffer {value.buffer.name!r}")
@@ -892,7 +888,7 @@ def _lower_region(region: Region, matmul_schedule: str) -> str:
         if axis_exprs is None:
             axis_exprs = {axis: axis for axis in axes}
         if isinstance(value, Const):
-            return _literal(value.value, value.dtype)
+            return _literal(value.value)
         if isinstance(value, Load):
             if value.buffer.name not in buffer_names:
                 raise ValueError(f"load from undeclared buffer {value.buffer.name!r}")
@@ -1424,7 +1420,6 @@ def _lower_region(region: Region, matmul_schedule: str) -> str:
         c_base = _index_expr(st.c_index, axes)
         acc_c = arith_cast(st.acc_dtype)
         c_c = arith_cast(st.c.dtype)
-        c0, c1 = st.c_strides
         m, n, k = st.m, st.n, st.k
         d1 = pad + "  "
         d2 = pad + "    "

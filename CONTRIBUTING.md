@@ -1,7 +1,7 @@
 # Contributing to mu
 
-`mu` is an early-stage research framework. Contributions that keep the code
-small, tested, and measured are welcome.
+`mu` is a lightweight, zero-dependency machine learning framework.
+Contributions that keep the code small, tested, and measured are welcome.
 
 ## Development setup
 
@@ -24,6 +24,7 @@ Run `./scripts/package_smoke.sh` when touching packaging or public exports.
 
 ## Where to start
 
+- Start with [`docs/README.md`](docs/README.md) for the documentation map.
 - Read [`docs/architecture.md`](docs/architecture.md) for the layers and seams.
 - Read [`docs/workflow.md`](docs/workflow.md) for the change loop and contract
   triggers.

@@ -1,6 +1,6 @@
 # Security Policy
 
-`mu` is pre-1.0 research software and does not provide a security guarantee.
+`mu` is pre-1.0 software and does not provide a security guarantee.
 The latest commit on the default branch is the supported version.
 
 ## Reporting a vulnerability

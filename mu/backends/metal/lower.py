@@ -36,7 +36,6 @@ from mu.stitch import Op
 
 __all__ = ["MetalKernelSpec", "lower_region", "supports_region"]
 
-_F32 = ("float", 32)
 _INFIX = {
     Op.ADD: "+",
     Op.SUB: "-",
@@ -196,8 +195,6 @@ def _load_expr(buffer_expr: str, dtype: Any) -> str:
 
 
 def _store_expr(dtype: Any, value: str) -> str:
-    if _is_half(dtype):
-        return f"({_msl_type(dtype)})({value})"
     return f"({_msl_type(dtype)})({value})"
 
 
@@ -232,7 +229,7 @@ def _literal(value: float | int, dtype: Any) -> str:
     return text + "f"
 
 
-def _index_expr(index: Index, axes: dict[str, str], buffers: dict[str, str]) -> str:
+def _index_expr(index: Index, axes: dict[str, str]) -> str:
     terms: list[str] = []
     for axis, stride in index.terms:
         if axis not in axes:
@@ -276,7 +273,7 @@ class _Emitter:
             return _literal(value.value, value.dtype)
         if isinstance(value, Load):
             name = _buffer_ident(self.buffer_map, value.buffer.name)
-            access = f"{name}[{_index_expr(value.index, axes, self.buffer_map)}]"
+            access = f"{name}[{_index_expr(value.index, axes)}]"
             if self.raw_half and _is_half(value.buffer.dtype):
                 return access
             return _load_expr(access, value.buffer.dtype)
@@ -355,7 +352,7 @@ class _Emitter:
             return
         if isinstance(stmt, Store):
             bname = _buffer_ident(self.buffer_map, stmt.buffer.name)
-            idx = _index_expr(stmt.index, axes, self.buffer_map)
+            idx = _index_expr(stmt.index, axes)
             dtype = stmt.buffer.dtype
             if _is_half(dtype) and self.raw_half:
                 if isinstance(stmt.value, Const) and stmt.value.value == 0:
@@ -375,9 +372,9 @@ class _Emitter:
             out_name = _buffer_ident(self.buffer_map, stmt.out.name)
             table_name = _buffer_ident(self.buffer_map, stmt.table.name)
             idx_name = _buffer_ident(self.buffer_map, stmt.indices.name)
-            out_idx = _index_expr(stmt.out_index, axes, self.buffer_map)
-            tab_idx = _index_expr(stmt.table_index, axes, self.buffer_map)
-            idx_idx = _index_expr(stmt.indices_index, axes, self.buffer_map)
+            out_idx = _index_expr(stmt.out_index, axes)
+            tab_idx = _index_expr(stmt.table_index, axes)
+            idx_idx = _index_expr(stmt.indices_index, axes)
             idx_var = self.fresh("gidx", "idx")
             off_var = self.fresh("goff", "off")
             stride0 = stmt.table.strides[0]
@@ -400,7 +397,7 @@ class _Emitter:
             self.matmul_stmt(stmt, lines, pad, axes, refs)
             return
         if isinstance(stmt, QMatmul):
-            self.qmatmul_stmt(stmt, lines, pad, axes, refs)
+            self.qmatmul_stmt(stmt, lines, pad, axes)
             return
         raise UnsupportedKernel(f"unsupported Metal statement {type(stmt).__name__}")
 
@@ -416,9 +413,9 @@ class _Emitter:
         col_expr: str | None = None,
     ) -> None:
         c_name = _buffer_ident(self.buffer_map, st.c.name)
-        a_base = _index_expr(st.a_index, axes, self.buffer_map)
-        b_base = _index_expr(st.b_index, axes, self.buffer_map)
-        c_base = _index_expr(st.c_index, axes, self.buffer_map)
+        a_base = _index_expr(st.a_index, axes)
+        b_base = _index_expr(st.b_index, axes)
+        c_base = _index_expr(st.c_index, axes)
         a0, a1 = st.a_strides
         b0, b1 = st.b_strides
         c0, c1 = st.c_strides
@@ -491,7 +488,6 @@ class _Emitter:
         lines: list[str],
         pad: str,
         axes: dict[str, str],
-        refs: dict[str, str],
         *,
         row_expr: str | None = None,
         col_expr: str | None = None,
@@ -501,8 +497,8 @@ class _Emitter:
         w_name = _buffer_ident(self.buffer_map, st.weight_q.name)
         s_name = _buffer_ident(self.buffer_map, st.scales.name)
         b_name = _buffer_ident(self.buffer_map, st.biases.name)
-        x_base = _index_expr(st.x_index, axes, self.buffer_map)
-        out_base = _index_expr(st.out_index, axes, self.buffer_map)
+        x_base = _index_expr(st.x_index, axes)
+        out_base = _index_expr(st.out_index, axes)
         x_offset = _as_int(st.x_offset)
         x_stride_m = _as_int(st.x_stride_m)
         out_stride_m = _as_int(st.out_stride_m)
@@ -1373,7 +1369,6 @@ def lower_region(
             qmatmul,
             lines,
             "  ",
-            {},
             {},
             row_expr="mu_qm_row",
             col_expr="mu_qm_col",

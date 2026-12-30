@@ -1,6 +1,6 @@
 # Code of Conduct
 
-`mu` is a small research project and we want participation to be respectful,
+`mu` is an open-source project and we want participation to be respectful,
 constructive, and harassment-free.
 
 ## Expected behavior
