@@ -88,9 +88,10 @@ ELEM_OPS = frozenset(
         Op.SQRT,
         Op.TANH,
         Op.EQ,
+        Op.CAST,
     }
 )
-UNARY_ELEM_OPS = frozenset({Op.EXP, Op.LOG, Op.SQRT, Op.TANH})
+UNARY_ELEM_OPS = frozenset({Op.EXP, Op.LOG, Op.SQRT, Op.TANH, Op.CAST})
 REDUCE_KINDS = (Op.SUM, Op.MAX)
 
 # Implicit coordinate axes for Matmul operand/epilogue expressions. Builders

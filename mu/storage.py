@@ -1,9 +1,10 @@
 """Buffers and views.
 
 A `Buffer` owns bytes plus a dtype (`bytearray`, native little-endian,
-`struct`-packed; bfloat16 truncates via float32). A `View` is an address
-recipe `(base, shape, strides, offset)` over a buffer and never copies.
-All dims may be symbolic; indexing requires them resolved (see `concrete`).
+`struct`-packed; half dtypes use the `mu/dtype.py` RNE helpers). A `View` is
+an address recipe `(base, shape, strides, offset)` over a buffer and never
+copies. All dims may be symbolic; indexing requires them resolved (see
+`concrete`).
 """
 
 from __future__ import annotations
@@ -24,7 +25,14 @@ from mu.dim import (
     resolve_shape,
     strides_for_shape,
 )
-from mu.dtype import DType, infer_dtype
+from mu.dtype import (
+    DType,
+    bf16_bits_to_f32,
+    f16_bits_to_f32,
+    f32_to_bf16_bits,
+    f32_to_f16_bits,
+    infer_dtype,
+)
 
 
 def _check_dim(value, what):
@@ -35,22 +43,38 @@ def _check_dim(value, what):
 def _pack_bf16(values):
     out = bytearray()
     for v in values:
-        out += struct.pack("<f", float(v))[2:]
+        out += struct.pack("<H", f32_to_bf16_bits(v))
     return out
 
 
 def _unpack_bf16(data, n):
-    return [
-        struct.unpack("<f", b"\x00\x00" + bytes(data[i * 2 : (i + 1) * 2]))[0]
-        for i in range(n)
-    ]
+    if n == 0:
+        return []
+    words = struct.unpack(f"<{n}H", data)
+    return [bf16_bits_to_f32(w) for w in words]
+
+
+def _pack_f16(values):
+    out = bytearray()
+    for v in values:
+        out += struct.pack("<H", f32_to_f16_bits(v))
+    return out
+
+
+def _unpack_f16(data, n):
+    if n == 0:
+        return []
+    words = struct.unpack(f"<{n}H", data)
+    return [f16_bits_to_f32(w) for w in words]
 
 
 def pack(values, dtype):
     values = list(values)
-    fmt = dtype.struct_format
-    if fmt is None:
+    if dtype.name == "float16":
+        return _pack_f16(values)
+    if dtype.name == "bfloat16":
         return _pack_bf16(values)
+    fmt = dtype.struct_format
     if not values:
         return bytearray()
     return bytearray(struct.pack(f"<{len(values)}{fmt}", *values))
@@ -60,9 +84,11 @@ def unpack(buffer):
     n = buffer.numel
     if n == 0:
         return []
-    fmt = buffer.dtype.struct_format
-    if fmt is None:
+    if buffer.dtype.name == "float16":
+        return _unpack_f16(buffer.data, n)
+    if buffer.dtype.name == "bfloat16":
         return _unpack_bf16(buffer.data, n)
+    fmt = buffer.dtype.struct_format
     return list(struct.unpack(f"<{n}{fmt}", buffer.data))
 
 

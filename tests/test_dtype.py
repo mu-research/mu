@@ -45,7 +45,8 @@ def test_upper_dtypes_nesting():
     assert upper_dtypes(float64) == {float64}
     assert upper_dtypes(float32) == {float32, float64}
     assert float32 in upper_dtypes(int32)
-    assert bfloat16 in upper_dtypes(float16)
+    assert bfloat16 not in upper_dtypes(float16)
+    assert least_upper_dtype(float16, bfloat16) is float32
 
 
 def test_itemsize_and_struct_format():
