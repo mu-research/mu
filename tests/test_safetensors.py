@@ -12,7 +12,13 @@ import numpy as np
 import pytest
 
 from mu import Tensor, inference_mode
-from mu.dtype import dtypes
+from mu.dtype import (
+    bf16_bits_to_f32,
+    dtypes,
+    f16_bits_to_f32,
+    f32_to_bf16_bits,
+    f32_to_f16_bits,
+)
 from mu.io import (
     MAX_HEADER_BYTES,
     SafeTensorsReader,
@@ -24,6 +30,7 @@ from mu.io import (
 from mu.llm import hf_map, load_hf_decoder
 from mu.nn import DecoderConfig, DecoderLM
 from mu.device.metal import has_metal
+from mu.storage import Buffer
 
 METAL = has_metal()
 
@@ -562,8 +569,8 @@ def test_load_hf_decoder_skips_tied_lm_head_only_shard(tmp_path, monkeypatch):
     real_reader = hf_map.SafeTensorsReader
 
     class RecordingReader:
-        def __init__(self, path):
-            self._inner = real_reader(path)
+        def __init__(self, path, *, target_dtype=dtypes.float32):
+            self._inner = real_reader(path, target_dtype=target_dtype)
             opened.append(Path(path).resolve())
 
         def __enter__(self):
@@ -624,3 +631,240 @@ def test_load_hf_decoder_duplicate_shard_tensor_and_directory(tmp_path):
         np.asarray(target2.embed_tokens.weight.tolist(), dtype=np.float32),
         np.asarray(source.embed_tokens.weight.tolist(), dtype=np.float32),
     )
+
+
+_HALF_DTYPES = (dtypes.float16, dtypes.bfloat16)
+_NATIVE_DTYPE = {
+    "F32": dtypes.float32,
+    "F16": dtypes.float16,
+    "BF16": dtypes.bfloat16,
+}
+
+
+def _metal_supports_dtype(dtype) -> bool:
+    if not METAL:
+        return False
+    if dtype is dtypes.bfloat16:
+        from mu.backends.metal import MetalBackend
+
+        return MetalBackend().supports_bfloat16
+    return True
+
+
+def test_safetensors_target_dtype_matrix_and_native_preservation(tmp_path):
+    # Values covering RNE ties, subnormals, signed zero, infinity, and quiet NaN.
+    val_f32 = [
+        1.0,
+        1.0009765625,
+        1.001953125,
+        0.0,
+        -0.0,
+        2.0**-24,
+        2.0**-133,
+        65520.0,
+        float("inf"),
+        -float("inf"),
+        float("nan"),
+    ]
+    raw_by_stored = {
+        "F32": struct.pack(f"<{len(val_f32)}f", *val_f32),
+        "F16": struct.pack(f"<{len(val_f32)}H", *[f32_to_f16_bits(v) for v in val_f32]),
+        "BF16": struct.pack(
+            f"<{len(val_f32)}H", *[f32_to_bf16_bits(v) for v in val_f32]
+        ),
+    }
+    path = tmp_path / "matrix.safetensors"
+    for stored in ("F32", "F16", "BF16"):
+        _make_file(path, {"t": (stored, (len(val_f32),), raw_by_stored[stored])})
+
+        with SafeTensorsReader(path, target_dtype=None) as reader:
+            native = reader.read_tensor("t")
+        assert native.dtype is _NATIVE_DTYPE[stored]
+        assert bytes(native.data) == raw_by_stored[stored]
+
+        loaded_native = load_safetensors(path, target_dtype=None)["t"]
+        assert loaded_native.dtype is _NATIVE_DTYPE[stored]
+        assert bytes(loaded_native.data) == raw_by_stored[stored]
+
+        for target in (dtypes.float32, dtypes.float16, dtypes.bfloat16):
+            with SafeTensorsReader(path, target_dtype=target) as reader:
+                buf = reader.read_tensor("t")
+            assert buf.dtype is target
+            assert buf.nbytes == len(val_f32) * target.itemsize
+            loaded = load_safetensors(path, target_dtype=target)["t"]
+            assert loaded.dtype is target
+            assert bytes(loaded.data) == bytes(buf.data)
+
+            if stored == "F32":
+                if target is dtypes.float32:
+                    assert bytes(buf.data) == raw_by_stored["F32"]
+                elif target is dtypes.float16:
+                    assert bytes(buf.data) == struct.pack(
+                        f"<{len(val_f32)}H", *[f32_to_f16_bits(v) for v in val_f32]
+                    )
+                else:
+                    assert bytes(buf.data) == struct.pack(
+                        f"<{len(val_f32)}H", *[f32_to_bf16_bits(v) for v in val_f32]
+                    )
+            elif stored == "F16":
+                vals = [
+                    f16_bits_to_f32(w)
+                    for w in struct.unpack(f"<{len(val_f32)}H", raw_by_stored["F16"])
+                ]
+                if target is dtypes.float32:
+                    expected = Buffer(vals, dtypes.float32)
+                    got = buf.to_list()
+                    assert all(
+                        (math.isnan(a) and math.isnan(b)) or a == b
+                        for a, b in zip(got, expected.to_list())
+                    )
+                elif target is dtypes.float16:
+                    assert bytes(buf.data) == raw_by_stored["F16"]
+                else:
+                    assert bytes(buf.data) == struct.pack(
+                        f"<{len(val_f32)}H", *[f32_to_bf16_bits(v) for v in vals]
+                    )
+            else:
+                vals = [
+                    bf16_bits_to_f32(w)
+                    for w in struct.unpack(f"<{len(val_f32)}H", raw_by_stored["BF16"])
+                ]
+                if target is dtypes.float32:
+                    expected = Buffer(vals, dtypes.float32)
+                    got = buf.to_list()
+                    assert all(
+                        (math.isnan(a) and math.isnan(b)) or a == b
+                        for a, b in zip(got, expected.to_list())
+                    )
+                elif target is dtypes.bfloat16:
+                    assert bytes(buf.data) == raw_by_stored["BF16"]
+                else:
+                    assert bytes(buf.data) == struct.pack(
+                        f"<{len(val_f32)}H", *[f32_to_f16_bits(v) for v in vals]
+                    )
+
+    for bad in (dtypes.float64, dtypes.int32, dtypes.bool, "float16", 16):
+        with pytest.raises(ValueError, match="target_dtype"):
+            SafeTensorsReader(path, target_dtype=bad)
+        with pytest.raises(ValueError, match="target_dtype"):
+            load_safetensors(path, target_dtype=bad)
+
+
+@pytest.mark.parametrize("src_dtype", ["F32", "F16", "BF16"])
+@pytest.mark.parametrize(
+    "target_dtype",
+    [dtypes.float32, dtypes.float16, dtypes.bfloat16],
+    ids=["fp32", "fp16", "bf16"],
+)
+def test_load_hf_decoder_target_dtype_matrix_and_backends(
+    tmp_path, src_dtype, target_dtype
+):
+    cfg = _tiny_cfg(qk_norm=False, tie=True)
+    random.seed(31)
+    source = DecoderLM(cfg)
+    path = tmp_path / f"model_{src_dtype}.safetensors"
+    _make_file(path, _checkpoint_entries(source, src_dtype))
+    ids = Tensor([[1, 2, 3]], dtype=dtypes.int32)
+    with inference_mode():
+        out_ref = source(ids)
+        out_ref.realize(backend="c")
+    ref = np.asarray(out_ref.buffer.to_list(), dtype=np.float64).reshape(1, 3, 16)
+    tol = {
+        dtypes.float32: (5e-2, 5e-2),
+        dtypes.float16: (5e-2, 5e-2),
+        dtypes.bfloat16: (5e-2, 5e-2),
+    }[target_dtype]
+    for backend in ("c", "metal"):
+        if backend == "metal" and not _metal_supports_dtype(target_dtype):
+            continue
+        target = DecoderLM(cfg, dtype=target_dtype, backend=backend)
+        load_hf_decoder(target, path)
+        for name, param in target.state_dict().items():
+            assert param.buffer.dtype is target_dtype, name
+            assert param.buffer.backend == backend, name
+        with inference_mode():
+            out = target(ids)
+            out.realize(backend=backend)
+        assert out.dtype is target_dtype
+        got = np.asarray(out.buffer.to_list(), dtype=np.float64).reshape(1, 3, 16)
+        assert np.allclose(got, ref, rtol=tol[0], atol=tol[1])
+
+
+@pytest.mark.parametrize(
+    "code,target_dtype,pack_fmt,pattern",
+    [
+        ("F16", dtypes.float16, "H", [0x8000, 0x0001, 0x7E01, 0x3C00, 0xFC00, 0x0000]),
+        (
+            "BF16",
+            dtypes.bfloat16,
+            "H",
+            [0x8000, 0x0001, 0x7FC1, 0x3F80, 0xFF80, 0x0000],
+        ),
+        (
+            "F32",
+            dtypes.float32,
+            "I",
+            [0x80000000, 0x00000001, 0x7FC00001, 0x3F800000, 0xFF800000, 0x00000000],
+        ),
+    ],
+)
+def test_load_hf_decoder_transposed_raw_bits_preserved(
+    tmp_path, code, target_dtype, pack_fmt, pattern
+):
+    cfg = _tiny_cfg(qk_norm=False, tie=True)
+    random.seed(32)
+    source = DecoderLM(cfg)
+    entries = _checkpoint_entries(source, code)
+    name = "model.layers.0.self_attn.k_proj.weight"
+    hf_shape = entries[name][1]
+    numel = 1
+    for dim in hf_shape:
+        numel *= dim
+    words = [pattern[i % len(pattern)] for i in range(numel)]
+    entries[name] = (code, hf_shape, struct.pack(f"<{numel}{pack_fmt}", *words))
+    path = tmp_path / f"raw_{code}.safetensors"
+    _make_file(path, entries)
+    in_f, out_f = (8, 4) if code in ("F16", "BF16") else (8, 4)
+    assert hf_shape == (out_f, in_f)
+    expected_words = [words[i * in_f + j] for j in range(in_f) for i in range(out_f)]
+    expected_bytes = struct.pack(f"<{numel}{pack_fmt}", *expected_words)
+    for backend in ("c", "metal"):
+        if backend == "metal" and not _metal_supports_dtype(target_dtype):
+            continue
+        target = DecoderLM(cfg, dtype=target_dtype, backend=backend)
+        load_hf_decoder(target, path)
+        param = target.state_dict()["layers.0.self_attn.k_proj.weight"]
+        assert param.buffer.dtype is target_dtype
+        assert param.buffer.backend == backend
+        assert bytes(param.buffer.data) == expected_bytes
+
+
+def test_load_hf_decoder_pass1_model_dtype_and_byteorder_guard(tmp_path, monkeypatch):
+    cfg = _tiny_cfg(qk_norm=True, tie=True)
+    random.seed(33)
+    source = DecoderLM(cfg)
+    path = tmp_path / "model.safetensors"
+    _make_file(path, _checkpoint_entries(source, "F32"))
+    target = DecoderLM(cfg, dtype=dtypes.float16)
+    snapshot = {
+        name: bytes(param.buffer.data) for name, param in target.state_dict().items()
+    }
+    target.dtype = dtypes.float64
+    with pytest.raises(ValueError, match="dtype"):
+        load_hf_decoder(target, path)
+    for name, param in target.state_dict().items():
+        assert bytes(param.buffer.data) == snapshot[name], name
+    target.dtype = "float16"
+    with pytest.raises(TypeError, match="dtype"):
+        load_hf_decoder(target, path)
+    for name, param in target.state_dict().items():
+        assert bytes(param.buffer.data) == snapshot[name], name
+    target.dtype = dtypes.float16
+
+    import types
+
+    monkeypatch.setattr(hf_map, "sys", types.SimpleNamespace(byteorder="big"))
+    with pytest.raises(RuntimeError, match="little-endian"):
+        load_hf_decoder(target, path)
+    for name, param in target.state_dict().items():
+        assert bytes(param.buffer.data) == snapshot[name], name

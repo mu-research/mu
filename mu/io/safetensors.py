@@ -1,4 +1,4 @@
-"""Zero-dependency `safetensors` reader (CPU float32 Buffers, read-only mmap)."""
+"""Zero-dependency `safetensors` reader (CPU Buffers, read-only mmap)."""
 
 from __future__ import annotations
 
@@ -10,7 +10,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator
 
-from mu.dtype import dtypes
+from mu.dtype import (
+    DType,
+    bf16_bits_to_f32,
+    dtypes,
+    f16_bits_to_f32,
+    f32_to_bf16_bits,
+    f32_to_f16_bits,
+)
 from mu.storage import Buffer
 
 __all__ = [
@@ -24,6 +31,12 @@ __all__ = [
 
 MAX_HEADER_BYTES = 100 * 1024 * 1024
 _ITEMSIZE = {"F32": 4, "F16": 2, "BF16": 2}
+_STORED_DTYPES = {
+    "F32": dtypes.float32,
+    "F16": dtypes.float16,
+    "BF16": dtypes.bfloat16,
+}
+_TARGET_DTYPES = (dtypes.float32, dtypes.float16, dtypes.bfloat16)
 _ENTRY_FIELDS = frozenset(("dtype", "shape", "data_offsets"))
 
 
@@ -216,40 +229,129 @@ def read_safetensors_header(
     return metadata, headers
 
 
-def _convert_float32(raw: bytes, meta: TensorMeta) -> Buffer:
+def _validate_target_dtype(target_dtype: DType | None) -> None:
+    if target_dtype is not None and target_dtype not in _TARGET_DTYPES:
+        raise ValueError(f"unsupported safetensors target_dtype {target_dtype!r}")
+
+
+def _validate_conversion(stored_dtype: str, target_dtype: DType | None) -> DType:
+    if stored_dtype not in _STORED_DTYPES:
+        raise ValueError(f"unsupported safetensors dtype {stored_dtype!r}")
+    _validate_target_dtype(target_dtype)
+    if target_dtype is None:
+        return _STORED_DTYPES[stored_dtype]
+    return target_dtype
+
+
+def _f32_to_f16(raw: bytes, n: int) -> bytes:
+    out = bytearray(2 * n)
+    chunk = 65536
+    for start in range(0, n, chunk):
+        count = min(chunk, n - start)
+        vals = struct.unpack(f"<{count}f", raw[start * 4 : (start + count) * 4])
+        words = [f32_to_f16_bits(v) for v in vals]
+        out[start * 2 : (start + count) * 2] = struct.pack(f"<{count}H", *words)
+    return bytes(out)
+
+
+def _f32_to_bf16(raw: bytes, n: int) -> bytes:
+    out = bytearray(2 * n)
+    chunk = 65536
+    for start in range(0, n, chunk):
+        count = min(chunk, n - start)
+        vals = struct.unpack(f"<{count}f", raw[start * 4 : (start + count) * 4])
+        words = [f32_to_bf16_bits(v) for v in vals]
+        out[start * 2 : (start + count) * 2] = struct.pack(f"<{count}H", *words)
+    return bytes(out)
+
+
+def _f16_to_f32(raw: bytes, n: int) -> bytes:
+    out = bytearray(4 * n)
+    chunk = 65536
+    for start in range(0, n, chunk):
+        count = min(chunk, n - start)
+        words = struct.unpack(f"<{count}H", raw[start * 2 : (start + count) * 2])
+        vals = [f16_bits_to_f32(w) for w in words]
+        out[start * 4 : (start + count) * 4] = struct.pack(f"<{count}f", *vals)
+    return bytes(out)
+
+
+def _bf16_to_f32(raw: bytes, n: int) -> bytes:
+    out = bytearray(4 * n)
+    chunk = 65536
+    for start in range(0, n, chunk):
+        count = min(chunk, n - start)
+        words = struct.unpack(f"<{count}H", raw[start * 2 : (start + count) * 2])
+        bits = []
+        for w in words:
+            if (w & 0x7F80) == 0x7F80 and (w & 0x007F):
+                bits.append(w << 16)
+            else:
+                val = bf16_bits_to_f32(w)
+                bits.append(struct.unpack("<I", struct.pack("<f", val))[0])
+        out[start * 4 : (start + count) * 4] = struct.pack(f"<{count}I", *bits)
+    return bytes(out)
+
+
+def _f16_to_bf16(raw: bytes, n: int) -> bytes:
+    out = bytearray(2 * n)
+    chunk = 65536
+    for start in range(0, n, chunk):
+        count = min(chunk, n - start)
+        words = struct.unpack(f"<{count}H", raw[start * 2 : (start + count) * 2])
+        out_words = [f32_to_bf16_bits(f16_bits_to_f32(w)) for w in words]
+        out[start * 2 : (start + count) * 2] = struct.pack(f"<{count}H", *out_words)
+    return bytes(out)
+
+
+def _bf16_to_f16(raw: bytes, n: int) -> bytes:
+    out = bytearray(2 * n)
+    chunk = 65536
+    for start in range(0, n, chunk):
+        count = min(chunk, n - start)
+        words = struct.unpack(f"<{count}H", raw[start * 2 : (start + count) * 2])
+        out_words = [f32_to_f16_bits(bf16_bits_to_f32(w)) for w in words]
+        out[start * 2 : (start + count) * 2] = struct.pack(f"<{count}H", *out_words)
+    return bytes(out)
+
+
+def _convert_tensor(raw: bytes, meta: TensorMeta, target_dtype: DType | None) -> Buffer:
     if len(raw) != meta.nbytes:
         raise ValueError(
             f"tensor {meta.name!r} has {len(raw)} bytes, expected {meta.nbytes}"
         )
+    out_dtype = _validate_conversion(meta.dtype, target_dtype)
+    stored_dtype = _STORED_DTYPES[meta.dtype]
+    if stored_dtype is out_dtype:
+        return Buffer(bytearray(raw), out_dtype)
     n = meta.numel
     if meta.dtype == "F32":
-        return Buffer(bytearray(raw), dtypes.float32)
-    if meta.dtype == "F16":
-        out = bytearray(4 * n)
-        chunk = 65536
-        for start in range(0, n, chunk):
-            count = min(chunk, n - start)
-            src = raw[start * 2 : (start + count) * 2]
-            vals = struct.unpack(f"<{count}e", src)
-            out[start * 4 : (start + count) * 4] = struct.pack(f"<{count}f", *vals)
-        return Buffer(out, dtypes.float32)
-    if meta.dtype == "BF16":
-        out = bytearray(4 * n)
-        if n:
-            # float32 bits = u16 << 16 => little-endian bytes 00 00 b0 b1.
-            out[0::4] = b"\x00" * n
-            out[1::4] = b"\x00" * n
-            out[2::4] = raw[0::2]
-            out[3::4] = raw[1::2]
-        return Buffer(out, dtypes.float32)
-    raise ValueError(f"unsupported safetensors dtype {meta.dtype!r}")
+        if out_dtype is dtypes.float16:
+            return Buffer(bytearray(_f32_to_f16(raw, n)), out_dtype)
+        if out_dtype is dtypes.bfloat16:
+            return Buffer(bytearray(_f32_to_bf16(raw, n)), out_dtype)
+    elif meta.dtype == "F16":
+        if out_dtype is dtypes.float32:
+            return Buffer(bytearray(_f16_to_f32(raw, n)), out_dtype)
+        if out_dtype is dtypes.bfloat16:
+            return Buffer(bytearray(_f16_to_bf16(raw, n)), out_dtype)
+    elif meta.dtype == "BF16":
+        if out_dtype is dtypes.float32:
+            return Buffer(bytearray(_bf16_to_f32(raw, n)), out_dtype)
+        if out_dtype is dtypes.float16:
+            return Buffer(bytearray(_bf16_to_f16(raw, n)), out_dtype)
+    raise ValueError(f"cannot convert safetensors {meta.dtype} to {out_dtype}")
 
 
 class SafeTensorsReader:
-    """Read-only `mmap` context manager streaming one float32 Buffer at a time."""
+    """Read-only `mmap` context manager streaming one target-dtype Buffer at a time."""
 
-    def __init__(self, path: str | Path) -> None:
+    def __init__(
+        self, path: str | Path, *, target_dtype: DType | None = dtypes.float32
+    ) -> None:
+        _validate_target_dtype(target_dtype)
         self.path = Path(path)
+        self._target_dtype = target_dtype
         self._fd: int | None = None
         self._mm: mmap.mmap | None = None
         self._metadata: dict[str, str] = {}
@@ -306,7 +408,7 @@ class SafeTensorsReader:
         return dict(self._headers)
 
     def read_tensor(self, name: str) -> Buffer:
-        """Read one tensor as a CPU float32 Buffer (copy; valid after close)."""
+        """Read one tensor as a CPU Buffer in `target_dtype` (copy; valid after close)."""
         self._ensure_open()
         if name not in self._headers:
             raise KeyError(name)
@@ -314,7 +416,7 @@ class SafeTensorsReader:
         start = self._data_start + meta.data_offsets[0]
         end = self._data_start + meta.data_offsets[1]
         assert self._mm is not None
-        return _convert_float32(bytes(self._mm[start:end]), meta)
+        return _convert_tensor(bytes(self._mm[start:end]), meta, self._target_dtype)
 
     def iter_tensors(self) -> Iterator[tuple[str, TensorMeta, Buffer]]:
         """Yield `(name, meta, buffer)` in header order, one at a time."""
@@ -323,9 +425,11 @@ class SafeTensorsReader:
             yield name, meta, self.read_tensor(name)
 
 
-def load_safetensors(path: str | Path) -> dict[str, Buffer]:
-    """Materialize every tensor as a CPU float32 Buffer."""
-    with SafeTensorsReader(path) as reader:
+def load_safetensors(
+    path: str | Path, *, target_dtype: DType | None = dtypes.float32
+) -> dict[str, Buffer]:
+    """Materialize every tensor as a CPU Buffer in `target_dtype`."""
+    with SafeTensorsReader(path, target_dtype=target_dtype) as reader:
         return {name: buf for name, _meta, buf in reader.iter_tensors()}
 
 
