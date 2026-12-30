@@ -9,6 +9,7 @@ working.
 
 import itertools
 import math
+import struct
 from typing import Any
 
 from mu import regions as _regions
@@ -46,7 +47,7 @@ from .program import Call, Program
 from .slots import assign_from_calls, group_terminals
 from .plan import Planner
 from .replay import ReplayCache
-from .routing import GroupKeys, MatmulRoute, route_group
+from .routing import GroupKeys, MatmulRoute, QMatmulRoute, route_group
 from .session import CompileSession
 
 __all__ = ["CompileSession", "Executor", "ReplayCache", "materialize_view"]
@@ -75,6 +76,8 @@ def _bytes_read(compiled, out, buffers, bindings=None) -> int:
     Symbolic shapes resolve `k` with the active bindings.
     """
     bindings = {} if bindings is None else bindings
+    if getattr(compiled, "qmatmul", False):
+        return sum(b.nbytes for b in buffers)
     if compiled.write is not None:
         return sum(b.nbytes for b in buffers)
     if compiled.matmul is not None:
@@ -129,6 +132,27 @@ class Executor:
 
     def _slice_write_nodes(self):
         return [node for node in self.stitch.topo_sort() if node.op is Op.SLICE_WRITE]
+
+    def _qmatmul_operands(self, node, values):
+        if len(node.inputs) != 4:
+            raise ValueError("QMATMUL needs four operands")
+        parts = []
+        for inp in node.inputs:
+            value = values[inp]
+            if not isinstance(value, Handle):
+                raise ValueError("QMATMUL operands must be realized buffers")
+            base, shape, strides, offset = self._unwrap_tensor(value)
+            parts.append((base, shape, strides, offset))
+        tags = {base.backend for base, _, _, _ in parts}
+        if len(tags) > 1:
+            raise ValueError(
+                f"QMATMUL inputs must share one backend, got {sorted(tags)}"
+            )
+        return parts
+
+    @staticmethod
+    def _f32(value):
+        return struct.unpack("<f", struct.pack("<f", float(value)))[0]
 
     def _validate_gathers(self) -> None:
         def resolve_buffer(node):
@@ -511,6 +535,8 @@ class Executor:
             return
         pos = {n: i for i, n in enumerate(compute)}
         route = route_group(compute)
+        if isinstance(route, QMatmulRoute):
+            self._qmatmul_operands(route.node, values)
         terminals = self._group_terminals(candidate, compute, consumers, keep)
         pos_pro = {n: i for i, n in enumerate(route.prologue)} if route else {}
         if backend != "interp":
@@ -889,7 +915,76 @@ class Executor:
             return self._execute_slice_write(node, values)
         if node.op == Op.MATMUL:
             return self._execute_matmul(node, values)
+        if node.op == Op.QMATMUL:
+            return self._execute_qmatmul(node, values)
         raise NotImplementedError(f"executor cannot run {node.op}")
+
+    def _execute_qmatmul(self, node, values):
+        (
+            (xb, xshape, xstrides, xoff),
+            (wb, wshape, wstrides, woff),
+            (
+                sb,
+                sshape,
+                sstrides,
+                soff,
+            ),
+            (bb, bshape, bstrides, boff),
+        ) = self._qmatmul_operands(node, values)
+        xshape = self._concrete(xshape)
+        xstrides = self._concrete(xstrides)
+        xoff = self._concrete(xoff)
+        wshape = self._concrete(wshape)
+        wstrides = self._concrete(wstrides)
+        woff = self._concrete(woff)
+        sshape = self._concrete(sshape)
+        sstrides = self._concrete(sstrides)
+        soff = self._concrete(soff)
+        bshape = self._concrete(bshape)
+        bstrides = self._concrete(bstrides)
+        boff = self._concrete(boff)
+        bits, group_size = node.arg
+        if bits != 4:
+            raise NotImplementedError(f"QMATMUL bits={bits} unsupported")
+        k = xshape[-1]
+        n = wshape[0]
+        if wshape != (n, k // 8):
+            raise ValueError(f"weight_q shape {wshape} != {(n, k // 8)}")
+        group_shape = (n, k // group_size)
+        if sshape != group_shape or bshape != group_shape:
+            raise ValueError("scales/biases shape mismatch")
+        xdata = xb.to_list()
+        wdata = wb.to_list()
+        sdata = sb.to_list()
+        bdata = bb.to_list()
+        lead_shape = xshape[:-1]
+        out = []
+
+        def at(data, off, strides, coords):
+            return data[off + sum(c * s for c, s in zip(coords, strides))]
+
+        for lead in itertools.product(*[range(d) for d in lead_shape]):
+            for j in range(n):
+                acc = 0.0
+                for kk in range(k):
+                    word = at(wdata, woff, wstrides, (j, kk // 8))
+                    q = (word >> (4 * (kk % 8))) & 0xF
+                    g = kk // group_size
+                    s_val = at(sdata, soff, sstrides, (j, g))
+                    b_val = at(bdata, boff, bstrides, (j, g))
+                    x_val = at(xdata, xoff, xstrides, (*lead, kk))
+                    term = self._f32(self._f32(q) * self._f32(s_val))
+                    term = self._f32(term + self._f32(b_val))
+                    acc = self._f32(acc + self._f32(x_val * term))
+                out.append(acc)
+        realized = self._realize_out(out, node)
+        self.stats["launches"] += 1
+        self.stats["allocs"] += 1
+        self.stats["bytes_written"] += len(out) * realized.dtype.itemsize
+        self.stats["bytes_read"] += xb.nbytes + wb.nbytes + sb.nbytes + bb.nbytes
+        return Handle(
+            node=node, shape=node.shape, dtype=realized.dtype, buffer=realized
+        )
 
     def _execute_reduction(self, node, values, init, fold):
         """Reference interpreter for one reduction: fold `init` over each cell.

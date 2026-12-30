@@ -61,6 +61,15 @@ def _check_unsigned(dtype, op_name):
         raise TypeError(f"{op_name} does not support unsigned dtype {dtype}")
 
 
+def _tensor_backend_tag(tensor):
+    buf = tensor.buffer
+    if buf is None:
+        return None
+    if isinstance(buf, View):
+        buf = buf.base
+    return getattr(buf, "backend", None)
+
+
 def _make_node(op, inputs, shape, dtype, arg=None):
     """Create a computed node, honouring `no_grad` as well as propagation."""
     node = Node(op=op, inputs=inputs, shape=shape, dtype=dtype, arg=arg)
@@ -484,6 +493,116 @@ class Tensor(Handle):
             dtype=out_dtype,
         )
         return Tensor(shape=out_shape, dtype=out_dtype, node=node)
+
+    def qmatmul(
+        self,
+        weight_q: "Tensor",
+        scales: "Tensor",
+        biases: "Tensor",
+        *,
+        group_size: int = 64,
+        bits: int = 4,
+    ) -> "Tensor":
+        """Fused 4-bit affine quantized matmul: `x @ dequant(weight_q)^T`."""
+        if not isinstance(weight_q, Tensor):
+            raise TypeError(
+                f"qmatmul weight_q must be a Tensor, got {type(weight_q).__name__}"
+            )
+        if not isinstance(scales, Tensor):
+            raise TypeError(
+                f"qmatmul scales must be a Tensor, got {type(scales).__name__}"
+            )
+        if not isinstance(biases, Tensor):
+            raise TypeError(
+                f"qmatmul biases must be a Tensor, got {type(biases).__name__}"
+            )
+        if isinstance(bits, bool) or bits != 4:
+            raise ValueError(f"qmatmul supports bits=4 only, got {bits!r}")
+        if isinstance(group_size, bool) or group_size not in (32, 64, 128):
+            raise ValueError(
+                f"qmatmul group_size must be 32, 64, or 128, got {group_size!r}"
+            )
+        if self.dtype not in self._FLOAT_DTYPES[:3]:
+            raise ValueError(
+                f"qmatmul x must be float32/float16/bfloat16, got {self.dtype}"
+            )
+        if weight_q.dtype is not dtypes.uint32:
+            raise ValueError(f"qmatmul weight_q must be uint32, got {weight_q.dtype}")
+        if scales.dtype is not self.dtype:
+            raise ValueError(
+                f"qmatmul scales dtype {scales.dtype} must equal x dtype {self.dtype}"
+            )
+        if biases.dtype is not self.dtype:
+            raise ValueError(
+                f"qmatmul biases dtype {biases.dtype} must equal x dtype {self.dtype}"
+            )
+        if len(self.shape) < 2:
+            raise ValueError(f"qmatmul x needs rank >= 2, got {self.shape}")
+        if len(weight_q.shape) != 2:
+            raise ValueError(
+                f"qmatmul weight_q must be 2-D, got shape {weight_q.shape}"
+            )
+        in_features = self.shape[-1]
+        if (
+            isinstance(in_features, bool)
+            or not isinstance(in_features, int)
+            or in_features <= 0
+        ):
+            raise ValueError(
+                f"qmatmul needs a concrete positive K, got {in_features!r}"
+            )
+        if in_features % group_size:
+            raise ValueError(
+                f"qmatmul K={in_features} must be divisible by group_size {group_size}"
+            )
+        out_features = weight_q.shape[0]
+        if (
+            isinstance(out_features, bool)
+            or not isinstance(out_features, int)
+            or out_features <= 0
+        ):
+            raise ValueError(
+                f"qmatmul needs a concrete positive N, got {out_features!r}"
+            )
+        if tuple(weight_q.shape) != (out_features, in_features // 8):
+            raise ValueError(
+                f"qmatmul weight_q shape {weight_q.shape} != "
+                f"{(out_features, in_features // 8)}"
+            )
+        group_shape = (out_features, in_features // group_size)
+        if tuple(scales.shape) != group_shape or tuple(biases.shape) != group_shape:
+            raise ValueError(
+                f"qmatmul scales/biases shapes must be {group_shape}, got "
+                f"{scales.shape} and {biases.shape}"
+            )
+        tags = {
+            tag
+            for tag in (
+                _tensor_backend_tag(self),
+                _tensor_backend_tag(weight_q),
+                _tensor_backend_tag(scales),
+                _tensor_backend_tag(biases),
+            )
+            if tag is not None
+        }
+        if len(tags) > 1:
+            raise ValueError(f"qmatmul inputs span multiple backends: {sorted(tags)}")
+        if is_grad_enabled() and any(
+            t.requires_grad for t in (self, weight_q, scales, biases)
+        ):
+            raise RuntimeError("qmatmul is inference-only and rejects requires_grad")
+        out_shape = ShapeInference(
+            [self.shape, weight_q.shape], Op.QMATMUL
+        ).infer_out_shape()
+        node = _make_node(
+            op=Op.QMATMUL,
+            inputs=[self.node, weight_q.node, scales.node, biases.node],
+            shape=out_shape,
+            dtype=self.dtype,
+            arg=(bits, group_size),
+        )
+        node.requires_grad = False
+        return Tensor(shape=out_shape, dtype=self.dtype, node=node)
 
     def sum(self, dim=None):
         """Sum over dims (negative allowed, like torch); reduced dims are dropped."""

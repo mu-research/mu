@@ -53,6 +53,16 @@ class GatherRoute:
         self.prologue = ()
 
 
+class QMatmulRoute:
+    """A standalone quantized-matmul group: one QMATMUL node, no sub-groups."""
+
+    __slots__ = ("node", "prologue")
+
+    def __init__(self, node):
+        self.node = node
+        self.prologue = ()
+
+
 def route_group(compute):
     """Classify one scheduled group: MatmulRoute, ReductionRoute, WriteRoute, or None.
 
@@ -80,6 +90,12 @@ def route_group(compute):
         if len(gathers) != 1 or len(compute) != 1:
             return None
         return GatherRoute(gathers[0])
+
+    qmatmuls = [n for n in compute if FAMILY.get(n.op) == "qmatmul"]
+    if qmatmuls:
+        if len(qmatmuls) != 1 or len(compute) != 1:
+            return None
+        return QMatmulRoute(qmatmuls[0])
 
     writes = [n for n in compute if FAMILY.get(n.op) == "write"]
     if writes:
@@ -109,6 +125,8 @@ def terminal_route(route, compute, terminal, pos, pos_pro):
         return compute, "fused", ("compute", pos[terminal])
     if isinstance(route, GatherRoute):
         return compute, "gather", ("compute", pos[terminal])
+    if isinstance(route, QMatmulRoute):
+        return compute, "qmatmul", ("compute", pos[terminal])
     if isinstance(route, WriteRoute):
         return compute, "write", ("compute", pos[terminal])
     if isinstance(route, MatmulRoute):

@@ -19,6 +19,7 @@ from mu.region_ir import (
     Let,
     Load,
     Matmul,
+    QMatmul,
     MM_ACCUM,
     MM_COL_AXIS,
     MM_K_AXIS,
@@ -420,6 +421,9 @@ class _Emitter:
         if isinstance(stmt, Matmul):
             self.matmul_stmt(stmt, lines, pad, axes, refs)
             return
+        if isinstance(stmt, QMatmul):
+            self.qmatmul_stmt(stmt, lines, pad, axes, refs)
+            return
         raise UnsupportedKernel(f"unsupported Metal statement {type(stmt).__name__}")
 
     def matmul_stmt(
@@ -497,6 +501,87 @@ class _Emitter:
         else:
             op = "+=" if st.accumulate else "="
             lines.append(f"{body_pad}{c_name}[{c_idx}] {op} (float)({value});")
+        if col_expr is None:
+            lines.append(f"{inner_pad}}}")
+        if row_expr is None:
+            lines.append(f"{pad}  }}")
+        lines.append(f"{pad}}}")
+
+    def qmatmul_stmt(
+        self,
+        st: QMatmul,
+        lines: list[str],
+        pad: str,
+        axes: dict[str, str],
+        refs: dict[str, str],
+        *,
+        row_expr: str | None = None,
+        col_expr: str | None = None,
+    ) -> None:
+        out_name = _buffer_ident(self.buffer_map, st.out.name)
+        x_name = _buffer_ident(self.buffer_map, st.x.name)
+        w_name = _buffer_ident(self.buffer_map, st.weight_q.name)
+        s_name = _buffer_ident(self.buffer_map, st.scales.name)
+        b_name = _buffer_ident(self.buffer_map, st.biases.name)
+        x_base = _index_expr(st.x_index, axes, self.buffer_map)
+        out_base = _index_expr(st.out_index, axes, self.buffer_map)
+        x_offset = _as_int(st.x_offset)
+        x_stride_m = _as_int(st.x_stride_m)
+        out_stride_m = _as_int(st.out_stride_m)
+        words = st.k // 8
+        n_groups = st.k // st.group_size
+        group = st.group_size
+        lines.append(f"{pad}{{")
+        row = row_expr or self.fresh("qm_i", "row")
+        if row_expr is None:
+            lines.append(
+                f"{pad}  for (int {row} = 0; {row} < {_as_int(st.m)}; ++{row}) {{"
+            )
+        col = col_expr or self.fresh("qm_j", "col")
+        inner_pad = pad + ("    " if row_expr is None else "  ")
+        if col_expr is None:
+            lines.append(f"{inner_pad}for (int {col} = 0; {col} < {st.n}; ++{col}) {{")
+        body = inner_pad + ("  " if col_expr is None else "")
+        acc = self.fresh("qm_acc", "acc")
+        kw = self.fresh("qm_kw", "kw")
+        word = self.fresh("qm_word", "word")
+        gidx = self.fresh("qm_g", "group")
+        sval = self.fresh("qm_s", "scale")
+        bval = self.fresh("qm_b", "bias")
+        lines.append(f"{body}float {acc} = 0.0f;")
+        lines.append(f"{body}for (int {kw} = 0; {kw} < {words}; ++{kw}) {{")
+        lines.append(f"{body}  uint {word} = {w_name}[({col}) * {words} + {kw}];")
+        lines.append(f"{body}  int {gidx} = ({kw} * 8) / {group};")
+        s_access = f"{s_name}[({col}) * {n_groups} + {gidx}]"
+        b_access = f"{b_name}[({col}) * {n_groups} + {gidx}]"
+        lines.append(f"{body}  float {sval} = {_load_expr(s_access, st.scales.dtype)};")
+        lines.append(f"{body}  float {bval} = {_load_expr(b_access, st.biases.dtype)};")
+        for nibble in range(8):
+            shift = 4 * nibble
+            kk = f"({kw} * 8 + {nibble})"
+            x_parts = [part for part in (x_base,) if part != "0"]
+            x_parts += [str(x_offset)] if x_offset else []
+            x_parts += [
+                f"({row}) * {x_stride_m}",
+                f"({kk}) * {st.x_stride_k}",
+            ]
+            x_idx = " + ".join(x_parts)
+            xv = self.fresh("qm_x", "x")
+            lines.append(
+                f"{body}  float {xv} = {_load_expr(f'{x_name}[{x_idx}]', st.x.dtype)};"
+            )
+            lines.append(
+                f"{body}  {acc} += {xv} * "
+                f"((float)((({word}) >> {shift}) & 0xFu) * {sval} + {bval});"
+            )
+        lines.append(f"{body}}}")
+        out_parts = [part for part in (out_base,) if part != "0"]
+        out_parts += [
+            f"({row}) * {out_stride_m}",
+            f"({col}) * {st.out_stride_n}",
+        ]
+        out_idx = " + ".join(out_parts)
+        lines.append(f"{body}{out_name}[{out_idx}] = {_store_expr(st.out.dtype, acc)};")
         if col_expr is None:
             lines.append(f"{inner_pad}}}")
         if row_expr is None:
@@ -651,6 +736,56 @@ def _check_stmts(
                 for axis, _stride in index.terms:
                     if axis not in axes:
                         raise UnsupportedKernel(f"gather axis {axis!r} is not in scope")
+        elif isinstance(stmt, QMatmul):
+            for label, buf in (
+                ("out", stmt.out),
+                ("x", stmt.x),
+                ("weight_q", stmt.weight_q),
+                ("scales", stmt.scales),
+                ("biases", stmt.biases),
+            ):
+                if buf.name not in buffers:
+                    raise UnsupportedKernel(
+                        f"undeclared qmatmul {label} buffer {buf.name!r}"
+                    )
+                if buf.space != "global":
+                    raise UnsupportedKernel("Metal qmatmul buffers must be global")
+            if not _is_f32(stmt.acc_dtype):
+                raise UnsupportedKernel(
+                    f"Metal supports float32 accumulation only, got {stmt.acc_dtype}"
+                )
+            if not _is_float_compute_dtype(stmt.x.dtype):
+                raise UnsupportedKernel(
+                    "Metal qmatmul x must be float16/bfloat16/float32"
+                )
+            if not _is_float_compute_dtype(stmt.out.dtype):
+                raise UnsupportedKernel(
+                    "Metal qmatmul out must be float16/bfloat16/float32"
+                )
+            if not _is_uint32(stmt.weight_q.dtype):
+                raise UnsupportedKernel("Metal qmatmul weight_q must be uint32")
+            if stmt.scales.dtype != stmt.x.dtype or stmt.biases.dtype != stmt.x.dtype:
+                raise UnsupportedKernel(
+                    "Metal qmatmul scales/biases must match x dtype"
+                )
+            if stmt.bits != 4:
+                raise UnsupportedKernel(
+                    f"Metal qmatmul bits must be 4, got {stmt.bits}"
+                )
+            if stmt.group_size not in (32, 64, 128):
+                raise UnsupportedKernel(
+                    f"Metal qmatmul group_size unsupported: {stmt.group_size}"
+                )
+            if stmt.k % stmt.group_size or stmt.k % 8:
+                raise UnsupportedKernel(
+                    "Metal qmatmul k must be divisible by group_size and 8"
+                )
+            for axis, _stride in stmt.x_index.terms:
+                if axis not in axes:
+                    raise UnsupportedKernel(f"qmatmul axis {axis!r} is not in scope")
+            for axis, _stride in stmt.out_index.terms:
+                if axis not in axes:
+                    raise UnsupportedKernel(f"qmatmul axis {axis!r} is not in scope")
         elif isinstance(stmt, Matmul):
             if not _is_f32(stmt.acc_dtype):
                 raise UnsupportedKernel(
@@ -946,6 +1081,107 @@ def _lower_symbolic_region(region: Region) -> MetalKernelSpec:
                     )
                 lines.append(f"{pad}}}")
                 continue
+            if isinstance(stmt, QMatmul):
+                for label, buf in (
+                    ("out", stmt.out),
+                    ("x", stmt.x),
+                    ("weight_q", stmt.weight_q),
+                    ("scales", stmt.scales),
+                    ("biases", stmt.biases),
+                ):
+                    if buf.name not in buffer_ids and buf.name not in scratch_ids:
+                        raise UnsupportedKernel(
+                            f"qmatmul {label} buffer {buf.name!r} is undeclared"
+                        )
+                out_name = buffer_ids.get(stmt.out.name, scratch_ids.get(stmt.out.name))
+                x_name = buffer_ids.get(stmt.x.name, scratch_ids.get(stmt.x.name))
+                w_name = buffer_ids.get(
+                    stmt.weight_q.name, scratch_ids.get(stmt.weight_q.name)
+                )
+                s_name = buffer_ids.get(
+                    stmt.scales.name, scratch_ids.get(stmt.scales.name)
+                )
+                b_name = buffer_ids.get(
+                    stmt.biases.name, scratch_ids.get(stmt.biases.name)
+                )
+                if stmt.bits != 4 or stmt.group_size not in (32, 64, 128):
+                    raise UnsupportedKernel("unsupported Metal qmatmul metadata")
+                if stmt.k % stmt.group_size or stmt.k % 8:
+                    raise UnsupportedKernel(
+                        "Metal qmatmul k must be divisible by group_size and 8"
+                    )
+                words = stmt.k // 8
+                n_groups = stmt.k // stmt.group_size
+                group = stmt.group_size
+                x_base = index_expr(stmt.x_index, axes)
+                out_base = index_expr(stmt.out_index, axes)
+                i_var = fresh("qm_i")
+                j_var = fresh("qm_j")
+                kw = fresh("qm_kw")
+                word = fresh("qm_word")
+                gidx = fresh("qm_g")
+                acc = fresh("qm_acc")
+                sval = fresh("qm_s")
+                bval = fresh("qm_b")
+                lines.append(f"{pad}{{")
+                lines.append(
+                    f"{pad}  for (int {i_var} = 0; {i_var} < ({dim_expr(stmt.m)}); ++{i_var}) {{"
+                )
+                lines.append(
+                    f"{pad}    for (int {j_var} = 0; {j_var} < {stmt.n}; ++{j_var}) {{"
+                )
+                lines.append(f"{pad}      float {acc} = 0.0f;")
+                lines.append(
+                    f"{pad}      for (int {kw} = 0; {kw} < {words}; ++{kw}) {{"
+                )
+                lines.append(
+                    f"{pad}        uint {word} = {w_name}[({j_var}) * {words} + {kw}];"
+                )
+                lines.append(f"{pad}        int {gidx} = ({kw} * 8) / {group};")
+                s_access = f"{s_name}[({j_var}) * {n_groups} + {gidx}]"
+                b_access = f"{b_name}[({j_var}) * {n_groups} + {gidx}]"
+                lines.append(
+                    f"{pad}        float {sval} = {_load_expr(s_access, stmt.scales.dtype)};"
+                )
+                lines.append(
+                    f"{pad}        float {bval} = {_load_expr(b_access, stmt.biases.dtype)};"
+                )
+                for nibble in range(8):
+                    shift = 4 * nibble
+                    kvar = fresh("qm_k")
+                    xv = fresh("qm_x")
+                    lines.append(f"{pad}        int {kvar} = {kw} * 8 + {nibble};")
+                    x_parts = [part for part in (x_base,) if part != "0"]
+                    if stmt.x_offset != 0:
+                        x_parts.append(dim_expr(stmt.x_offset))
+                    x_parts += [
+                        f"({i_var}) * ({dim_expr(stmt.x_stride_m)})",
+                        f"({kvar}) * {stmt.x_stride_k}",
+                    ]
+                    x_idx = " + ".join(x_parts) if x_parts else "0"
+                    lines.append(
+                        f"{pad}        float {xv} = "
+                        f"{_load_expr(f'{x_name}[{x_idx}]', stmt.x.dtype)};"
+                    )
+                    lines.append(
+                        f"{pad}        {acc} += {xv} * "
+                        f"((float)((({word}) >> {shift}) & 0xFu) * {sval} + {bval});"
+                    )
+                lines.append(f"{pad}      }}")
+                out_parts = [part for part in (out_base,) if part != "0"]
+                out_parts += [
+                    f"({i_var}) * ({dim_expr(stmt.out_stride_m)})",
+                    f"({j_var}) * {stmt.out_stride_n}",
+                ]
+                out_idx = " + ".join(out_parts) if out_parts else "0"
+                lines.append(
+                    f"{pad}      {out_name}[{out_idx}] = "
+                    f"{_store_expr(stmt.out.dtype, acc)};"
+                )
+                lines.append(f"{pad}    }}")
+                lines.append(f"{pad}  }}")
+                lines.append(f"{pad}}}")
+                continue
             if isinstance(stmt, Matmul):
                 for label, buf, needed in (
                     ("a", stmt.a, stmt.a_expr is None),
@@ -1089,9 +1325,12 @@ def lower_region(
     mapped, leaf = _leading_axes(region)
     special_matmul = False
     matmul: Matmul | None = None
+    qmatmul: QMatmul | None = None
     if len(leaf) == 1 and isinstance(leaf[0], Matmul):
         matmul = leaf[0]
         special_matmul = True
+    elif len(leaf) == 1 and isinstance(leaf[0], QMatmul):
+        qmatmul = leaf[0]
 
     params: list[str] = []
     for index, buf in enumerate(region.buffers):
@@ -1145,6 +1384,21 @@ def lower_region(
             {},
             row_expr="mu_mm_row",
             col_expr="mu_mm_col",
+        )
+    elif qmatmul is not None:
+        work_items = _as_int(qmatmul.m) * qmatmul.n
+        lines.append("  uint mu_tid_v = mu_tid;")
+        lines.append(f"  if (mu_tid_v >= {work_items}u) return;")
+        lines.append("  int mu_qm_row = (int)(mu_tid_v / " + str(qmatmul.n) + "u);")
+        lines.append("  int mu_qm_col = (int)(mu_tid_v % " + str(qmatmul.n) + "u);")
+        emitter.qmatmul_stmt(
+            qmatmul,
+            lines,
+            "  ",
+            {},
+            {},
+            row_expr="mu_qm_row",
+            col_expr="mu_qm_col",
         )
     else:
         work_items = 1

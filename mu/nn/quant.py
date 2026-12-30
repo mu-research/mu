@@ -240,8 +240,7 @@ class QuantizedLinear(Module):
     def forward(self, x: Tensor) -> Tensor:
         if not isinstance(x, Tensor):
             raise TypeError(f"QuantizedLinear needs a Tensor, got {type(x).__name__}")
-        qmatmul = getattr(x, "qmatmul")
-        out = qmatmul(
+        out = x.qmatmul(
             self.weight,
             self.scales,
             self.biases,

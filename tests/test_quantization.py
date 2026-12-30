@@ -492,3 +492,329 @@ def test_quantized_linear_validation_bytes_and_from_linear():
         assert quantized.weight.tolist() == wq.tolist()
         assert quantized.scales.tolist() == s.tolist()
         assert quantized.biases.tolist() == b.tolist()
+
+
+def _skip_metal(backend):
+    if backend == "metal" and not METAL:
+        pytest.skip("Metal device/runtime unavailable")
+
+
+def _qmatmul_inputs(rng, out_features, in_features, group_size, dtype=dtypes.float32):
+    weight = Tensor(
+        rng.standard_normal((out_features, in_features)).astype(np.float32).tolist(),
+        dtype=dtypes.float32,
+    )
+    weight_q, scales, biases = quantize_affine_4bit(
+        weight, group_size=group_size, scale_dtype=dtype
+    )
+    deq = dequantize_affine_4bit(weight_q, scales, biases, group_size=group_size)
+    return weight_q, scales, biases, np.asarray(deq.tolist(), dtype=np.float32)
+
+
+def test_qmatmul_graph_validation_and_autograd_guard():
+    rng = np.random.default_rng(7)
+    K = 32
+    group_size = 32
+    N = 3
+    weight_q, scales, biases, _ = _qmatmul_inputs(rng, N, K, group_size)
+    x = Tensor(rng.standard_normal((2, K)).astype(np.float32).tolist())
+
+    out = x.qmatmul(weight_q, scales, biases, group_size=group_size)
+    assert out.node.op is Op.QMATMUL
+    assert out.node.arg == (4, group_size)
+    assert out.shape == (2, N)
+    assert out.dtype is dtypes.float32
+    assert out.requires_grad is False
+
+    with pytest.raises(ValueError, match="bits"):
+        x.qmatmul(weight_q, scales, biases, group_size=group_size, bits=3)
+    with pytest.raises(ValueError, match="group_size"):
+        x.qmatmul(weight_q, scales, biases, group_size=16)
+    with pytest.raises(ValueError, match="float32/float16/bfloat16"):
+        Tensor(x.tolist(), dtype=dtypes.float64).qmatmul(
+            weight_q, scales, biases, group_size=group_size
+        )
+    with pytest.raises(ValueError, match="rank"):
+        Tensor([1.0, 2.0]).qmatmul(weight_q, scales, biases, group_size=group_size)
+    with pytest.raises(ValueError, match="uint32"):
+        x.qmatmul(scales, scales, biases, group_size=group_size)
+    with pytest.raises(ValueError, match="scales dtype"):
+        x.qmatmul(
+            weight_q,
+            scales.cast(dtypes.float16),
+            biases,
+            group_size=group_size,
+        )
+    with pytest.raises(ValueError, match="biases dtype"):
+        x.qmatmul(
+            weight_q,
+            scales,
+            biases.cast(dtypes.float16),
+            group_size=group_size,
+        )
+    with pytest.raises(ValueError, match="weight_q shape"):
+        x.qmatmul(
+            Tensor.zeros(3, K // 8 + 1, dtype=dtypes.uint32),
+            scales,
+            biases,
+            group_size=group_size,
+        )
+    with pytest.raises(ValueError, match="scales/biases shapes"):
+        x.qmatmul(
+            weight_q,
+            Tensor.zeros(N, 2, dtype=dtypes.float32),
+            biases,
+            group_size=group_size,
+        )
+    with pytest.raises(ValueError, match="divisible"):
+        x.qmatmul(weight_q, scales, biases, group_size=64)
+    with pytest.raises(TypeError, match="weight_q"):
+        x.qmatmul([[0]], scales, biases)
+    with pytest.raises(TypeError, match="scales"):
+        x.qmatmul(weight_q, [], biases)
+    with pytest.raises(TypeError, match="biases"):
+        x.qmatmul(weight_q, scales, [])
+
+    grad_x = Tensor(
+        rng.standard_normal((2, K)).astype(np.float32).tolist(), requires_grad=True
+    )
+    with pytest.raises(RuntimeError, match="grad"):
+        grad_x.qmatmul(weight_q, scales, biases, group_size=group_size)
+    with no_grad():
+        gradless = grad_x.qmatmul(weight_q, scales, biases, group_size=group_size)
+        assert gradless.requires_grad is False
+
+    # Backing buffer may be unrealized at graph construction.
+    lazy_x = Tensor.zeros((2, K), dtype=dtypes.float32) + 0.0
+    assert lazy_x.buffer is None
+    lazy_out = lazy_x.qmatmul(weight_q, scales, biases, group_size=group_size)
+    assert lazy_out.node.op is Op.QMATMUL
+
+    if METAL:
+        metal_weight_q = Tensor.zeros(
+            weight_q.shape, dtype=dtypes.uint32, backend="metal"
+        )
+        with pytest.raises(ValueError, match="backend"):
+            x.qmatmul(metal_weight_q, scales, biases, group_size=group_size)
+
+
+def test_qmatmul_execution_rejects_mixed_backend_tags():
+    if not METAL:
+        pytest.skip("Metal device/runtime unavailable")
+    K = 32
+    N = 2
+    G = 32
+    weight_q = Tensor.zeros((N, K // 8), dtype=dtypes.uint32, backend="metal")
+    scales = Tensor.zeros((N, 1), dtype=dtypes.float32, backend="metal")
+    biases = Tensor.zeros((N, 1), dtype=dtypes.float32, backend="metal")
+    # x is computed lazily, so graph-time validation has no tag for it.
+    lazy_x = Tensor.zeros((1, K), dtype=dtypes.float32) + 0.0
+    out = lazy_x.qmatmul(weight_q, scales, biases, group_size=G)
+    stitch = Stitch(out.node)
+    groups = Scheduler(stitch, backend="c").schedule()
+    with pytest.raises(ValueError, match="backend"):
+        Executor(stitch, backend="c").run_candidates(groups, backend="c")
+
+
+@pytest.mark.parametrize("backend", ["c", "metal"])
+@pytest.mark.parametrize("group_size", [32, 64, 128])
+def test_qmatmul_static_2d_and_batched_parity(backend, group_size):
+    _skip_metal(backend)
+    rng = np.random.default_rng(100 + group_size)
+    K = 128
+    N = 5
+    weight_q, scales, biases, deq = _qmatmul_inputs(rng, N, K, group_size)
+    for shape in ((2, K), (2, 3, K)):
+        x_np = (0.5 * rng.standard_normal(shape)).astype(np.float32)
+        x = Tensor(x_np.tolist(), dtype=dtypes.float32)
+        out = x.qmatmul(weight_q, scales, biases, group_size=group_size)
+        assert out.shape == (*shape[:-1], N)
+        handle, ex = _run_backend(out, backend)
+        assert handle.dtype is dtypes.float32
+        assert ex is not None
+        assert ex.interp_nodes == 0 and ex.metal_fallbacks == 0
+        assert ex.stats["launches"] == 1
+        got = np.asarray(_flat_values(handle), dtype=np.float32).reshape(-1, N)
+        ref = x_np.reshape(-1, K) @ deq.T
+        assert np.allclose(got, ref, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize("backend", ["c", "metal"])
+def test_qmatmul_strided_2d_input_parity(backend):
+    _skip_metal(backend)
+    rng = np.random.default_rng(21)
+    K = 64
+    N = 4
+    G = 32
+    weight_q, scales, biases, deq = _qmatmul_inputs(rng, N, K, G)
+    base_np = rng.standard_normal((K, 3)).astype(np.float32)
+    base = Tensor(base_np.tolist(), dtype=dtypes.float32)
+    x = base.permute(1, 0)
+    out = x.qmatmul(weight_q, scales, biases, group_size=G)
+    handle, ex = _run_backend(out, backend)
+    assert ex is not None and ex.interp_nodes == 0 and ex.metal_fallbacks == 0
+    got = np.asarray(_flat_values(handle), dtype=np.float32).reshape(3, N)
+    ref = base_np.T @ deq.T
+    assert np.allclose(got, ref, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize("backend", ["c", "metal"])
+@pytest.mark.parametrize("dtype", [dtypes.float16, dtypes.bfloat16])
+def test_qmatmul_half_dtype_parity(backend, dtype):
+    _skip_metal(backend)
+    if backend == "metal" and dtype is dtypes.bfloat16:
+        from mu.backends.metal import MetalBackend
+
+        if not MetalBackend().supports_bfloat16:
+            pytest.skip("Metal bfloat16 unsupported")
+    rng = np.random.default_rng(31)
+    K = 64
+    N = 4
+    G = 32
+    weight_q, scales, biases, deq = _qmatmul_inputs(rng, N, K, G, dtype=dtype)
+    x_np = (0.25 * rng.standard_normal((2, 3, K))).astype(np.float32)
+    x = Tensor(x_np.tolist(), dtype=dtype)
+    out = x.qmatmul(weight_q, scales, biases, group_size=G)
+    handle, ex = _run_backend(out, backend)
+    assert handle.dtype is dtype
+    assert ex is not None and ex.interp_nodes == 0 and ex.metal_fallbacks == 0
+    got = np.asarray(_flat_values(handle), dtype=np.float32).reshape(-1, N)
+    ref = np.asarray(x.tolist(), dtype=np.float32).reshape(-1, K) @ deq.T
+    if dtype is dtypes.float16:
+        assert np.allclose(got, ref, rtol=2e-3, atol=2e-3)
+    else:
+        assert np.allclose(got, ref, rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.parametrize("backend", ["c", "metal"])
+def test_qmatmul_symbolic_m_parity(backend):
+    _skip_metal(backend)
+    rng = np.random.default_rng(41)
+    K = 64
+    N = 4
+    G = 32
+    H = Var("H", lo=1, hi=5)
+    weight_q, scales, biases, deq = _qmatmul_inputs(rng, N, K, G)
+    x_np = (0.5 * rng.standard_normal((5, K))).astype(np.float32)
+    buf = Buffer(x_np.ravel().tolist(), dtypes.float32)
+    node = Node(op=Op.INPUT, inputs=[], shape=(H, K), dtype=dtypes.float32, value=buf)
+    x = Tensor(node=node, shape=(H, K), dtype=dtypes.float32, buffer=buf)
+    out = x.qmatmul(weight_q, scales, biases, group_size=G)
+    assert out.shape == (H, N)
+    stitch = Stitch(out.node)
+    groups = Scheduler(stitch, backend=backend).schedule()
+    for value in (2, 5):
+        ex = Executor(stitch, backend=get_backend(backend))
+        handle = ex.run_candidates(groups, backend=backend, sym_env={"H": value})
+        assert ex.interp_nodes == 0 and ex.metal_fallbacks == 0
+        got = np.asarray(_flat_values(handle), dtype=np.float32).reshape(value, N)
+        ref = x_np[:value] @ deq.T
+        assert np.allclose(got, ref, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize("backend", ["c", "metal"])
+def test_qmatmul_zero_full_matrix_allocation_stats_and_program_replay(backend):
+    _skip_metal(backend)
+    rng = np.random.default_rng(51)
+    G = 32
+    K = 128
+    N = 6
+    M = 3
+    weight_q, scales, biases, deq = _qmatmul_inputs(rng, N, K, G)
+    x_np = (0.5 * rng.standard_normal((M, K))).astype(np.float32)
+    x = Tensor(x_np.tolist(), dtype=dtypes.float32)
+    out = x.qmatmul(weight_q, scales, biases, group_size=G)
+    stitch = Stitch(out.node)
+    groups = Scheduler(stitch, backend=backend).schedule()
+    backend_obj = get_backend(backend)
+    ex = Executor(stitch, backend=backend_obj)
+    program = ex.capture(groups)
+    assert len(program.calls) == 1
+    assert program.calls[0].artifact.region.name == "qmatmul"
+    full_bytes = N * K * x.dtype.itemsize
+    assert all(slot.nbytes < full_bytes for slot in program.plan.slots)
+    assert ex.peak_live_bytes < full_bytes
+    read_bytes = (
+        x.buffer.nbytes
+        + weight_q.buffer.nbytes
+        + scales.buffer.nbytes
+        + biases.buffer.nbytes
+    )
+    assert ex.stats["bytes_read"] == read_bytes
+    assert ex.stats["bytes_written"] == M * N * x.dtype.itemsize
+    assert ex.stats["launches"] == 1
+
+    ex2 = Executor(stitch, backend=backend_obj)
+    handle = ex2.run_candidates(groups, backend=backend)
+    assert ex2.interp_nodes == 0 and ex2.metal_fallbacks == 0
+    assert ex2.peak_live_bytes < full_bytes
+    assert ex2.stats["bytes_read"] == read_bytes
+    assert ex2.stats["bytes_written"] == M * N * x.dtype.itemsize
+    assert ex2.stats["launches"] == 1
+    got = np.asarray(_flat_values(handle), dtype=np.float32).reshape(M, N)
+    assert np.allclose(got, x_np @ deq.T, rtol=1e-4, atol=1e-4)
+
+    bindings = {slot: node.value for node, slot in program.input_slots.items()}
+    program.replay(bindings)
+    assert np.allclose(
+        np.asarray(program.value(out.node).to_list(), dtype=np.float32).reshape(M, N),
+        x_np @ deq.T,
+        rtol=1e-4,
+        atol=1e-4,
+    )
+
+
+def test_qmatmul_program_replay_validates_backend_before_dispatch(monkeypatch):
+    if not METAL:
+        pytest.skip("Metal device/runtime unavailable")
+    rng = np.random.default_rng(61)
+    G = 32
+    K = 32
+    N = 2
+    weight_q, scales, biases, _ = _qmatmul_inputs(rng, N, K, G)
+    x = Tensor(rng.standard_normal((1, K)).astype(np.float32).tolist())
+    out = x.qmatmul(weight_q, scales, biases, group_size=G)
+    stitch = Stitch(out.node)
+    groups = Scheduler(stitch, backend="c").schedule()
+    program = Executor(stitch, backend="c").capture(groups)
+    bindings = {slot: node.value for node, slot in program.input_slots.items()}
+    weight_slot = program.input_slots[weight_q.node]
+    bindings[weight_slot] = Tensor.zeros(
+        weight_q.shape, dtype=dtypes.uint32, backend="metal"
+    ).buffer
+    calls = {"count": 0}
+
+    def fake_replay(*args, **kwargs):
+        calls["count"] += 1
+
+    monkeypatch.setattr(program.runner, "replay", fake_replay)
+    with pytest.raises(ValueError, match="backend"):
+        program.replay(bindings)
+    assert calls["count"] == 0
+
+
+@pytest.mark.parametrize("backend", ["c", "metal"])
+def test_quantized_linear_forward_matches_dequant_oracle(backend):
+    _skip_metal(backend)
+    rng = np.random.default_rng(71)
+    random.seed(5)
+    linear = Linear(64, 5, bias=True, backend=backend, dtype=dtypes.float32)
+    qlinear = QuantizedLinear.from_linear(linear, group_size=32)
+    x_np = (0.5 * rng.standard_normal((4, 64))).astype(np.float32)
+    host_x = Tensor(x_np.tolist(), dtype=dtypes.float32)
+    x = Tensor.zeros((4, 64), dtype=dtypes.float32, backend=backend)
+    x.copy_(host_x)
+    out = qlinear(x)
+    handle, ex = _run_backend(out, backend)
+    assert out.shape == (4, 5) and handle.dtype is dtypes.float32
+    assert ex is not None and ex.interp_nodes == 0 and ex.metal_fallbacks == 0
+    deq = dequantize_affine_4bit(
+        qlinear.weight,
+        qlinear.scales,
+        qlinear.biases,
+        group_size=qlinear.group_size,
+    )
+    expected = x_np @ np.asarray(deq.tolist(), dtype=np.float32).T
+    expected = expected + np.asarray(qlinear.bias.tolist(), dtype=np.float32)
+    got = np.asarray(_flat_values(handle), dtype=np.float32).reshape(4, 5)
+    assert np.allclose(got, expected, rtol=1e-4, atol=1e-4)
