@@ -2,9 +2,9 @@
 
 import math
 
-from mu.nn.module import Module
+from mu.nn.module import Module, _check_module_dtype
 from mu.nn.parameter import Parameter
-from mu.tensor import Tensor
+from mu.tensor import DType, Tensor, dtypes
 
 
 class LayerNorm(Module):
@@ -57,8 +57,17 @@ class LayerNorm(Module):
 class RMSNorm(Module):
     """Root-mean-square layer norm over the last dim: `x / rms(x) * weight`."""
 
-    def __init__(self, dim: int, eps: float = 1e-6, *, backend: str = "c") -> None:
+    def __init__(
+        self,
+        dim: int,
+        eps: float = 1e-6,
+        *,
+        backend: str = "c",
+        dtype: DType = dtypes.float32,
+    ) -> None:
         super().__init__()
+        _check_module_dtype(dtype, "RMSNorm")
+        self.dtype = dtype
         if isinstance(dim, bool) or not isinstance(dim, int) or dim <= 0:
             raise ValueError(f"RMSNorm needs a positive int dim, got {dim!r}")
         if (
@@ -70,8 +79,8 @@ class RMSNorm(Module):
             raise ValueError(f"RMSNorm needs positive finite eps, got {eps!r}")
         self.dim = dim
         self.eps = float(eps)
-        weight = Tensor.zeros(dim, backend=backend)
-        weight.copy_(Tensor.ones(dim))
+        weight = Tensor.zeros(dim, dtype=dtype, backend=backend)
+        weight.copy_(Tensor.ones(dim, dtype=dtype))
         self.weight = Parameter(weight)
 
     def forward(self, x: Tensor) -> Tensor:
@@ -81,7 +90,9 @@ class RMSNorm(Module):
         if len(x.shape) < 1 or x.shape[-1] != self.dim:
             raise ValueError(f"RMSNorm({self.dim}) got shape {x.shape}")
         rank = len(x.shape)
-        dims = (rank - 1,)
-        mean_sq = (x * x).mean(dim=rank - 1)
-        denom = Tensor._expand_reduced((mean_sq + self.eps).sqrt(), x.shape, dims)
-        return x / denom * self.weight
+        x32 = x.cast(dtypes.float32)
+        mean_sq = (x32 * x32).mean(dim=rank - 1)
+        normed = x32 / (mean_sq + self.eps).sqrt().reshape(*x.shape[:-1], 1).expand(
+            *x.shape
+        )
+        return normed.cast(x.dtype) * self.weight

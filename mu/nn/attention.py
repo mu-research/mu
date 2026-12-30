@@ -9,9 +9,9 @@ scheduler may fuse the whole chain into one attention region.
 import math
 
 from mu.nn.linear import Linear
-from mu.nn.module import Module
+from mu.nn.module import Module, _check_module_dtype
 from mu.nn.norm import RMSNorm
-from mu.tensor import Tensor
+from mu.tensor import DType, Tensor, dtypes
 
 
 class MultiHeadAttention(Module):
@@ -116,8 +116,11 @@ class GroupedQueryAttention(Module):
         rope=None,
         attention_bias: bool = False,
         backend: str = "c",
+        dtype: DType = dtypes.float32,
     ) -> None:
         super().__init__()
+        _check_module_dtype(dtype, "GroupedQueryAttention")
+        self.dtype = dtype
         for name, value in (
             ("d_model", d_model),
             ("num_heads", num_heads),
@@ -141,22 +144,38 @@ class GroupedQueryAttention(Module):
         self.qk_norm = qk_norm
         self.rope = rope
         self.q_proj = Linear(
-            d_model, num_heads * head_dim, bias=attention_bias, backend=backend
+            d_model,
+            num_heads * head_dim,
+            bias=attention_bias,
+            backend=backend,
+            dtype=dtype,
         )
         self.k_proj = Linear(
-            d_model, num_kv_heads * head_dim, bias=attention_bias, backend=backend
+            d_model,
+            num_kv_heads * head_dim,
+            bias=attention_bias,
+            backend=backend,
+            dtype=dtype,
         )
         self.v_proj = Linear(
-            d_model, num_kv_heads * head_dim, bias=attention_bias, backend=backend
+            d_model,
+            num_kv_heads * head_dim,
+            bias=attention_bias,
+            backend=backend,
+            dtype=dtype,
         )
         self.o_proj = Linear(
-            num_heads * head_dim, d_model, bias=attention_bias, backend=backend
+            num_heads * head_dim,
+            d_model,
+            bias=attention_bias,
+            backend=backend,
+            dtype=dtype,
         )
         self.q_norm: RMSNorm | None
         self.k_norm: RMSNorm | None
         if qk_norm:
-            self.q_norm = RMSNorm(head_dim, eps=norm_eps, backend=backend)
-            self.k_norm = RMSNorm(head_dim, eps=norm_eps, backend=backend)
+            self.q_norm = RMSNorm(head_dim, eps=norm_eps, backend=backend, dtype=dtype)
+            self.k_norm = RMSNorm(head_dim, eps=norm_eps, backend=backend, dtype=dtype)
         else:
             self.q_norm = None
             self.k_norm = None
@@ -225,15 +244,17 @@ class GroupedQueryAttention(Module):
         )
         scale = 1.0 / math.sqrt(self.head_dim)
         scores = (q * scale).matmul(k_heads.permute(0, 1, 2, 4, 3))
+        scores = scores.tap(f"{prefix}.scores")
+        scores32 = scores.cast(dtypes.float32)
         if mask is not None:
             if not isinstance(mask, Tensor):
                 raise TypeError(
                     f"GroupedQueryAttention mask must be a Tensor, "
                     f"got {type(mask).__name__}"
                 )
-            scores = scores + mask
-        scores = scores.tap(f"{prefix}.scores")
-        p = scores.softmax(dim=4).tap(f"{prefix}.probs")
+            scores32 = scores32 + mask
+        p32 = scores32.softmax(dim=4)
+        p = p32.cast(q.dtype).tap(f"{prefix}.probs")
         out = p.matmul(v_heads)
         joined = out.permute(0, 3, 1, 2, 4).reshape(
             b, s, self.num_heads * self.head_dim

@@ -460,7 +460,9 @@ def _build_reduction_region(
             raise UnsupportedKernel(
                 f"reduction epilogue must end at a {red_out} elementwise node"
             )
-        if not _same_dtype(terminal.dtype, red.dtype):
+        if not _same_dtype(terminal.dtype, red.dtype) and not any(
+            n.op is Op.CAST for n in epis
+        ):
             raise UnsupportedKernel("reduction epilogue must preserve dtype")
         epi_set = set(epis)
         for ep_node in epis:
@@ -505,7 +507,8 @@ def _build_reduction_region(
     kept = [i for i in range(rank) if i not in reduce_axes]
     reduced = [i for i in range(rank) if i in reduce_axes]
     out_axis_names = [f"i{ax}" for ax in kept]
-    out = _fast_out_buffer("out", out_shape, red.dtype)
+    final_dtype = red.dtype if terminal is red else terminal.dtype
+    out = _fast_out_buffer("out", out_shape, final_dtype)
     if any(dim == 0 for dim in out_shape):
         return Region("reduction", buffers=(out, *inputs), body=())
     out_terms = tuple(
@@ -558,7 +561,7 @@ def _build_reduction_region(
             args = [epi_value(n.inputs[0], target_name)]
             if len(n.inputs) == 2:
                 args.append(epi_value(n.inputs[1], target_name))
-            elem = Elem(n.op, tuple(args), red.dtype)
+            elem = Elem(n.op, tuple(args), n.dtype)
             epi_cache[(node, target_name)] = elem
             return elem
         idx = index_of.get(node)
@@ -670,12 +673,15 @@ def _build_matmul_region(nodes, terminal, resolve_input) -> Region:
     out_shape = _shape_tuple(node.shape)
     if batch + (m, cols) != out_shape:
         raise ValueError(f"matmul out shape {node.shape} != {batch + (m, cols)}")
+    final_dtype = (
+        terminal.dtype if terminal is not node and terminal in epi else node.dtype
+    )
 
     if any(dim == 0 for dim in out_shape):
-        out = _fast_out_buffer("out", out_shape, node.dtype)
+        out = _fast_out_buffer("out", out_shape, final_dtype)
         return Region("matmul", buffers=(out, *inputs), body=())
     if k1 == 0:
-        out = _fast_out_buffer("out", out_shape, node.dtype)
+        out = _fast_out_buffer("out", out_shape, final_dtype)
         axes = [_make_axis(f"i{j}", dim) for j, dim in enumerate(out_shape)]
         terms = tuple(
             (f"i{j}", out.strides[j]) for j in range(len(out_shape)) if out.strides[j]
@@ -688,7 +694,7 @@ def _build_matmul_region(nodes, terminal, resolve_input) -> Region:
         )
 
     batch_names = [f"b{t}" for t in range(len(batch))]
-    out = _fast_out_buffer("out", out_shape, node.dtype)
+    out = _fast_out_buffer("out", out_shape, final_dtype)
     out_strides = out.strides
 
     def chain_check(chain_nodes):
@@ -710,7 +716,6 @@ def _build_matmul_region(nodes, terminal, resolve_input) -> Region:
             [MM_ROW_AXIS, MM_K_AXIS] if side == "a" else [MM_K_AXIS, MM_COL_AXIS]
         )
         operand_shape = operand_desc.shape
-        operand_dtype = operand_desc.dtype
         cache: dict = {}
 
         def value(node):
@@ -722,7 +727,7 @@ def _build_matmul_region(nodes, terminal, resolve_input) -> Region:
                 args = [value(n.inputs[0])]
                 if len(n.inputs) == 2:
                     args.append(value(n.inputs[1]))
-                elem = Elem(n.op, tuple(args), operand_dtype)
+                elem = Elem(n.op, tuple(args), n.dtype)
                 cache[node] = elem
                 return elem
             if node.op is Op.CONST:
@@ -759,13 +764,15 @@ def _build_matmul_region(nodes, terminal, resolve_input) -> Region:
             raise UnsupportedKernel(
                 f"matmul epilogue must end at a {out_shape} elementwise node"
             )
-        if not _same_dtype(terminal.dtype, node.dtype):
-            raise UnsupportedKernel("matmul epilogue must preserve dtype")
         epis = [
             ep_node for ep_node in epi if _reaches_in_group(in_group, terminal, ep_node)
         ]
         if not epis:
             raise UnsupportedKernel("matmul epilogue is unattached")
+        if not _same_dtype(terminal.dtype, node.dtype) and not any(
+            n.op is Op.CAST for n in epis
+        ):
+            raise UnsupportedKernel("matmul epilogue must preserve dtype")
         epi_set = set(epis)
         for ep_node in epis:
             for i in ep_node.inputs:
@@ -775,7 +782,6 @@ def _build_matmul_region(nodes, terminal, resolve_input) -> Region:
                     raise UnsupportedKernel("matmul epilogue reads an internal node")
         epi_index = {n: i for i, n in enumerate(epis)}
         out_axes = batch_names + [MM_ROW_AXIS, MM_COL_AXIS]
-        out_dtype = node.dtype
         epi_cache: dict = {}
 
         def epi_value(n):
@@ -789,7 +795,7 @@ def _build_matmul_region(nodes, terminal, resolve_input) -> Region:
                 args = [epi_value(en.inputs[0])]
                 if len(en.inputs) == 2:
                     args.append(epi_value(en.inputs[1]))
-                elem = Elem(en.op, tuple(args), out_dtype)
+                elem = Elem(en.op, tuple(args), en.dtype)
                 epi_cache[n] = elem
                 return elem
             if n.op is Op.CONST:

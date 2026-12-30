@@ -5,7 +5,19 @@ Covers exactly what the reference workload needs — no more until a second
 workload demands it.
 """
 
-from mu.tensor import Tensor
+from mu.tensor import DType, Tensor, dtypes
+
+_MODULE_DTYPES = (dtypes.float32, dtypes.float16, dtypes.bfloat16)
+
+
+def _check_module_dtype(dtype, owner: str) -> DType:
+    if not isinstance(dtype, DType):
+        raise TypeError(f"{owner} dtype must be a DType, got {dtype!r}")
+    if dtype not in _MODULE_DTYPES:
+        raise ValueError(
+            f"{owner} dtype must be float32, float16, or bfloat16, got {dtype!r}"
+        )
+    return dtype
 
 
 class Module:

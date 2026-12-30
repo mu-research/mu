@@ -3,9 +3,9 @@
 import math
 import random
 
-from mu.nn.module import Module
+from mu.nn.module import Module, _check_module_dtype
 from mu.nn.parameter import Parameter
-from mu.tensor import Tensor
+from mu.tensor import DType, Tensor, dtypes
 
 
 class Linear(Module):
@@ -25,8 +25,11 @@ class Linear(Module):
         bias: bool = True,
         *,
         backend: str = "c",
+        dtype: DType = dtypes.float32,
     ) -> None:
         super().__init__()
+        _check_module_dtype(dtype, "Linear")
+        self.dtype = dtype
         if in_features <= 0 or out_features <= 0:
             raise ValueError(
                 f"Linear needs positive features, got {(in_features, out_features)}"
@@ -36,12 +39,12 @@ class Linear(Module):
             [random.gauss(0.0, 1.0) * scale for _ in range(out_features)]
             for _ in range(in_features)
         ]
-        if backend != "c":
-            cpu_weight = Tensor(weight)
+        if backend != "c" or dtype is not dtypes.float32:
+            cpu_weight = Tensor(weight, dtype=dtype)
             owned = Tensor.zeros(
                 in_features,
                 out_features,
-                dtype=cpu_weight.dtype,
+                dtype=dtype,
                 requires_grad=True,
                 backend=backend,
             )
@@ -51,8 +54,10 @@ class Linear(Module):
             self.weight = Parameter(weight)
         self.bias: Tensor | None
         if bias:
-            if backend != "c":
-                self.bias = Parameter(Tensor.zeros(out_features, backend=backend))
+            if backend != "c" or dtype is not dtypes.float32:
+                self.bias = Parameter(
+                    Tensor.zeros(out_features, dtype=dtype, backend=backend)
+                )
             else:
                 self.bias = Parameter([0.0] * out_features)
         else:

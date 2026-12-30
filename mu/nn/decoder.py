@@ -11,10 +11,10 @@ from mu.nn.attention import GroupedQueryAttention
 from mu.nn.embedding import Embedding
 from mu.nn.linear import Linear
 from mu.nn.mlp import SwiGLU
-from mu.nn.module import Module
+from mu.nn.module import Module, _check_module_dtype
 from mu.nn.norm import RMSNorm
 from mu.nn.rope import RoPE
-from mu.tensor import Tensor
+from mu.tensor import DType, Tensor, dtypes
 
 __all__ = ["DecoderConfig", "DecoderLM"]
 
@@ -98,10 +98,12 @@ class DecoderConfig:
 
 
 class _DecoderBlock(Module):
-    def __init__(self, config: DecoderConfig, rope: RoPE, *, backend: str) -> None:
+    def __init__(
+        self, config: DecoderConfig, rope: RoPE, *, backend: str, dtype: DType
+    ) -> None:
         super().__init__()
         self.input_layernorm = RMSNorm(
-            config.d_model, eps=config.norm_eps, backend=backend
+            config.d_model, eps=config.norm_eps, backend=backend, dtype=dtype
         )
         self.self_attn = GroupedQueryAttention(
             config.d_model,
@@ -113,15 +115,17 @@ class _DecoderBlock(Module):
             rope=rope,
             attention_bias=config.attention_bias,
             backend=backend,
+            dtype=dtype,
         )
         self.post_attention_layernorm = RMSNorm(
-            config.d_model, eps=config.norm_eps, backend=backend
+            config.d_model, eps=config.norm_eps, backend=backend, dtype=dtype
         )
         self.mlp = SwiGLU(
             config.d_model,
             config.d_ff,
             bias=config.mlp_bias,
             backend=backend,
+            dtype=dtype,
         )
 
     def forward(
@@ -151,18 +155,26 @@ class _DecoderBlock(Module):
 class DecoderLM(Module):
     """Dense decoder-only LM matching Llama/Qwen3 weight names and layouts."""
 
-    def __init__(self, config: DecoderConfig, *, backend: str = "c") -> None:
+    def __init__(
+        self,
+        config: DecoderConfig,
+        *,
+        dtype: DType = dtypes.float32,
+        backend: str = "c",
+    ) -> None:
         super().__init__()
         if not isinstance(config, DecoderConfig):
             raise TypeError(
                 f"DecoderLM needs a DecoderConfig, got {type(config).__name__}"
             )
+        _check_module_dtype(dtype, "DecoderLM")
         self.config = config
+        self.dtype = dtype
         self.vocab_size = config.vocab_size
         self.max_seq_len = config.max_seq_len
         self.backend = backend
         self.embed_tokens = Embedding(
-            config.vocab_size, config.d_model, backend=backend
+            config.vocab_size, config.d_model, backend=backend, dtype=dtype
         )
         self.rope = RoPE(
             config.head_dim,
@@ -172,16 +184,22 @@ class DecoderLM(Module):
         )
         self.layers: list[_DecoderBlock] = []
         for i in range(config.num_layers):
-            block = _DecoderBlock(config, self.rope, backend=backend)
+            block = _DecoderBlock(config, self.rope, backend=backend, dtype=dtype)
             self.layers.append(block)
             self._modules[f"layers.{i}"] = block
-        self.norm = RMSNorm(config.d_model, eps=config.norm_eps, backend=backend)
+        self.norm = RMSNorm(
+            config.d_model, eps=config.norm_eps, backend=backend, dtype=dtype
+        )
         self.lm_head: Linear | None
         if config.tie_word_embeddings:
             self.lm_head = None
         else:
             self.lm_head = Linear(
-                config.d_model, config.vocab_size, bias=False, backend=backend
+                config.d_model,
+                config.vocab_size,
+                bias=False,
+                backend=backend,
+                dtype=dtype,
             )
         self._masks: dict[tuple[int, int], Tensor] = {}
 
